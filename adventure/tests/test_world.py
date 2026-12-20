@@ -1,8 +1,10 @@
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from adventure.world import (
     CHUNK_SIZE,
@@ -81,6 +83,45 @@ class WorldGenerationTests(unittest.TestCase):
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertIn(chunk_key(-2, 2), payload["chunks"])
         self.assertEqual(len(payload["chunks"]), world.chunk_count)
+
+    def test_save_retries_a_transient_replace_permission_error(self) -> None:
+        world = World.create("retry-seed", self.save_path)
+        real_replace = os.replace
+        attempts = []
+
+        def flaky_replace(source: str, destination: str) -> None:
+            attempts.append((source, destination))
+            if len(attempts) == 1:
+                raise PermissionError(13, "sharing violation")
+            real_replace(source, destination)
+
+        with mock.patch("adventure.world.os.replace", side_effect=flaky_replace), mock.patch(
+            "adventure.world.time.sleep"
+        ) as sleep:
+            world.save()
+
+        self.assertEqual(len(attempts), 2)
+        sleep.assert_called_once()
+        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["seed"], world.seed)
+        self.assertFalse(self.save_path.with_name(self.save_path.name + ".tmp").exists())
+
+    def test_save_keeps_new_payload_when_replace_keeps_failing(self) -> None:
+        world = World.create("locked-save", self.save_path)
+        with mock.patch(
+            "adventure.world.os.replace",
+            side_effect=PermissionError(13, "sharing violation"),
+        ) as replace, mock.patch("adventure.world.time.sleep") as sleep:
+            with self.assertRaises(SaveError) as caught:
+                world.save()
+
+        self.assertGreaterEqual(replace.call_count, 2)
+        self.assertEqual(sleep.call_count, replace.call_count - 1)
+        temp_path = self.save_path.with_name(self.save_path.name + ".tmp")
+        self.assertTrue(temp_path.exists())
+        self.assertIn(str(temp_path), str(caught.exception))
+        payload = json.loads(temp_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["seed"], world.seed)
 
     def test_negative_coordinates_and_modulo_are_consistent(self) -> None:
         world = World.create("negative", self.save_path)

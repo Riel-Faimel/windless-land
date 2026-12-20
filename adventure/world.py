@@ -57,6 +57,8 @@ from .terrain import (
 
 SAVE_FORMAT = 2
 SUPPORTED_SAVE_FORMATS = (1, 2)
+_SAVE_REPLACE_ATTEMPTS = 5
+_SAVE_REPLACE_DELAY_SECONDS = 0.08
 
 
 def _utc_now() -> str:
@@ -414,11 +416,32 @@ class World:
             try:
                 self.save_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                os.replace(temp_path, self.save_path)
             except OSError as error:
                 try:
                     temp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise SaveError(f"无法写入存档 {self.save_path}: {error}") from error
-            self.last_saved_at = time.time()
+
+            # Windows antivirus/indexers can hold the destination briefly. Retry
+            # replacement instead of treating that sharing violation as fatal.
+            last_error: OSError | None = None
+            for attempt in range(_SAVE_REPLACE_ATTEMPTS):
+                try:
+                    os.replace(temp_path, self.save_path)
+                    self.last_saved_at = time.time()
+                    return
+                except PermissionError as error:
+                    last_error = error
+                    if attempt + 1 < _SAVE_REPLACE_ATTEMPTS:
+                        time.sleep(_SAVE_REPLACE_DELAY_SECONDS)
+                except OSError as error:
+                    last_error = error
+                    break
+
+            # Keep the completed temporary payload for recovery if replacement
+            # still fails, rather than deleting the only newer copy of the world.
+            raise SaveError(
+                f"无法替换存档 {self.save_path}: {last_error}；"
+                f"最新数据暂时保留在 {temp_path}"
+            ) from last_error
