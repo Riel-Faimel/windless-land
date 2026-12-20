@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from adventure.ui import MainWindow, apply_dark_theme
+from adventure.ui import MainWindow, _ActorMotion, apply_dark_theme
 from adventure.world import World
 
 
@@ -109,6 +110,56 @@ class WorldUiTests(unittest.TestCase):
         self.assertIn("replacement", self.window.windowTitle())
         self.assertIn("replacement", self.window.seed_label.text())
         self.assertIn("位置  (0, 0)", self.window.stats_label.text())
+
+    def test_actor_motion_interpolates_and_finishes(self) -> None:
+        motion = _ActorMotion(0, 0, 100.0)
+        motion.retarget(1, 0, 100.0)
+        self.assertEqual(motion.position(100.0), (0.0, 0.0))
+        mid_x = motion.position(100.05)[0]
+        self.assertGreater(mid_x, 0.0)
+        self.assertLess(mid_x, 1.0)
+        self.assertGreater(motion.walk_amount(100.05), 0.0)
+        self.assertTrue(motion.is_animating(100.05))
+        self.assertEqual(motion.position(101.0), (1.0, 0.0))
+        self.assertFalse(motion.is_animating(101.0))
+
+    def test_walking_animation_renders_and_settles(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Left)
+        self.app.processEvents()
+        self.canvas.grab()
+        self.assertEqual(self.world.x, -1)
+        self.assertGreater(self.canvas._human_motion.duration, 0.0)
+        self.assertEqual(self.canvas._human_motion.target_x, -1.0)
+        QTest.qWait(400)
+        self.assertEqual(
+            self.canvas._human_motion.position(time.monotonic()),
+            (-1.0, 0.0),
+        )
+        self.assertFalse(self.canvas._motion_timer.isActive())
+
+    def test_companion_walk_animation_starts_when_it_moves(self) -> None:
+        self.world.join_companion("DeepSeek")
+        self.app.processEvents()
+        self.canvas.grab()
+        companion = self.world.companion
+        self.assertIsNotNone(companion)
+        direction = next(
+            (dx, dy)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            if (companion.x + dx, companion.y + dy) != (self.world.x, self.world.y)
+        )
+        result = self.world.move_companion(*direction)
+        self.assertTrue(result["moved"])
+        self.canvas.grab()
+        motion = self.canvas._companion_motion
+        self.assertIsNotNone(motion)
+        self.assertGreater(motion.duration, 0.0)
+        self.assertEqual(
+            (motion.target_x, motion.target_y),
+            (float(self.world.companion.x), float(self.world.companion.y)),
+        )
+        QTest.qWait(350)
+        self.assertFalse(self.canvas._motion_timer.isActive())
 
 
 if __name__ == "__main__":

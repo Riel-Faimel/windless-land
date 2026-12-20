@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -42,6 +43,14 @@ from .world import CHUNK_SIZE, EMPTY_VARIANTS, World, WorldError, random_seed
 CELL_SIZE = 30
 WINDOW_TITLE = "世界生成原型"
 HINT_TEXT = "方向键 移动   ·   C 区块边界   ·   Ctrl+N 新世界   ·   F1 帮助"
+WALK_ANIM_BASE_SECONDS = 0.12
+WALK_ANIM_SECONDS_PER_CELL = 0.035
+WALK_ANIM_MAX_SECONDS = 0.55
+WALK_ANIM_HOLD_SECONDS = 0.05
+WALK_ANIM_FADE_IN_SECONDS = 0.03
+WALK_ANIM_FADE_OUT_SECONDS = 0.06
+WALK_ANIM_CYCLE_RADIANS_PER_SECOND = 2.0 * math.pi * 4.2
+WALK_ANIM_FRAME_MS = 16
 
 CANVAS_BACKGROUND = QColor("#07100b")
 TILE_PALETTE = {
@@ -133,6 +142,98 @@ class LogoWidget(QWidget):
         painter.end()
 
 
+class _ActorMotion:
+    """Visual-only position and walk timeline for one actor.
+
+    World state changes immediately; this helper only smooths what the canvas
+    draws. The camera follows the human's visual position, and the companion is
+    drawn relative to that same visual camera.
+    """
+
+    __slots__ = (
+        "start_x",
+        "start_y",
+        "target_x",
+        "target_y",
+        "started_at",
+        "duration",
+        "direction_x",
+        "direction_y",
+        "walk_started",
+        "walk_until",
+    )
+
+    def __init__(self, x: int, y: int, now: float) -> None:
+        self.start_x = self.target_x = float(x)
+        self.start_y = self.target_y = float(y)
+        self.started_at = now
+        self.duration = 0.0
+        self.direction_x = 0.0
+        self.direction_y = 0.0
+        self.walk_started = 0.0
+        self.walk_until = 0.0
+
+    def retarget(self, x: int, y: int, now: float) -> None:
+        target_x, target_y = float(x), float(y)
+        if target_x == self.target_x and target_y == self.target_y:
+            return
+        current_x, current_y = self.position(now)
+        delta_x = target_x - current_x
+        delta_y = target_y - current_y
+        distance = max(abs(delta_x), abs(delta_y))
+
+        self.start_x, self.start_y = current_x, current_y
+        self.target_x, self.target_y = target_x, target_y
+        self.started_at = now
+
+        if distance <= 1e-9:
+            self.duration = 0.0
+            self.direction_x = 0.0
+            self.direction_y = 0.0
+            return
+
+        self.duration = min(
+            WALK_ANIM_MAX_SECONDS,
+            WALK_ANIM_BASE_SECONDS + WALK_ANIM_SECONDS_PER_CELL * distance,
+        )
+        self.direction_x = 1.0 if delta_x > 0 else (-1.0 if delta_x < 0 else 0.0)
+        self.direction_y = 1.0 if delta_y > 0 else (-1.0 if delta_y < 0 else 0.0)
+        if now >= self.walk_until:
+            self.walk_started = now
+        self.walk_until = max(
+            self.walk_until,
+            now + self.duration + WALK_ANIM_HOLD_SECONDS,
+        )
+
+    def position(self, now: float) -> tuple[float, float]:
+        if self.duration <= 0.0:
+            return self.target_x, self.target_y
+        progress = (now - self.started_at) / self.duration
+        if progress <= 0.0:
+            return self.start_x, self.start_y
+        if progress >= 1.0:
+            return self.target_x, self.target_y
+        eased = progress * progress * (3.0 - 2.0 * progress)
+        return (
+            self.start_x + (self.target_x - self.start_x) * eased,
+            self.start_y + (self.target_y - self.start_y) * eased,
+        )
+
+    def walk_amount(self, now: float) -> float:
+        if now >= self.walk_until:
+            return 0.0
+        elapsed = max(0.0, now - self.walk_started)
+        remaining = max(0.0, self.walk_until - now)
+        return min(
+            1.0,
+            elapsed / WALK_ANIM_FADE_IN_SECONDS,
+            remaining / WALK_ANIM_FADE_OUT_SECONDS,
+        )
+
+    def is_animating(self, now: float) -> bool:
+        return now < self.started_at + self.duration or now < self.walk_until
+
+
 class GameCanvas(QWidget):
     worldChanged = Signal()
     worldError = Signal(str)
@@ -155,6 +256,11 @@ class GameCanvas(QWidget):
         self._bubble_name_font = QFont("Microsoft YaHei UI", 8)
         self._bubble_name_font.setBold(True)
         self._bubble_font = QFont("Microsoft YaHei UI", 9)
+
+        self._motion_timer = QTimer(self)
+        self._motion_timer.setInterval(WALK_ANIM_FRAME_MS)
+        self._motion_timer.timeout.connect(self._on_motion_tick)
+        self._reset_motions()
 
     def sizeHint(self) -> QSize:
         return QSize(CELL_SIZE * 33, CELL_SIZE * 20)
@@ -181,7 +287,43 @@ class GameCanvas(QWidget):
 
     def set_world(self, world: World) -> None:
         self.world = world
+        self._reset_motions()
         self.ensure_view()
+
+    def _reset_motions(self) -> None:
+        now = time.monotonic()
+        self._human_motion = _ActorMotion(self.world.x, self.world.y, now)
+        companion = self.world.companion
+        self._companion_motion = (
+            _ActorMotion(companion.x, companion.y, now)
+            if companion is not None
+            else None
+        )
+        self._motion_timer.stop()
+
+    def _sync_motion_targets(self, now: float) -> None:
+        self._human_motion.retarget(self.world.x, self.world.y, now)
+        companion = self.world.companion
+        if companion is None:
+            self._companion_motion = None
+        elif self._companion_motion is None:
+            self._companion_motion = _ActorMotion(companion.x, companion.y, now)
+        else:
+            self._companion_motion.retarget(companion.x, companion.y, now)
+
+    def _motion_active(self, now: float) -> bool:
+        if self._human_motion.is_animating(now):
+            return True
+        return (
+            self._companion_motion is not None
+            and self._companion_motion.is_animating(now)
+        )
+
+    def _on_motion_tick(self) -> None:
+        now = time.monotonic()
+        self.update()
+        if not self._motion_active(now):
+            self._motion_timer.stop()
 
     def set_show_chunk_borders(self, value: bool) -> None:
         self.show_chunk_borders = bool(value)
@@ -223,6 +365,10 @@ class GameCanvas(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().showEvent(event)
         self.ensure_view()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._reset_motions()
+        super().hideEvent(event)
 
     # -------------------------------------------------------------- tile painting
 
@@ -294,30 +440,50 @@ class GameCanvas(QWidget):
         painter.setPen(QPen(QColor(137, 174, 122, 130), 1.15, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawPath(path)
 
-    def _draw_player(self, painter: QPainter, cx: float, cy: float) -> None:
+    def _draw_player(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        *,
+        walk_phase: float = 0.0,
+        walk_amount: float = 0.0,
+        walk_direction: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
+        # A short procedural gait: the body bobs and sways, feet alternate,
+        # and the lantern swings with the stride. At rest all offsets are zero.
+        step = math.sin(walk_phase) * walk_amount
+        body_x = cx + step * 0.8
+        body_y = cy - abs(step) * 1.7
+        direction_x, direction_y = walk_direction
+        foot_x = step * 1.5 * direction_x
+        foot_y = step * 1.5 * direction_y
+        lantern_x = body_x + 9.0 - step * 1.8
+        lantern_y = body_y + 4.0
+
         # warm lantern light behind the traveler
-        glow = QRadialGradient(QPointF(cx + 3.0, cy + 1.0), 30)
+        glow = QRadialGradient(QPointF(body_x + 3.0, body_y + 1.0), 30)
         glow.setColorAt(0.0, QColor(255, 207, 112, 78))
         glow.setColorAt(0.45, QColor(255, 207, 112, 22))
         glow.setColorAt(1.0, QColor(255, 207, 112, 0))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(glow))
-        painter.drawEllipse(QPointF(cx + 3.0, cy + 1.0), 30, 30)
+        painter.drawEllipse(QPointF(body_x + 3.0, body_y + 1.0), 30, 30)
 
         painter.setBrush(QColor(0, 0, 0, 105))
         painter.drawEllipse(QPointF(cx, cy + 12.0), 9.5, 3.0)
 
-        cloak = QLinearGradient(QPointF(cx, cy - 4), QPointF(cx, cy + 11))
+        cloak = QLinearGradient(QPointF(body_x, body_y - 4), QPointF(body_x, body_y + 11))
         cloak.setColorAt(0.0, QColor("#5d86c4"))
         cloak.setColorAt(1.0, QColor("#2b4068"))
         body = QPainterPath()
-        body.moveTo(cx - 7.8, cy + 10.2)
-        body.cubicTo(cx - 9.3, cy + 3.6, cx - 6.9, cy - 1.2, cx - 3.8, cy - 2.8)
-        body.lineTo(cx + 3.8, cy - 2.8)
-        body.cubicTo(cx + 6.9, cy - 1.2, cx + 9.3, cy + 3.6, cx + 7.8, cy + 10.2)
+        body.moveTo(body_x - 7.8, body_y + 10.2)
+        body.cubicTo(body_x - 9.3, body_y + 3.6, body_x - 6.9, body_y - 1.2, body_x - 3.8, body_y - 2.8)
+        body.lineTo(body_x + 3.8, body_y - 2.8)
+        body.cubicTo(body_x + 6.9, body_y - 1.2, body_x + 9.3, body_y + 3.6, body_x + 7.8, body_y + 10.2)
         body.closeSubpath()
         painter.setPen(QPen(QColor("#182a47"), 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.setBrush(QBrush(cloak))
@@ -325,26 +491,26 @@ class GameCanvas(QWidget):
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#1b2b3d"))
-        painter.drawEllipse(QPointF(cx - 3.2, cy + 10.6), 2.4, 1.5)
-        painter.drawEllipse(QPointF(cx + 3.2, cy + 10.6), 2.4, 1.5)
+        painter.drawEllipse(QPointF(cx - 3.2 + foot_x, cy + 10.6 + foot_y), 2.4, 1.5)
+        painter.drawEllipse(QPointF(cx + 3.2 - foot_x, cy + 10.6 - foot_y), 2.4, 1.5)
 
         painter.setBrush(QColor("#f2ad60"))
-        painter.drawRoundedRect(QRectF(cx - 4.5, cy - 3.3, 9.0, 3.1), 1.3, 1.3)
+        painter.drawRoundedRect(QRectF(body_x - 4.5, body_y - 3.3, 9.0, 3.1), 1.3, 1.3)
 
         painter.setPen(QPen(QColor("#182a47"), 1.0))
         painter.setBrush(QColor("#416594"))
-        painter.drawEllipse(QPointF(cx, cy - 8.0), 6.1, 6.1)
+        painter.drawEllipse(QPointF(body_x, body_y - 8.0), 6.1, 6.1)
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#f4d4ae"))
-        painter.drawEllipse(QPointF(cx, cy - 6.9), 3.9, 4.0)
+        painter.drawEllipse(QPointF(body_x, body_y - 6.9), 3.9, 4.0)
 
         painter.setBrush(QColor("#1f2e3a"))
-        painter.drawEllipse(QPointF(cx - 1.35, cy - 7.0), 0.6, 0.7)
-        painter.drawEllipse(QPointF(cx + 1.35, cy - 7.0), 0.6, 0.7)
+        painter.drawEllipse(QPointF(body_x - 1.35, body_y - 7.0), 0.6, 0.7)
+        painter.drawEllipse(QPointF(body_x + 1.35, body_y - 7.0), 0.6, 0.7)
 
         # tiny lantern hanging from the right hand
-        lantern_center = QPointF(cx + 9.0, cy + 4.0)
+        lantern_center = QPointF(lantern_x, lantern_y)
         lantern_glow = QRadialGradient(lantern_center, 15)
         lantern_glow.setColorAt(0.0, QColor(255, 221, 140, 110))
         lantern_glow.setColorAt(0.45, QColor(255, 195, 100, 26))
@@ -354,14 +520,17 @@ class GameCanvas(QWidget):
         painter.drawEllipse(lantern_center, 15, 15)
 
         painter.setPen(QPen(QColor("#7a5428"), 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(cx + 6.6, cy + 1.7), QPointF(cx + 8.4, cy + 2.9))
-        orb = QRadialGradient(QPointF(cx + 8.6, cy + 3.6), 3.0)
+        painter.drawLine(
+            QPointF(body_x + 6.6, body_y + 1.7),
+            QPointF(lantern_x - 0.6, lantern_y - 1.1),
+        )
+        orb = QRadialGradient(QPointF(lantern_x - 0.4, lantern_y - 0.4), 3.0)
         orb.setColorAt(0.0, QColor("#fff0b7"))
         orb.setColorAt(0.55, QColor("#ffd27d"))
         orb.setColorAt(1.0, QColor("#c98634"))
         painter.setPen(QPen(QColor("#7a5428"), 0.8))
         painter.setBrush(QBrush(orb))
-        painter.drawEllipse(QPointF(cx + 9.0, cy + 4.0), 2.3, 2.3)
+        painter.drawEllipse(QPointF(lantern_x, lantern_y), 2.3, 2.3)
 
         painter.restore()
 
@@ -375,14 +544,18 @@ class GameCanvas(QWidget):
         grid_rect: QRectF,
         player_screen_x: int,
         player_screen_y: int,
+        camera_x: float,
+        camera_y: float,
+        companion_x: float,
+        companion_y: float,
+        walk_phase: float,
+        walk_amount: float,
     ) -> None:
         companion = self.world.companion
         if companion is None:
             return
-        rel_x = companion.x - self.world.x
-        rel_y = companion.y - self.world.y
-        screen_x = player_screen_x + rel_x
-        screen_y = player_screen_y + rel_y
+        screen_x = companion_x - camera_x
+        screen_y = companion_y - camera_y
         center_x = offset_x + (screen_x + 0.5) * CELL_SIZE
         center_y = offset_y + (screen_y + 0.5) * CELL_SIZE
         speech = self.world.active_companion_speech()
@@ -393,7 +566,13 @@ class GameCanvas(QWidget):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if 0 <= screen_x < cols and 0 <= screen_y < rows:
-            self._draw_companion_token(painter, center_x, center_y)
+            self._draw_companion_token(
+                painter,
+                center_x,
+                center_y,
+                walk_phase=walk_phase,
+                walk_amount=walk_amount,
+            )
             if speech:
                 self._draw_speech_bubble(
                     painter,
@@ -423,7 +602,15 @@ class GameCanvas(QWidget):
                 self._draw_edge_marker(painter, marker_x, marker_y, grid_rect, companion.name)
         painter.restore()
 
-    def _draw_companion_token(self, painter: QPainter, cx: float, cy: float) -> None:
+    def _draw_companion_token(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        *,
+        walk_phase: float = 0.0,
+        walk_amount: float = 0.0,
+    ) -> None:
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
@@ -437,6 +624,11 @@ class GameCanvas(QWidget):
 
         painter.setBrush(QColor(0, 0, 0, 90))
         painter.drawEllipse(QPointF(cx, cy + 11.8), 8.0, 2.6)
+
+        # Keep the glow and ground shadow fixed; the spirit floats above them.
+        step = math.sin(walk_phase) * walk_amount
+        painter.save()
+        painter.translate(step * 1.0, -abs(step) * 1.9)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(255, 222, 147, 205), 1.5))
@@ -479,6 +671,7 @@ class GameCanvas(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor("#6f4b26"), 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawPath(smile)
+        painter.restore()
         painter.restore()
 
     def _draw_name_tag(
@@ -613,17 +806,26 @@ class GameCanvas(QWidget):
         painter.setPen(QColor("#fff3d6"))
         painter.drawText(message_rect, wrap_flags, text)
 
-    def _draw_chunk_labels(self, painter: QPainter, origin_x: int, origin_y: int, cols: int, rows: int, offset_x: int, offset_y: int) -> None:
-        chunk_x0 = origin_x // CHUNK_SIZE
-        chunk_y0 = origin_y // CHUNK_SIZE
-        chunk_x1 = (origin_x + cols - 1) // CHUNK_SIZE
-        chunk_y1 = (origin_y + rows - 1) // CHUNK_SIZE
+    def _draw_chunk_labels(
+        self,
+        painter: QPainter,
+        camera_x: float,
+        camera_y: float,
+        cols: int,
+        rows: int,
+        offset_x: int,
+        offset_y: int,
+    ) -> None:
+        chunk_x0 = math.floor(camera_x / CHUNK_SIZE)
+        chunk_y0 = math.floor(camera_y / CHUNK_SIZE)
+        chunk_x1 = math.floor((camera_x + cols - 1) / CHUNK_SIZE)
+        chunk_y1 = math.floor((camera_y + rows - 1) / CHUNK_SIZE)
         metrics = QFontMetrics(self._chunk_label_font)
         painter.setFont(self._chunk_label_font)
         for cy in range(chunk_y0, chunk_y1 + 1):
             for cx in range(chunk_x0, chunk_x1 + 1):
-                chunk_left = offset_x + (cx * CHUNK_SIZE - origin_x) * CELL_SIZE
-                chunk_top = offset_y + (cy * CHUNK_SIZE - origin_y) * CELL_SIZE
+                chunk_left = offset_x + (cx * CHUNK_SIZE - camera_x) * CELL_SIZE
+                chunk_top = offset_y + (cy * CHUNK_SIZE - camera_y) * CELL_SIZE
                 chunk_right = chunk_left + CHUNK_SIZE * CELL_SIZE
                 text = f"{cx}, {cy}"
                 width = metrics.horizontalAdvance(text) + 14
@@ -642,22 +844,44 @@ class GameCanvas(QWidget):
                 painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        now = time.monotonic()
+        self._sync_motion_targets(now)
+        motion_active = self._motion_active(now)
+        if motion_active:
+            if not self._motion_timer.isActive():
+                self._motion_timer.start()
+        elif self._motion_timer.isActive():
+            self._motion_timer.stop()
+
         painter = QPainter(self)
         painter.fillRect(self.rect(), CANVAS_BACKGROUND)
         cols, rows, offset_x, offset_y = self.grid_metrics()
-        origin_x, origin_y = self.world.view_origin(cols, rows)
+        grid_rect = QRectF(offset_x, offset_y, cols * CELL_SIZE, rows * CELL_SIZE)
+
+        human_x, human_y = self._human_motion.position(now)
+        camera_x = human_x - cols // 2
+        camera_y = human_y - rows // 2
+        base_x = math.floor(camera_x)
+        base_y = math.floor(camera_y)
+        frac_x = camera_x - base_x
+        frac_y = camera_y - base_y
+        extra_col = 1 if frac_x > 1e-9 else 0
+        extra_row = 1 if frac_y > 1e-9 else 0
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         target = QRectF(0, 0, CELL_SIZE, CELL_SIZE)
-        for row in range(rows):
-            world_y = origin_y + row
-            top = offset_y + row * CELL_SIZE
-            for col in range(cols):
-                world_x = origin_x + col
+        painter.save()
+        painter.setClipRect(grid_rect)
+        for row in range(rows + extra_row):
+            world_y = base_y + row
+            top = offset_y + (row - frac_y) * CELL_SIZE
+            for col in range(cols + extra_col):
+                world_x = base_x + col
                 code = self.world.tile_code(world_x, world_y)
                 pixmap = self._tile_pixmaps.get(code, self._tile_pixmaps[0])
-                target.moveTo(offset_x + col * CELL_SIZE, top)
+                target.moveTo(offset_x + (col - frac_x) * CELL_SIZE, top)
                 painter.drawPixmap(target, pixmap, QRectF(0, 0, pixmap.width(), pixmap.height()))
+        painter.restore()
 
         player_screen_x, player_screen_y = cols // 2, rows // 2
         player_center_x = offset_x + (player_screen_x + 0.5) * CELL_SIZE
@@ -677,33 +901,51 @@ class GameCanvas(QWidget):
         warm.setColorAt(1.0, QColor(255, 212, 120, 0))
         painter.fillRect(self.rect(), QBrush(warm))
 
-        grid_rect = QRectF(offset_x, offset_y, cols * CELL_SIZE, rows * CELL_SIZE)
         if self.show_chunk_borders:
             painter.save()
             painter.setClipRect(grid_rect)
             painter.setPen(QPen(CHUNK_LINE_COLOR, 1.0, Qt.PenStyle.SolidLine))
-            for world_x in range(origin_x, origin_x + cols + 1):
+            for world_x in range(base_x, base_x + cols + 2):
                 if world_x % CHUNK_SIZE == 0:
-                    x = offset_x + (world_x - origin_x) * CELL_SIZE
+                    x = offset_x + (world_x - camera_x) * CELL_SIZE
                     painter.drawLine(QPointF(x, offset_y), QPointF(x, offset_y + rows * CELL_SIZE))
-            for world_y in range(origin_y, origin_y + rows + 1):
+            for world_y in range(base_y, base_y + rows + 2):
                 if world_y % CHUNK_SIZE == 0:
-                    y = offset_y + (world_y - origin_y) * CELL_SIZE
+                    y = offset_y + (world_y - camera_y) * CELL_SIZE
                     painter.drawLine(QPointF(offset_x, y), QPointF(offset_x + cols * CELL_SIZE, y))
-            self._draw_chunk_labels(painter, origin_x, origin_y, cols, rows, offset_x, offset_y)
+            self._draw_chunk_labels(painter, camera_x, camera_y, cols, rows, offset_x, offset_y)
             painter.restore()
 
-        self._draw_player(painter, player_center_x, player_center_y)
-        self._draw_companion_ui(
+        walk_phase = (now * WALK_ANIM_CYCLE_RADIANS_PER_SECOND) % (2.0 * math.pi)
+        self._draw_player(
             painter,
-            cols,
-            rows,
-            offset_x,
-            offset_y,
-            grid_rect,
-            player_screen_x,
-            player_screen_y,
+            player_center_x,
+            player_center_y,
+            walk_phase=walk_phase,
+            walk_amount=self._human_motion.walk_amount(now),
+            walk_direction=(
+                self._human_motion.direction_x,
+                self._human_motion.direction_y,
+            ),
         )
+        if self.world.companion is not None and self._companion_motion is not None:
+            companion_x, companion_y = self._companion_motion.position(now)
+            self._draw_companion_ui(
+                painter,
+                cols,
+                rows,
+                offset_x,
+                offset_y,
+                grid_rect,
+                player_screen_x,
+                player_screen_y,
+                camera_x,
+                camera_y,
+                companion_x,
+                companion_y,
+                walk_phase,
+                self._companion_motion.walk_amount(now),
+            )
         painter.end()
 
 
