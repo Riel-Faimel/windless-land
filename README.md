@@ -65,15 +65,21 @@ yam/
 │  ├─ game_test.go              规则、API、长轮询、SSE、持久化测试
 │  └─ web/                      index.html / style.css / app.js / icon.svg
 ├─ plugin/                      DSH Host 插件（本地 bundle）
-│  ├─ index.js                  8 个工具、自动启动服务、回合监听、席位持久化
+│  ├─ index.js                  DSH 生命周期、服务进程、席位与回合提醒
+│  ├─ lib/
+│  │  ├─ game-service.js        GameService 契约与规范化房间模型
+│  │  ├─ gomoku-http-service.js 当前 Go 服务的 HTTP 适配器
+│  │  ├─ gomoku-tools.js        8 个 gomoku_* AI 工具（只依赖 GameService）
+│  │  └─ gomoku-format.js       棋盘/状态文本渲染
 │  ├─ package.json              DSH bundle 清单
 │  ├─ cordis.patch.yml          插入插件行与默认配置
 │  ├─ locale/{en,zh}.json       插件管理器显示标题/描述
 │  ├─ icon.svg                  原创图标
-│  ├─ README.md                 插件使用与配置说明
+│  ├─ README.md                 插件使用、配置与架构说明
 │  ├─ bin/yam-server.exe        预构建的 Windows x64 服务端
 │  └─ data/                     运行时数据（rooms.json、plugin-state.json、server.log）
 ├─ tests/plugin.test.mjs        插件集成测试（真实服务端 + 模拟 Agent）
+├─ tests/tools.test.mjs         工具层契约测试（内存假服务、禁用 fetch）
 ├─ scripts/                     build / test / run-server
 └─ README.md
 ```
@@ -94,6 +100,19 @@ AI 侧工具调用 ── HTTP ────┘   (127.0.0.1:47901)  └── �
 6. 对局结束可以聊天、认输、在同一房间 `gomoku_rematch` 重开（颜色不变，黑先）。
 
 状态类工具的返回结果都包含完整棋盘（`gomoku_list` 只返回房间摘要）。如果一次工具调用结束时仍显示轮到 AI（例如 AI 执黑加入、重开，或在回合内先聊天），插件会保留/安排一条对应状态的提醒；AI 在同一回合落子后，这条提醒会被取消。房间状态发生转变（如人类重开）时，旧状态的排队提醒也会失效，避免 AI 被过期结果唤醒。同一个房间同一时间最多保留一条自动提醒。
+
+## 工具层与服务端解耦
+
+AI 工具已经从前端（DSH 插件入口）和当前 Go 服务端的实现中抽出，换服务端时只需要换适配器：
+
+- `plugin/lib/gomoku-tools.js`：8 个 `gomoku_*` 工具的 schema 与 handler，只通过注入的 `GameService` 调用房间/棋盘操作；不 import HTTP，也不启动服务。
+- `plugin/lib/game-service.js`：`GameService` 契约，定义 `createRoom / joinRoom / listRooms / getRoom / waitForRoom / move / chat / resign / rematch / roomUrl` 以及规范化的 `RoomView`。
+- `plugin/lib/gomoku-http-service.js`：当前 Go 服务的 HTTP 适配器，是唯一知道路由、错误码和 HTTP 超时的文件。
+- `plugin/lib/gomoku-format.js`：棋盘与状态文本渲染，供工具和自动提醒复用。
+- `plugin/index.js`：DSH 生命周期、服务进程、席位与回合提醒；只把 `GomokuHttpService` 作为 `GameService` 注入。
+- `tests/tools.test.mjs`：用内存中的假 `GameService` 在全局 `fetch` 被禁用时运行全部工具，证明工具层完全不需要真实服务器。
+
+要更换服务端：实现同样的 `GameService` 契约并替换 `index.js` 中的适配器；旧协议、旧数据不保留兼容层。抽离前的完整版本已用 git 标签 `gomoku-v1.0.0` 冻结。
 
 ## AI 工具
 
@@ -187,9 +206,10 @@ go build -trimpath -ldflags "-s -w" -o ..\plugin\bin\yam-server.exe .
 ### 测试覆盖
 
 - `server/game_test.go`：落子/回合校验、五子连珠、长连（≥5）获胜、四子不胜、棋盘下满和棋、认输、重开、聊天、token 鉴权、长轮询、SSE 首次/增量推送、`rooms.json` 重载后继续对局、静态页与健康检查、参数校验。`go test -race ./...` 也已通过。
+- `tests/tools.test.mjs`：工具层契约测试，使用内存假服务并禁用 `fetch`，覆盖全部 8 个工具调用、`GameService` 契约校验、加入空位返回 `yourTurn`、参数与缺座错误，不启动任何服务器。
 - `tests/plugin.test.mjs`：用真实 `yam-server.exe` 和模拟 Agent 覆盖：8 个工具注册、AI 创建→人类加入→自动唤醒→轮流落子→获胜、聊天、重开、席位持久化后插件重启恢复、AI 执黑加入/重开时补发回合提醒、同一回合落子取消提醒、旧结束通知在人类重开后失效、无效参数和带提示的服务端错误。
 - **真实环境联机验证（2026-12-21）**：在已安装插件的 DSH Desktop profile 中，AI 直接调用 `gomoku_*` 工具创建房间并执黑；无头 Edge 中的人类通过邀请链接入座执白，先用坐标下拉框落下 A1，再用鼠标在棋盘上点击落下 A2–A4；浏览器通过 SSE 实时看到 AI 的 H8、I8、J8、K8，AI 最后落 L8 五子连珠获胜。页面显示“对手获胜 / 五子连珠”，聊天、棋谱和重开按钮均正常，全程没有控制台错误。另在浏览器中验证了大厅创建房间、离开确认、“最近对局”恢复、焦点转移、390px 深色移动布局，以及坐标落子与鼠标落子两种输入方式。DSH 会话日志中确认了自动提醒的入队与清理；截图见 [`docs/screenshots`](docs/screenshots)。
-- 自动化结果：`go test ./...`、`go test -race ./...` 与 6 项插件集成测试全部通过。
+- 自动化结果：`go test ./...`、`go test -race ./...`、4 项工具层契约测试与 6 项插件集成测试全部通过。抽离工具层后保留了抽离前的完整版本作为 git 标签 `gomoku-v1.0.0`。
 
 ## HTTP API
 
@@ -225,4 +245,5 @@ go build -trimpath -ldflags "-s -w" -o ..\plugin\bin\yam-server.exe .
 
 ## 版本
 
-- 1.0.0 / 2026-12-21：首个版本；服务端与插件均已完成自动化测试并安装到本机 DSH profile。
+- 1.0.0 / 2026-12-21：首个版本；服务端与插件均已完成自动化测试并安装到本机 DSH profile。冻结版本：git 标签 `gomoku-v1.0.0`。
+- 2026-12-21：抽离 AI 工具层（`plugin/lib/gomoku-tools.js`）与 `GameService` 契约/HTTP 适配器；DSH 插件入口只负责进程、席位与提醒装配，服务端可替换而工具层不随之改动。

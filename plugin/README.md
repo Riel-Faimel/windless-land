@@ -71,9 +71,22 @@ AI 回合的自动通知是一条带 `yam-gomoku` 来源的 user 角色消息；
 - 浏览器界面和服务端消息目前为中文；插件管理器标题/描述提供英文与中文，工具描述为英文。
 - 浏览器界面包含坐标落子下拉框（键盘/读屏可用）、隐藏棋盘文字描述、落子播报、触屏二次确认、最近对局列表、离开前确认、SSE 断线重连提示，以及亮/暗主题和对比度调整。
 
+## 工具层与服务器适配
+
+AI 工具已经和当前服务端实现分离，换服务端时不需要改工具：
+
+- `lib/gomoku-tools.js`：8 个 `gomoku_*` 工具的 schema 与 handler，只通过注入的 `GameService` 调用房间/棋盘操作；不 import HTTP、不读取配置、不启动进程。
+- `lib/game-service.js`：`GameService` 契约，定义 `createRoom / joinRoom / listRooms / getRoom / waitForRoom / move / chat / resign / rematch / roomUrl` 以及规范化的 `RoomView` 字段；启动时会校验适配器实现了这些方法。
+- `lib/gomoku-http-service.js`：当前 Go 服务的 HTTP 适配器，唯一知道路由、错误码和 HTTP 超时的地方。
+- `lib/gomoku-format.js`：棋盘与状态文本渲染，供工具和自动提醒共用。
+- `index.js`：DSH 生命周期、服务进程、席位与回合提醒；把 `GomokuHttpService` 作为 `GameService` 注入工具。工具收到的是 `GameService` 接口，而不是 HTTP 客户端或进程管理器。
+- 包通过 `exports` 暴露 `./lib/*`；类型契约以 JSDoc 写在 `lib/game-service.js` 中。
+- 当前抽离没有为旧服务端协议或旧数据做兼容层。冻结的旧版本保存在仓库 git 标签 `gomoku-v1.0.0`。
+
 ## 文件与构建
 
-- `index.js`：Host 插件入口（工具注册、自动启动服务、席位与回合监听）
+- `index.js`：Host 插件入口（服务进程、席位、回合提醒与工具装配）
+- `lib/`：`GameService` 契约、HTTP 适配器、Gomoku 工具层和状态渲染
 - `bin/yam-server.exe`：从仓库 `server/` 目录构建的 Windows x64 服务端（内嵌浏览器界面）
 - `cordis.patch.yml`、`locale/`、`icon.svg`：DSH 插件清单、显示元数据与图标
 - 页面地址：服务启动后打开 `http://127.0.0.1:47901`（或配置的 `publicUrl`）
@@ -88,6 +101,7 @@ Linux/macOS 构建时把输出命名为 `plugin/bin/yam-server`，或通过 `ser
 
 ## 验证状态
 
+- `tests/tools.test.mjs` 的 4 项工具层契约测试全部通过：在禁用 `fetch`、不存在服务器的进程内，用假 `GameService` 跑完 8 个工具调用，证明工具层不依赖 HTTP 或服务端进程。
 - `tests/plugin.test.mjs` 的 6 项集成测试全部通过（真实服务端 + 模拟 Agent），覆盖创建/加入、自动唤醒、轮流落子获胜、聊天、重开、席位持久化、回合补发提醒、旧提醒清理和错误提示。
 - 在本机 DSH Desktop profile 中安装并启用后，AI 通过工具与无头 Edge 中的浏览器玩家完成了一局 9 手对局；亮色桌面、深色移动布局、坐标落子、鼠标落子、聊天、离开确认和最近对局恢复均已验证，无页面/控制台错误。自动提醒的真实入队与取消可在当前会话日志中看到。
 - 未做自动化覆盖的部分：触屏二次确认的真实触摸事件（逻辑位于 `server/web/app.js`，已由代码审查确认）、局域网跨机器访问和真实 TLS/公网部署。

@@ -7,10 +7,20 @@ if (-not $env:GOCACHE) {
 }
 
 Write-Host '--- JavaScript syntax ---'
-node --check (Join-Path $root 'plugin\index.js')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-node --check (Join-Path $root 'server\web\app.js')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$jsFiles = @(
+    'plugin\index.js',
+    'plugin\lib\game-service.js',
+    'plugin\lib\gomoku-format.js',
+    'plugin\lib\gomoku-http-service.js',
+    'plugin\lib\gomoku-tools.js',
+    'server\web\app.js',
+    'tests\tools.test.mjs',
+    'tests\plugin.test.mjs'
+)
+foreach ($file in $jsFiles) {
+    node --check (Join-Path $root $file)
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 Write-Host '--- Go tests ---'
 Push-Location $serverDir
@@ -21,8 +31,12 @@ try {
     Pop-Location
 }
 
-Write-Host '--- Plugin integration tests ---'
-# Run the file directly: the node:test runner spawns child processes that some
+# Run the files directly: the node:test runner spawns child processes that some
 # sandboxes deny, while direct execution keeps the tests in this process.
+Write-Host '--- Tool-layer contract tests ---'
+node (Join-Path $root 'tests\tools.test.mjs')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host '--- Plugin integration tests ---'
 node (Join-Path $root 'tests\plugin.test.mjs')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
