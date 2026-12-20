@@ -1,4 +1,4 @@
-"""Render the adventure worldgen window offscreen to a PNG for documentation."""
+"""Render the modern adventure UI offscreen to documentation screenshots."""
 
 from __future__ import annotations
 
@@ -22,7 +22,12 @@ from adventure.world import World  # noqa: E402
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=ROOT / "docs" / "screenshots" / "adventure-worldgen.png")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=ROOT / "docs" / "screenshots",
+        help="directory for adventure-worldgen.png and adventure-worldgen-chunks.png",
+    )
     parser.add_argument("--seed", default="tongtu")
     args = parser.parse_args()
 
@@ -30,8 +35,7 @@ def main() -> int:
     save_dir = ROOT / "saves"
     save_dir.mkdir(exist_ok=True)
     save_path = save_dir / "adventure.json"
-    created_save = not save_path.exists()
-    if not created_save:
+    if save_path.exists():
         save_path = save_dir / f"adventure-screenshot-{os.getpid()}.json"
 
     app = QApplication.instance() or QApplication([])
@@ -43,13 +47,25 @@ def main() -> int:
         window.resize(1000, 720)
         window.show()
         app.processEvents()
-        window.chunk_action.setChecked(True)
+
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        clean_path = args.out_dir / "adventure-worldgen.png"
+        chunks_path = args.out_dir / "adventure-worldgen-chunks.png"
+
+        window.chunk_button.setChecked(False)
         app.processEvents()
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        if not window.grab().save(str(args.out)):
-            print(f"Could not save screenshot to {args.out}", file=sys.stderr)
+        if not window.grab().save(str(clean_path)):
+            print(f"Could not save screenshot to {clean_path}", file=sys.stderr)
             return 1
-        print(f"saved {args.out}")
+
+        window.chunk_button.setChecked(True)
+        app.processEvents()
+        if not window.grab().save(str(chunks_path)):
+            print(f"Could not save screenshot to {chunks_path}", file=sys.stderr)
+            return 1
+
+        print(f"saved {clean_path}")
+        print(f"saved {chunks_path}")
         window.close()
         app.processEvents()
     finally:

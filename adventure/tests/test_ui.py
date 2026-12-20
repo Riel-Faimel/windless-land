@@ -47,8 +47,8 @@ class WorldUiTests(unittest.TestCase):
 
         self.assertEqual((self.world.x, self.world.y), (2, -1))
         self.assertEqual(self.world.steps, 3)
-        self.assertIn("位置 (2, -1)", self.window.stats_label.text())
-        self.assertIn("ui-test-seed", self.window.stats_label.text())
+        self.assertIn("位置  (2, -1)", self.window.stats_label.text())
+        self.assertIn("ui-test-seed", self.window.seed_label.text())
 
         loaded = World.load(self.save_path)
         self.assertEqual((loaded.x, loaded.y, loaded.steps), (2, -1, 3))
@@ -65,21 +65,23 @@ class WorldUiTests(unittest.TestCase):
         self.assertEqual((loaded.x, loaded.y), (60, 0))
         self.assertEqual(set(loaded.chunks), set(self.world.chunks))
 
-    def test_chunk_boundary_action_toggles_overlay(self) -> None:
+    def test_chunk_boundary_button_toggles_overlay(self) -> None:
         self.assertFalse(self.canvas.show_chunk_borders)
-        self.window.chunk_action.trigger()
+        self.window.chunk_button.click()
         self.assertTrue(self.canvas.show_chunk_borders)
-        self.window.chunk_action.trigger()
+        self.assertTrue(self.window.chunk_button.isChecked())
+        self.window.chunk_button.click()
         self.assertFalse(self.canvas.show_chunk_borders)
+        self.assertFalse(self.window.chunk_button.isChecked())
 
-    def test_c_key_toggles_chunk_overlay_and_syncs_menu(self) -> None:
+    def test_c_key_toggles_chunk_overlay_and_syncs_button(self) -> None:
         self.assertFalse(self.canvas.show_chunk_borders)
         QTest.keyClick(self.canvas, Qt.Key.Key_C)
         self.assertTrue(self.canvas.show_chunk_borders)
-        self.assertTrue(self.window.chunk_action.isChecked())
+        self.assertTrue(self.window.chunk_button.isChecked())
         QTest.keyClick(self.canvas, Qt.Key.Key_C)
         self.assertFalse(self.canvas.show_chunk_borders)
-        self.assertFalse(self.window.chunk_action.isChecked())
+        self.assertFalse(self.window.chunk_button.isChecked())
 
     def test_replacing_the_world_updates_the_window(self) -> None:
         new_world = World.create("replacement", self.save_path)
@@ -87,7 +89,8 @@ class WorldUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertIs(self.window.world, new_world)
         self.assertIn("replacement", self.window.windowTitle())
-        self.assertIn("replacement", self.window.stats_label.text())
+        self.assertIn("replacement", self.window.seed_label.text())
+        self.assertIn("位置  (0, 0)", self.window.stats_label.text())
 
 
 if __name__ == "__main__":

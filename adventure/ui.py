@@ -1,39 +1,58 @@
-"""PySide6 desktop view for the adventure world-generation prototype."""
+"""Modern PySide6 desktop view for the adventure world-generation prototype."""
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPainter, QPalette, QPen
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QFont,
+    QFontDatabase,
+    QFontMetrics,
+    QIcon,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from .world import CHUNK_SIZE, World, WorldError, random_seed
+from .world import CHUNK_SIZE, EMPTY_VARIANTS, World, WorldError, random_seed
 
-CELL_W = 18
-CELL_H = 22
+CELL_SIZE = 30
 WINDOW_TITLE = "世界生成原型"
 
-CANVAS_BACKGROUND = QColor("#08100b")
-GROUND_STYLES = {
-    0: ("·", QColor("#3c5942")),
-    1: (",", QColor("#55704c")),
-    2: ("'", QColor("#7b7b4b")),
-    3: ("`", QColor("#7d6245")),
+CANVAS_BACKGROUND = QColor("#07100b")
+TILE_PALETTE = {
+    0: (QColor("#356046"), QColor("#315940")),
+    1: (QColor("#3a6649"), QColor("#355e43")),
+    2: (QColor("#3f6a4a"), QColor("#395f42")),
+    3: (QColor("#446e4a"), QColor("#3d6442")),
 }
-PLAYER_COLOR = QColor("#ffcc66")
-PLAYER_BACKGROUND = QColor(255, 204, 102, 24)
-CHUNK_LINE_COLOR = QColor(170, 200, 175, 30)
-CHUNK_LABEL_COLOR = QColor(170, 200, 175, 95)
+CHUNK_LINE_COLOR = QColor(170, 220, 190, 55)
+CHUNK_LABEL_BACKGROUND = QColor(7, 14, 10, 190)
+CHUNK_LABEL_BORDER = QColor(170, 220, 190, 55)
+CHUNK_LABEL_TEXT = QColor(188, 220, 198, 230)
 
 DIRECTIONS = {
     Qt.Key.Key_Left: (-1, 0),
@@ -45,21 +64,72 @@ DIRECTIONS = {
 
 def apply_dark_theme(app: QApplication) -> None:
     app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI", 10))
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor("#0b120e"))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor("#d4dfcf"))
-    palette.setColor(QPalette.ColorRole.Base, QColor("#0b120e"))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#111b14"))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#18251b"))
-    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#e4eee0"))
-    palette.setColor(QPalette.ColorRole.Text, QColor("#d4dfcf"))
-    palette.setColor(QPalette.ColorRole.Button, QColor("#142017"))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#d4dfcf"))
-    palette.setColor(QPalette.ColorRole.BrightText, QColor("#ff6b6b"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#315c3f"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#f5fff7"))
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#768676"))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor("#d8e4db"))
+    palette.setColor(QPalette.ColorRole.Base, QColor("#0d1510"))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#121d16"))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#1b2a21"))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#e5f0e7"))
+    palette.setColor(QPalette.ColorRole.Text, QColor("#d8e4db"))
+    palette.setColor(QPalette.ColorRole.Button, QColor("#16231c"))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#d8e4db"))
+    palette.setColor(QPalette.ColorRole.BrightText, QColor("#ff7b7b"))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#2f6e4d"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#f4fff8"))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#73877a"))
     app.setPalette(palette)
+
+
+def _paint_logo(painter: QPainter, size: float) -> None:
+    painter.save()
+    painter.scale(size / 36.0, size / 36.0)
+    rect = QRectF(1, 1, 34, 34)
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    gradient.setColorAt(0.0, QColor("#5fd39b"))
+    gradient.setColorAt(0.55, QColor("#3c9c74"))
+    gradient.setColorAt(1.0, QColor("#1e5f47"))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(gradient))
+    painter.drawRoundedRect(rect, 11, 11)
+
+    star = QPainterPath()
+    star.moveTo(18, 7.2)
+    star.quadTo(19.5, 16.2, 28.5, 18)
+    star.quadTo(19.5, 19.8, 18, 28.8)
+    star.quadTo(16.5, 19.8, 7.5, 18)
+    star.quadTo(16.5, 16.2, 18, 7.2)
+    painter.setBrush(QColor(246, 255, 249, 235))
+    painter.drawPath(star)
+    painter.setBrush(QColor("#ffd27d"))
+    painter.drawEllipse(QPointF(18, 18), 1.9, 1.9)
+    painter.restore()
+
+
+def logo_icon(size: int = 64) -> QIcon:
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    _paint_logo(painter, size)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class LogoWidget(QWidget):
+    """A compact compass-star mark for the top bar."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(36, 36)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_logo(painter, 36)
+        painter.end()
 
 
 class GameCanvas(QWidget):
@@ -72,22 +142,25 @@ class GameCanvas(QWidget):
         self.world = world
         self.show_chunk_borders = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumSize(CELL_W * 20, CELL_H * 12)
+        self.setMinimumSize(CELL_SIZE * 20, CELL_SIZE * 12)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
-        self._glyph_font = QFont("Consolas")
-        self._glyph_font.setPixelSize(15)
-        self._label_font = QFont("Consolas")
-        self._label_font.setPixelSize(9)
-        self._player_font = QFont("Consolas")
-        self._player_font.setPixelSize(17)
-        self._player_font.setBold(True)
+        self._tile_scale = max(1, math.ceil(self.devicePixelRatioF()))
+        self._tile_pixmaps = self._build_tile_pixmaps()
+        self._chunk_label_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        self._chunk_label_font.setPixelSize(11)
 
     def sizeHint(self) -> QSize:
-        return QSize(CELL_W * 55, CELL_H * 29)
+        return QSize(CELL_SIZE * 33, CELL_SIZE * 20)
 
     def view_size(self) -> tuple[int, int]:
-        return max(1, self.width() // CELL_W), max(1, self.height() // CELL_H)
+        return max(1, self.width() // CELL_SIZE), max(1, self.height() // CELL_SIZE)
+
+    def grid_metrics(self) -> tuple[int, int, int, int]:
+        cols, rows = self.view_size()
+        offset_x = (self.width() - cols * CELL_SIZE) // 2
+        offset_y = (self.height() - rows * CELL_SIZE) // 2
+        return cols, rows, offset_x, offset_y
 
     def ensure_view(self) -> None:
         if self.world is None:
@@ -139,63 +212,228 @@ class GameCanvas(QWidget):
         super().showEvent(event)
         self.ensure_view()
 
+    # -------------------------------------------------------------- tile painting
+
+    def _build_tile_pixmaps(self) -> dict[int, QPixmap]:
+        pixmaps: dict[int, QPixmap] = {}
+        scale = self._tile_scale
+        for variant in range(EMPTY_VARIANTS):
+            pixmap = QPixmap(CELL_SIZE * scale, CELL_SIZE * scale)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.scale(scale, scale)
+            self._paint_tile(painter, variant)
+            painter.end()
+            pixmaps[variant] = pixmap
+        return pixmaps
+
+    def _paint_tile(self, painter: QPainter, variant: int) -> None:
+        rect = QRectF(0, 0, CELL_SIZE, CELL_SIZE)
+        top_color, bottom_color = TILE_PALETTE.get(variant, TILE_PALETTE[0])
+        gradient = QLinearGradient(0, 0, 0, CELL_SIZE)
+        gradient.setColorAt(0.0, top_color)
+        gradient.setColorAt(1.0, bottom_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(gradient))
+        painter.drawRect(rect)
+
+        if variant == 0:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(18, 37, 25, 58))
+            painter.drawEllipse(QPointF(9.5, 20.0), 1.2, 0.9)
+            painter.drawEllipse(QPointF(20.0, 11.5), 0.9, 0.7)
+            painter.drawEllipse(QPointF(15.8, 24.0), 0.7, 0.5)
+        elif variant == 1:
+            self._draw_grass_blade(painter, 10.0, 22.4, 8.6, 18.2, 10.6, 14.8)
+            self._draw_grass_blade(painter, 14.6, 22.6, 14.4, 19.2, 16.0, 16.8)
+        elif variant == 2:
+            painter.setPen(QPen(QColor(105, 137, 96, 130), 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(18.5, 22.5), QPointF(18.5, 17.2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(217, 216, 176, 185))
+            for dx, dy in ((0.0, -1.9), (-1.8, -0.6), (-1.1, 1.5), (1.1, 1.5), (1.8, -0.6)):
+                painter.drawEllipse(QPointF(18.5 + dx, 16.4 + dy), 1.0, 1.0)
+            painter.setBrush(QColor(241, 199, 106, 225))
+            painter.drawEllipse(QPointF(18.5, 16.4), 1.05, 1.05)
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(17, 32, 22, 75))
+            painter.drawEllipse(QPointF(19.0, 20.9), 3.5, 2.0)
+            painter.setBrush(QColor(127, 132, 113, 225))
+            painter.drawEllipse(QPointF(18.7, 20.3), 3.1, 2.2)
+            painter.setBrush(QColor(171, 176, 153, 165))
+            painter.drawEllipse(QPointF(17.8, 19.5), 1.1, 0.7)
+            self._draw_grass_blade(painter, 9.2, 22.0, 8.3, 18.0, 10.2, 15.2)
+
+    @staticmethod
+    def _draw_grass_blade(
+        painter: QPainter,
+        x0: float,
+        y0: float,
+        cx: float,
+        cy: float,
+        x1: float,
+        y1: float,
+    ) -> None:
+        path = QPainterPath(QPointF(x0, y0))
+        path.quadTo(QPointF(cx, cy), QPointF(x1, y1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(137, 174, 122, 130), 1.15, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawPath(path)
+
+    def _draw_player(self, painter: QPainter, cx: float, cy: float) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # warm lantern light behind the traveler
+        glow = QRadialGradient(QPointF(cx + 3.0, cy + 1.0), 30)
+        glow.setColorAt(0.0, QColor(255, 207, 112, 78))
+        glow.setColorAt(0.45, QColor(255, 207, 112, 22))
+        glow.setColorAt(1.0, QColor(255, 207, 112, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(glow))
+        painter.drawEllipse(QPointF(cx + 3.0, cy + 1.0), 30, 30)
+
+        painter.setBrush(QColor(0, 0, 0, 105))
+        painter.drawEllipse(QPointF(cx, cy + 12.0), 9.5, 3.0)
+
+        cloak = QLinearGradient(QPointF(cx, cy - 4), QPointF(cx, cy + 11))
+        cloak.setColorAt(0.0, QColor("#5d86c4"))
+        cloak.setColorAt(1.0, QColor("#2b4068"))
+        body = QPainterPath()
+        body.moveTo(cx - 7.8, cy + 10.2)
+        body.cubicTo(cx - 9.3, cy + 3.6, cx - 6.9, cy - 1.2, cx - 3.8, cy - 2.8)
+        body.lineTo(cx + 3.8, cy - 2.8)
+        body.cubicTo(cx + 6.9, cy - 1.2, cx + 9.3, cy + 3.6, cx + 7.8, cy + 10.2)
+        body.closeSubpath()
+        painter.setPen(QPen(QColor("#182a47"), 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(QBrush(cloak))
+        painter.drawPath(body)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#1b2b3d"))
+        painter.drawEllipse(QPointF(cx - 3.2, cy + 10.6), 2.4, 1.5)
+        painter.drawEllipse(QPointF(cx + 3.2, cy + 10.6), 2.4, 1.5)
+
+        painter.setBrush(QColor("#f2ad60"))
+        painter.drawRoundedRect(QRectF(cx - 4.5, cy - 3.3, 9.0, 3.1), 1.3, 1.3)
+
+        painter.setPen(QPen(QColor("#182a47"), 1.0))
+        painter.setBrush(QColor("#416594"))
+        painter.drawEllipse(QPointF(cx, cy - 8.0), 6.1, 6.1)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f4d4ae"))
+        painter.drawEllipse(QPointF(cx, cy - 6.9), 3.9, 4.0)
+
+        painter.setBrush(QColor("#1f2e3a"))
+        painter.drawEllipse(QPointF(cx - 1.35, cy - 7.0), 0.6, 0.7)
+        painter.drawEllipse(QPointF(cx + 1.35, cy - 7.0), 0.6, 0.7)
+
+        # tiny lantern hanging from the right hand
+        lantern_center = QPointF(cx + 9.0, cy + 4.0)
+        lantern_glow = QRadialGradient(lantern_center, 15)
+        lantern_glow.setColorAt(0.0, QColor(255, 221, 140, 110))
+        lantern_glow.setColorAt(0.45, QColor(255, 195, 100, 26))
+        lantern_glow.setColorAt(1.0, QColor(255, 195, 100, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(lantern_glow))
+        painter.drawEllipse(lantern_center, 15, 15)
+
+        painter.setPen(QPen(QColor("#7a5428"), 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(cx + 6.6, cy + 1.7), QPointF(cx + 8.4, cy + 2.9))
+        orb = QRadialGradient(QPointF(cx + 8.6, cy + 3.6), 3.0)
+        orb.setColorAt(0.0, QColor("#fff0b7"))
+        orb.setColorAt(0.55, QColor("#ffd27d"))
+        orb.setColorAt(1.0, QColor("#c98634"))
+        painter.setPen(QPen(QColor("#7a5428"), 0.8))
+        painter.setBrush(QBrush(orb))
+        painter.drawEllipse(QPointF(cx + 9.0, cy + 4.0), 2.3, 2.3)
+
+        painter.restore()
+
+    def _draw_chunk_labels(self, painter: QPainter, origin_x: int, origin_y: int, cols: int, rows: int, offset_x: int, offset_y: int) -> None:
+        chunk_x0 = origin_x // CHUNK_SIZE
+        chunk_y0 = origin_y // CHUNK_SIZE
+        chunk_x1 = (origin_x + cols - 1) // CHUNK_SIZE
+        chunk_y1 = (origin_y + rows - 1) // CHUNK_SIZE
+        metrics = QFontMetrics(self._chunk_label_font)
+        painter.setFont(self._chunk_label_font)
+        for cy in range(chunk_y0, chunk_y1 + 1):
+            for cx in range(chunk_x0, chunk_x1 + 1):
+                chunk_left = offset_x + (cx * CHUNK_SIZE - origin_x) * CELL_SIZE
+                chunk_top = offset_y + (cy * CHUNK_SIZE - origin_y) * CELL_SIZE
+                chunk_right = chunk_left + CHUNK_SIZE * CELL_SIZE
+                text = f"{cx}, {cy}"
+                width = metrics.horizontalAdvance(text) + 14
+                height = metrics.height() + 6
+                label_x = chunk_right - width - 8
+                label_y = chunk_top + 8
+                if label_x < offset_x + 2 or label_y < offset_y + 2:
+                    continue
+                if label_x + width > offset_x + cols * CELL_SIZE or label_y + height > offset_y + rows * CELL_SIZE - 2:
+                    continue
+                rect = QRectF(label_x, label_y, width, height)
+                painter.setPen(QPen(CHUNK_LABEL_BORDER, 1))
+                painter.setBrush(CHUNK_LABEL_BACKGROUND)
+                painter.drawRoundedRect(rect, 6, 6)
+                painter.setPen(CHUNK_LABEL_TEXT)
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
         painter = QPainter(self)
         painter.fillRect(self.rect(), CANVAS_BACKGROUND)
-        cols, rows = self.view_size()
+        cols, rows, offset_x, offset_y = self.grid_metrics()
         origin_x, origin_y = self.world.view_origin(cols, rows)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        painter.setFont(self._glyph_font)
+        target = QRectF(0, 0, CELL_SIZE, CELL_SIZE)
         for row in range(rows):
             world_y = origin_y + row
-            top = row * CELL_H
+            top = offset_y + row * CELL_SIZE
             for col in range(cols):
                 world_x = origin_x + col
                 code = self.world.tile_code(world_x, world_y)
-                glyph, color = GROUND_STYLES.get(code, ("?", QColor("#888888")))
-                painter.setPen(color)
-                painter.drawText(
-                    QRectF(col * CELL_W, top, CELL_W, CELL_H),
-                    Qt.AlignmentFlag.AlignCenter,
-                    glyph,
-                )
-
-        if self.show_chunk_borders:
-            painter.setPen(QPen(CHUNK_LINE_COLOR, 1))
-            for world_x in range(origin_x, origin_x + cols + 1):
-                if world_x % CHUNK_SIZE == 0:
-                    x = (world_x - origin_x) * CELL_W
-                    painter.drawLine(x, 0, x, rows * CELL_H)
-            for world_y in range(origin_y, origin_y + rows + 1):
-                if world_y % CHUNK_SIZE == 0:
-                    y = (world_y - origin_y) * CELL_H
-                    painter.drawLine(0, y, cols * CELL_W, y)
-
-            painter.setFont(self._label_font)
-            painter.setPen(CHUNK_LABEL_COLOR)
-            chunk_x0 = origin_x // CHUNK_SIZE
-            chunk_y0 = origin_y // CHUNK_SIZE
-            chunk_x1 = (origin_x + cols - 1) // CHUNK_SIZE
-            chunk_y1 = (origin_y + rows - 1) // CHUNK_SIZE
-            for cy in range(chunk_y0, chunk_y1 + 1):
-                for cx in range(chunk_x0, chunk_x1 + 1):
-                    px = (cx * CHUNK_SIZE - origin_x) * CELL_W
-                    py = (cy * CHUNK_SIZE - origin_y) * CELL_H
-                    if 0 <= px < cols * CELL_W and 0 <= py < rows * CELL_H:
-                        painter.drawText(px + 4, py + 12, f"{cx},{cy}")
+                pixmap = self._tile_pixmaps.get(code, self._tile_pixmaps[0])
+                target.moveTo(offset_x + col * CELL_SIZE, top)
+                painter.drawPixmap(target, pixmap, QRectF(0, 0, pixmap.width(), pixmap.height()))
 
         player_screen_x, player_screen_y = cols // 2, rows // 2
-        painter.fillRect(
-            QRectF(player_screen_x * CELL_W, player_screen_y * CELL_H, CELL_W, CELL_H),
-            PLAYER_BACKGROUND,
+        player_center_x = offset_x + (player_screen_x + 0.5) * CELL_SIZE
+        player_center_y = offset_y + (player_screen_y + 0.5) * CELL_SIZE
+
+        vignette = QRadialGradient(
+            QPointF(player_center_x, player_center_y),
+            max(self.width(), self.height()) * 0.66,
         )
-        painter.setFont(self._player_font)
-        painter.setPen(PLAYER_COLOR)
-        painter.drawText(
-            QRectF(player_screen_x * CELL_W, player_screen_y * CELL_H, CELL_W, CELL_H),
-            Qt.AlignmentFlag.AlignCenter,
-            "@",
-        )
+        vignette.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vignette.setColorAt(0.55, QColor(0, 0, 0, 0))
+        vignette.setColorAt(1.0, QColor(0, 0, 0, 72))
+        painter.fillRect(self.rect(), QBrush(vignette))
+        warm = QRadialGradient(QPointF(player_center_x, player_center_y), 160)
+        warm.setColorAt(0.0, QColor(255, 212, 120, 24))
+        warm.setColorAt(0.6, QColor(255, 212, 120, 8))
+        warm.setColorAt(1.0, QColor(255, 212, 120, 0))
+        painter.fillRect(self.rect(), QBrush(warm))
+
+        grid_rect = QRectF(offset_x, offset_y, cols * CELL_SIZE, rows * CELL_SIZE)
+        if self.show_chunk_borders:
+            painter.save()
+            painter.setClipRect(grid_rect)
+            painter.setPen(QPen(CHUNK_LINE_COLOR, 1.0, Qt.PenStyle.SolidLine))
+            for world_x in range(origin_x, origin_x + cols + 1):
+                if world_x % CHUNK_SIZE == 0:
+                    x = offset_x + (world_x - origin_x) * CELL_SIZE
+                    painter.drawLine(QPointF(x, offset_y), QPointF(x, offset_y + rows * CELL_SIZE))
+            for world_y in range(origin_y, origin_y + rows + 1):
+                if world_y % CHUNK_SIZE == 0:
+                    y = offset_y + (world_y - origin_y) * CELL_SIZE
+                    painter.drawLine(QPointF(offset_x, y), QPointF(offset_x + cols * CELL_SIZE, y))
+            self._draw_chunk_labels(painter, origin_x, origin_y, cols, rows, offset_x, offset_y)
+            painter.restore()
+
+        self._draw_player(painter, player_center_x, player_center_y)
         painter.end()
 
 
@@ -203,69 +441,226 @@ class MainWindow(QMainWindow):
     def __init__(self, world: World) -> None:
         super().__init__()
         self.world = world
+        self._new_world_action: QAction | None = None
+        self._quit_action: QAction | None = None
+        self._help_action: QAction | None = None
 
         central = QWidget(self)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        central.setObjectName("appRoot")
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
         self.canvas = GameCanvas(world, central)
         self.canvas.worldChanged.connect(self._refresh_hud)
         self.canvas.worldError.connect(self._on_world_error)
-        self.canvas.chunkBordersChanged.connect(self._sync_chunk_action)
-        layout.addWidget(self.canvas, 1)
+        self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
 
-        self.stats_label = QLabel(central)
-        self.stats_label.setObjectName("stats")
-        self.stats_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.stats_label)
-
-        self.hint_label = QLabel(central)
-        self.hint_label.setObjectName("hint")
-        self.hint_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.hint_label)
-
-        central.setStyleSheet(
-            "QLabel#stats { color: #d6e2d0; background: #0e1711; "
-            "padding: 8px 12px 2px 12px; "
-            "font-family: 'Cascadia Mono', 'Consolas', 'Microsoft YaHei UI'; font-size: 10pt; }"
-            "QLabel#hint { color: #7f9482; background: #0e1711; "
-            "padding: 2px 12px 8px 12px; "
-            "font-family: 'Cascadia Mono', 'Consolas', 'Microsoft YaHei UI'; font-size: 9pt; }"
-        )
+        root.addWidget(self._build_topbar(central))
+        root.addWidget(self.canvas, 1)
+        root.addWidget(self._build_bottombar(central))
+        central.setStyleSheet(self._stylesheet())
         self.setCentralWidget(central)
-        self.setMinimumSize(640, 480)
+        self.setWindowIcon(logo_icon())
+        self.setMinimumSize(920, 560)
         self.resize(1000, 720)
 
-        self._build_menus()
+        self._install_shortcuts()
         self._refresh_hud()
         self.canvas.setFocus()
 
-    def _build_menus(self) -> None:
-        file_menu = self.menuBar().addMenu("文件")
-        new_world_action = QAction("新世界…", self)
-        new_world_action.setShortcut(QKeySequence("Ctrl+N"))
-        new_world_action.triggered.connect(self._prompt_new_world)
-        file_menu.addAction(new_world_action)
+    # -------------------------------------------------------------- chrome
 
-        quit_action = QAction("退出", self)
-        quit_action.setShortcut(QKeySequence("Ctrl+Q"))
-        quit_action.triggered.connect(self.close)
-        file_menu.addAction(quit_action)
+    @staticmethod
+    def _stylesheet() -> str:
+        return """
+        QWidget#appRoot { background-color: #0b120e; }
+        QFrame#topbar {
+            background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #131e17, stop:1 #0f1813);
+            border: none;
+            border-bottom: 1px solid #1e2d24;
+        }
+        QLabel#brand {
+            color: #f1f7f2;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 14pt;
+            font-weight: 600;
+        }
+        QLabel#subtitle {
+            color: #7f9585;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+        }
+        QLabel#chip {
+            color: #d8e5da;
+            background-color: #19261e;
+            border: 1px solid #293a2f;
+            border-radius: 13px;
+            padding: 5px 12px;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9pt;
+        }
+        QPushButton#button {
+            color: #dbe8df;
+            background-color: #1a2820;
+            border: 1px solid #2c3e32;
+            border-radius: 9px;
+            padding: 6px 14px;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9.5pt;
+        }
+        QPushButton#button:hover { background-color: #22362a; border-color: #3a5243; }
+        QPushButton#button:pressed { background-color: #16231b; }
+        QPushButton#button:checked {
+            background-color: #347c58;
+            border-color: #52a37b;
+            color: #f4fff8;
+        }
+        QPushButton#button:checked:hover { background-color: #3b8862; border-color: #5ab58a; }
+        QPushButton#primaryButton {
+            color: #f4fff8;
+            background-color: #327150;
+            border: 1px solid #3e8560;
+            border-radius: 9px;
+            padding: 6px 14px;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9.5pt;
+            font-weight: 600;
+        }
+        QPushButton#primaryButton:hover { background-color: #3b805b; border-color: #4a9270; }
+        QPushButton#primaryButton:pressed { background-color: #286143; }
+        QPushButton#iconButton {
+            color: #dbe8df;
+            background-color: #1a2820;
+            border: 1px solid #2c3e32;
+            border-radius: 17px;
+            font-family: 'Segoe UI';
+            font-size: 11pt;
+            font-weight: 600;
+            padding: 0px;
+        }
+        QPushButton#iconButton:hover { background-color: #22362a; border-color: #3a5243; }
+        QFrame#bottombar {
+            background-color: #0a110d;
+            border: none;
+            border-top: 1px solid #17231c;
+        }
+        QLabel#hint {
+            color: #819586;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+        }
+        QLabel#path {
+            color: #627769;
+            font-family: 'Cascadia Mono', 'Consolas';
+            font-size: 8pt;
+        }
+        """
 
-        view_menu = self.menuBar().addMenu("视图")
-        self.chunk_action = QAction("显示区块边界  [C]", self)
-        self.chunk_action.setCheckable(True)
-        # No QAction shortcut for the single letter C: it would steal the letter
-        # from the seed input dialog. The canvas handles C only while focused.
-        self.chunk_action.toggled.connect(self.canvas.set_show_chunk_borders)
-        view_menu.addAction(self.chunk_action)
+    def _build_topbar(self, parent: QWidget) -> QFrame:
+        topbar = QFrame(parent)
+        topbar.setObjectName("topbar")
+        topbar.setFrameShape(QFrame.Shape.NoFrame)
+        topbar.setFixedHeight(64)
+        layout = QHBoxLayout(topbar)
+        layout.setContentsMargins(16, 8, 16, 8)
+        layout.setSpacing(10)
 
-        help_menu = self.menuBar().addMenu("帮助")
-        help_action = QAction("操作说明", self)
-        help_action.setShortcut(QKeySequence("F1"))
-        help_action.triggered.connect(self._show_help)
-        help_menu.addAction(help_action)
+        layout.addWidget(LogoWidget(topbar))
+        brand = QVBoxLayout()
+        brand.setSpacing(0)
+        title = QLabel("世界生成原型", topbar)
+        title.setObjectName("brand")
+        subtitle = QLabel("空地 · 种子驱动区块", topbar)
+        subtitle.setObjectName("subtitle")
+        brand.addWidget(title)
+        brand.addWidget(subtitle)
+        layout.addLayout(brand)
+        layout.addSpacing(8)
+
+        self.seed_label = QLabel("", topbar)
+        self.seed_label.setObjectName("chip")
+        self.seed_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.seed_label.setAccessibleName("世界种子")
+        layout.addWidget(self.seed_label)
+
+        self.stats_label = QLabel("", topbar)
+        self.stats_label.setObjectName("chip")
+        self.stats_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.stats_label.setAccessibleName("位置、区块与已生成数量")
+        layout.addWidget(self.stats_label)
+        layout.addStretch(1)
+
+        self.chunk_button = QPushButton("区块边界", topbar)
+        self.chunk_button.setObjectName("button")
+        self.chunk_button.setCheckable(True)
+        self.chunk_button.setAccessibleName("显示区块边界")
+        self.chunk_button.setToolTip("显示/隐藏区块边界（C）")
+        self.chunk_button.setAutoDefault(False)
+        self.chunk_button.setDefault(False)
+        self.chunk_button.toggled.connect(self.canvas.set_show_chunk_borders)
+        self.chunk_button.clicked.connect(self.canvas.setFocus)
+        layout.addWidget(self.chunk_button)
+
+        new_button = QPushButton("新世界", topbar)
+        new_button.setObjectName("primaryButton")
+        new_button.setAccessibleName("新世界")
+        new_button.setToolTip("输入种子创建新世界（Ctrl+N）")
+        new_button.setAutoDefault(False)
+        new_button.setDefault(False)
+        new_button.clicked.connect(self._prompt_new_world)
+        layout.addWidget(new_button)
+
+        help_button = QPushButton("?")
+        help_button.setObjectName("iconButton")
+        help_button.setAccessibleName("操作说明")
+        help_button.setToolTip("操作说明（F1）")
+        help_button.setFixedSize(34, 34)
+        help_button.setAutoDefault(False)
+        help_button.setDefault(False)
+        help_button.clicked.connect(self._show_help)
+        layout.addWidget(help_button)
+        return topbar
+
+    def _build_bottombar(self, parent: QWidget) -> QFrame:
+        bottombar = QFrame(parent)
+        bottombar.setObjectName("bottombar")
+        bottombar.setFrameShape(QFrame.Shape.NoFrame)
+        bottombar.setFixedHeight(32)
+        layout = QHBoxLayout(bottombar)
+        layout.setContentsMargins(16, 4, 16, 8)
+        layout.setSpacing(10)
+        self.hint_label = QLabel(
+            "方向键 移动   ·   C 区块边界   ·   Ctrl+N 新世界   ·   F1 帮助",
+            bottombar,
+        )
+        self.hint_label.setObjectName("hint")
+        self.hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.hint_label)
+        layout.addStretch(1)
+        self.path_label = QLabel("", bottombar)
+        self.path_label.setObjectName("path")
+        self.path_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.path_label)
+        return bottombar
+
+    def _install_shortcuts(self) -> None:
+        self._new_world_action = QAction(self)
+        self._new_world_action.setShortcut(QKeySequence("Ctrl+N"))
+        self._new_world_action.triggered.connect(self._prompt_new_world)
+        self.addAction(self._new_world_action)
+
+        self._quit_action = QAction(self)
+        self._quit_action.setShortcut(QKeySequence("Ctrl+Q"))
+        self._quit_action.triggered.connect(self.close)
+        self.addAction(self._quit_action)
+
+        self._help_action = QAction(self)
+        self._help_action.setShortcut(QKeySequence("F1"))
+        self._help_action.triggered.connect(self._show_help)
+        self.addAction(self._help_action)
+
+    # -------------------------------------------------------------- state
 
     def _display_save_path(self) -> str:
         path = self.world.save_path
@@ -277,27 +672,30 @@ class MainWindow(QMainWindow):
     def _refresh_hud(self) -> None:
         world = self.world
         cx, cy = world.player_chunk
-        generated = f"已生成 {world.chunk_count} 区块"
+        shown_seed = world.seed if len(world.seed) <= 24 else world.seed[:21] + "…"
+        self.seed_label.setText(f"种子  {shown_seed}")
+        self.seed_label.setToolTip(world.seed)
+        generated = f"已生成 {world.chunk_count} 块"
         if world.last_view_generated > 0:
-            generated += f" · 本次新增 {world.last_view_generated}"
+            generated += f"   ·   新增 {world.last_view_generated}"
         self.stats_label.setText(
-            f"种子 {world.seed}   ·   位置 ({world.x}, {world.y})   ·   "
-            f"区块 ({cx}, {cy})   ·   {generated}"
+            f"位置  ({world.x}, {world.y})   ·   区块  ({cx}, {cy})   ·   {generated}"
         )
-        self.hint_label.setText(
-            "方向键 移动   C 区块边界   Ctrl+N 新世界   F1 帮助   ·   "
-            f"自动保存: {self._display_save_path()}"
-        )
+        path_text = self._display_save_path()
+        if len(path_text) > 44:
+            path_text = "…" + path_text[-43:]
+        self.path_label.setText(f"自动保存  {path_text}")
+        self.path_label.setToolTip(str(world.save_path))
         self.setWindowTitle(f"{WINDOW_TITLE} · 种子 {world.seed}")
 
     def _on_world_error(self, message: str) -> None:
         print(f"[adventure] {message}", file=sys.stderr)
-        self.hint_label.setText(f"存档错误：{message}")
+        self.path_label.setText(f"存档错误：{message}")
 
-    def _sync_chunk_action(self, checked: bool) -> None:
-        self.chunk_action.blockSignals(True)
-        self.chunk_action.setChecked(checked)
-        self.chunk_action.blockSignals(False)
+    def _sync_chunk_button(self, checked: bool) -> None:
+        self.chunk_button.blockSignals(True)
+        self.chunk_button.setChecked(checked)
+        self.chunk_button.blockSignals(False)
 
     def _set_world(self, world: World) -> None:
         self.world = world
@@ -341,9 +739,9 @@ class MainWindow(QMainWindow):
             self,
             "操作说明",
             "方向键：上下左右移动一格\n"
-            "C：显示/隐藏区块边界与区块坐标\n"
-            "Ctrl+N：输入种子，创建新世界（会覆盖当前存档）\n"
-            "F1：操作说明\n\n"
+            "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
+            "Ctrl+N 或“新世界”：输入种子，创建新世界（会覆盖当前存档）\n"
+            "F1 或“?”：操作说明\n\n"
             "每次移动或新生成区块后都会自动保存。",
         )
         self.canvas.setFocus()
