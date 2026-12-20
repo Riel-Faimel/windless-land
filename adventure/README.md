@@ -163,7 +163,7 @@ python scripts/adventure-screenshot.py
   - 绑定持久化 1 项：写入、覆盖、坏文件/缺字段处理。
   - HTTP 适配器 4 项：读取 `saves/session.json`、带 token 请求本地 API、解析响应；缺失/损坏/错误应用/错误版本会话文件；API 错误保留状态码与服务端消息；游戏关闭后的连接错误。
 
-UI 测试强制使用 `QT_QPA_PLATFORM=offscreen`，不会弹出窗口。Node 测试使用 Node 内置测试运行器和一个进程内 mock HTTP 服务，不需要真实游戏在运行。插件在 DSH 中加载后的实际联机效果已通过当前会话里的 `adventure_*` 工具验证。
+UI 测试强制使用 `QT_QPA_PLATFORM=offscreen`，不会弹出窗口。Node 测试使用 Node 内置测试运行器和一个进程内 mock HTTP 服务，不需要真实游戏在运行。插件在 DSH 中加载后的实际联机效果已通过当前会话里的 `adventure_*` 工具验证；附近事件回调也已实测：人类离开 5×5 范围后，事件通过 DSH followup 自动唤醒绑定的智能体。
 
 ## 代码结构
 
