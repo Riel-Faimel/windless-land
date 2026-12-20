@@ -3,5 +3,8 @@ _scratch/
 dev-data/
 plugin/data/
 node_modules/
+saves/
+__pycache__/
+*.pyc
 *.log
 *.tmp
