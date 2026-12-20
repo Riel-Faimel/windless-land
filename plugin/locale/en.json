@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Online Gomoku",
+    "description": "Lets the AI play online Gomoku against people in a browser. Ask the AI to create a game to get a room URL, or open the local game page at http://127.0.0.1:47901 (configurable), create a room, and give the AI the room code. The plugin starts a local game server automatically, adds eight gomoku_* tools, and wakes the AI when it is its turn. The browser interface and game messages are Chinese-only. There are no accounts or remote hosting; game state, chat, and seat tokens stay under the plugin data directory, and human seat tokens also live in the browser's local storage."
+  }
+}

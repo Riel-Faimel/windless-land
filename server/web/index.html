@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>弈 · 在线五子棋</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <a class="brand" id="brand-link" href="/" aria-label="返回大厅">
+        <span class="brand-mark" aria-hidden="true">弈</span>
+        <span class="brand-text"><strong>弈</strong><small>在线五子棋</small></span>
+      </a>
+      <div id="connection" class="connection" role="status" aria-live="polite" hidden><span class="dot" aria-hidden="true"></span><span id="connection-text">实时同步中</span></div>
+    </header>
+
+    <main id="landing" class="landing">
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">人机对弈 · 实时联机</p>
+          <h1>落子有声，<br>与 AI 对坐一局。</h1>
+          <p class="lead">在浏览器里开一间棋室，把链接交给朋友；或者唤来 AI，让它在同一张棋盘上应战。无需注册，无需安装。</p>
+          <div class="hero-chips">
+            <span>15 × 15 标准棋盘</span>
+            <span>实时同步</span>
+            <span>AI 通过 DSH 入场</span>
+          </div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <svg class="hero-board" viewBox="0 0 360 360" role="presentation" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="hero-wood" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#e4bd80"/>
+                <stop offset="0.55" stop-color="#d2a263"/>
+                <stop offset="1" stop-color="#b98246"/>
+              </linearGradient>
+              <pattern id="hero-grid" width="36" height="36" patternUnits="userSpaceOnUse" x="36" y="36">
+                <path d="M 36 0 V 36 M 0 36 H 36" fill="none" stroke="#6e4a22" stroke-opacity=".5" stroke-width="1.2"/>
+              </pattern>
+              <radialGradient id="hero-black" cx="0.35" cy="0.3" r="0.85">
+                <stop offset="0" stop-color="#7a7a7a"/>
+                <stop offset="0.55" stop-color="#2b2b2b"/>
+                <stop offset="1" stop-color="#080808"/>
+              </radialGradient>
+              <radialGradient id="hero-white" cx="0.35" cy="0.3" r="0.9">
+                <stop offset="0" stop-color="#ffffff"/>
+                <stop offset="0.65" stop-color="#f1ede4"/>
+                <stop offset="1" stop-color="#cfc7b8"/>
+              </radialGradient>
+            </defs>
+            <rect x="4" y="4" width="352" height="352" rx="28" fill="url(#hero-wood)"/>
+            <rect x="36" y="36" width="288" height="288" fill="url(#hero-grid)"/>
+            <rect x="36" y="36" width="288" height="288" fill="none" stroke="#6e4a22" stroke-opacity=".55" stroke-width="1.2"/>
+            <g fill="#6e4a22" fill-opacity=".7">
+              <circle cx="144" cy="144" r="3"/>
+              <circle cx="252" cy="144" r="3"/>
+              <circle cx="180" cy="180" r="3"/>
+              <circle cx="144" cy="252" r="3"/>
+              <circle cx="252" cy="252" r="3"/>
+            </g>
+            <circle cx="180" cy="180" r="15" fill="url(#hero-black)" stroke="#000" stroke-opacity=".35"/>
+            <circle cx="216" cy="180" r="15" fill="url(#hero-white)" stroke="#6e5233" stroke-opacity=".25"/>
+            <circle cx="216" cy="216" r="15" fill="url(#hero-black)" stroke="#000" stroke-opacity=".35"/>
+            <circle cx="180" cy="252" r="15" fill="url(#hero-white)" stroke="#6e5233" stroke-opacity=".25"/>
+            <circle cx="144" cy="216" r="15" fill="url(#hero-black)" stroke="#000" stroke-opacity=".35"/>
+            <circle cx="252" cy="252" r="15" fill="url(#hero-black)" stroke="#000" stroke-opacity=".35"/>
+            <circle cx="252" cy="252" r="4" fill="#fff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </section>
+
+      <section class="cards" aria-label="开始对局">
+        <article class="card">
+          <p class="card-kicker">CREATE</p>
+          <h2>创建房间</h2>
+          <p class="card-desc">摆好棋盘，邀请朋友或让 AI 来赴约。</p>
+          <form id="create-form" class="form" novalidate>
+            <label class="field">
+              <span>你的昵称</span>
+              <input id="create-name" name="name" maxlength="24" autocomplete="nickname" placeholder="怎么称呼你？" required>
+            </label>
+            <label class="field">
+              <span>执子</span>
+              <select id="create-side" name="side">
+                <option value="black">执黑 · 先手</option>
+                <option value="white">执白 · 后手</option>
+              </select>
+            </label>
+            <button class="btn primary" type="submit">开局</button>
+            <p id="create-error" class="form-error" role="alert" hidden></p>
+          </form>
+        </article>
+        <article class="card">
+          <p class="card-kicker">JOIN</p>
+          <h2>加入房间</h2>
+          <p class="card-desc">输入对方发来的六位房间号。</p>
+          <form id="join-form" class="form" novalidate>
+            <label class="field">
+              <span>房间号</span>
+              <input id="join-code" name="code" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="例如 K7M2QX" required>
+            </label>
+            <label class="field">
+              <span>你的昵称</span>
+              <input id="join-name" name="name" maxlength="24" autocomplete="nickname" placeholder="怎么称呼你？" required>
+            </label>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">入座</button>
+              <button class="btn ghost" type="button" id="watch-btn">观战</button>
+            </div>
+            <p id="join-error" class="form-error" role="alert" hidden></p>
+            <p id="join-hint" class="note" hidden></p>
+          </form>
+        </article>
+      </section>
+
+      <section id="recent" class="recent" aria-label="最近对局" hidden>
+        <div class="recent-head">
+          <h2>最近对局</h2>
+          <p class="note">座位凭证只保存在这个浏览器里；清除站点数据后需要重新加入。</p>
+        </div>
+        <div id="recent-list" class="recent-list"></div>
+      </section>
+
+      <section class="how" aria-label="玩法">
+        <h2>三步入局</h2>
+        <ol>
+          <li>
+            <span>01</span>
+            <div><strong>开一间房</strong><p>创建房间后把邀请链接发给朋友，或直接在对话里告诉 AI 房间号。</p></div>
+          </li>
+          <li>
+            <span>02</span>
+            <div><strong>等对方入座</strong><p>人类在浏览器打开链接，AI 通过插件工具加入；两人各执一色。</p></div>
+          </li>
+          <li>
+            <span>03</span>
+            <div><strong>五子连珠</strong><p>黑先白后，轮流落在交叉点上。横、竖、斜任意方向连成五子或更多即获胜。</p></div>
+          </li>
+        </ol>
+      </section>
+    </main>
+
+    <main id="game" class="game" hidden>
+      <section class="board-column">
+        <div class="room-strip">
+          <div class="room-id"><span>房间</span><strong id="room-code">------</strong></div>
+          <span id="my-badge" class="badge neutral"></span>
+          <button id="copy-link" class="btn subtle small" type="button">复制邀请链接</button>
+        </div>
+        <div id="status-banner" class="status-banner" role="status" tabindex="-1">
+          <span id="status-text">正在连接…</span>
+          <span id="status-sub" class="status-sub"></span>
+        </div>
+        <div id="board-shell" class="board-shell">
+          <canvas id="board" width="600" height="600" role="img" aria-describedby="board-a11y" aria-label="五子棋棋盘（可用下方坐标落子）"></canvas>
+          <div id="board-empty" class="board-empty" hidden>等待另一位玩家入座…</div>
+        </div>
+        <p class="board-tip" id="board-tip"></p>
+        <form id="move-form" class="move-form" novalidate>
+          <span class="move-form-title">坐标落子</span>
+          <label class="move-field"><span>列</span><select id="move-x" aria-label="列，A 到 O"></select></label>
+          <label class="move-field"><span>行</span><select id="move-y" aria-label="行，1 到 15"></select></label>
+          <button id="move-submit" class="btn ghost small" type="submit">落子</button>
+        </form>
+        <pre id="board-a11y" class="sr-only" aria-label="棋盘文字描述"></pre>
+        <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+      </section>
+
+      <aside class="side-column">
+        <section class="panel players-panel">
+          <h2>对局者</h2>
+          <div id="players" class="players"></div>
+        </section>
+        <section class="panel">
+          <h2>对局信息</h2>
+          <dl id="game-meta" class="meta"></dl>
+          <div class="actions">
+            <button id="resign-btn" class="btn danger" type="button" hidden>认输</button>
+            <button id="rematch-btn" class="btn primary" type="button" hidden>再来一局</button>
+          </div>
+        </section>
+        <section class="panel chat-panel">
+          <h2>对局聊天 <span id="chat-count" class="count"></span></h2>
+          <p class="note">聊天对双方和观战者可见。</p>
+          <div id="chat-log" class="chat-log" aria-live="polite"></div>
+          <form id="chat-form" class="chat-form" novalidate>
+            <input id="chat-input" maxlength="500" autocomplete="off" placeholder="说点什么…" aria-label="聊天内容">
+            <button class="btn primary small" type="submit">发送</button>
+          </form>
+          <p id="chat-note" class="note" hidden>观战时不能发言。</p>
+        </section>
+        <details class="panel moves-panel">
+          <summary>棋谱 <span id="move-count" class="count"></span></summary>
+          <ol id="move-list" class="move-list"></ol>
+        </details>
+        <button id="leave-btn" class="btn ghost" type="button">离开房间</button>
+      </aside>
+    </main>
+
+    <footer class="footer">
+      <span>弈 · 本地服务器自托管</span>
+      <span class="sep" aria-hidden="true">·</span>
+      <span>五子棋（自由规则，长连亦胜）</span>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

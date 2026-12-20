@@ -1,0 +1,8 @@
+- insert:
+    - id: yam-gomoku
+      name: '@local/yam-gomoku'
+      config:
+        port: 47901
+        bind: 127.0.0.1
+        autoStart: true
+        notify: true

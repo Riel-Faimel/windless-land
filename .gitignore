@@ -1,0 +1,7 @@
+.cache/
+_scratch/
+dev-data/
+plugin/data/
+node_modules/
+*.log
+*.tmp

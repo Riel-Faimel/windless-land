@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e0b678"/>
+      <stop offset="1" stop-color="#b27f45"/>
+    </linearGradient>
+    <radialGradient id="stone-black" cx="0.35" cy="0.3" r="0.85">
+      <stop offset="0" stop-color="#7a7a7a"/>
+      <stop offset="0.55" stop-color="#2b2b2b"/>
+      <stop offset="1" stop-color="#080808"/>
+    </radialGradient>
+    <radialGradient id="stone-white" cx="0.35" cy="0.3" r="0.9">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.65" stop-color="#f1ede4"/>
+      <stop offset="1" stop-color="#cfc7b8"/>
+    </radialGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#bg)"/>
+  <g fill="none" stroke="#6a4520" stroke-opacity="0.55" stroke-width="1.4">
+    <path d="M16 12 V52 M28 12 V52 M40 12 V52 M52 12 V52"/>
+    <path d="M12 16 H52 M12 28 H52 M12 40 H52 M12 52 H52"/>
+  </g>
+  <circle cx="28" cy="28" r="7" fill="url(#stone-black)"/>
+  <circle cx="40" cy="28" r="7" fill="url(#stone-white)" stroke="#7a5b35" stroke-opacity="0.3"/>
+  <circle cx="28" cy="40" r="7" fill="url(#stone-white)" stroke="#7a5b35" stroke-opacity="0.3"/>
+  <circle cx="40" cy="40" r="7" fill="url(#stone-black)"/>
+</svg>
