@@ -118,7 +118,7 @@ class WorldGenerationTests(unittest.TestCase):
         original = world.chunks[key]
         rows = [list(row) for row in original.tiles]
         rows[0][0] = 1 if rows[0][0] != 1 else 2
-        world.chunks[key] = Chunk(original.cx, original.cy, tuple(tuple(row) for row in rows))
+        world.chunk_manager.put_chunk(Chunk(original.cx, original.cy, tuple(tuple(row) for row in rows)))
         mutated_value = world.chunks[key].tile(0, 0)
         world.save()
 

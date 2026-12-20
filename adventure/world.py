@@ -1,257 +1,75 @@
-"""Deterministic, lazy, save-backed world generation for the adventure prototype.
+"""The top-level world manager.
 
-The only terrain type in this milestone is empty land. Every empty-land tile
-also carries a seed-derived surface variant (0..3) so that seed changes and
-viewport scrolling are visible; the variant is stored together with the tile.
-The chunk/save pipeline, not the variety of terrain, is the point here.
+``World`` composes a terrain manager and an actor manager. It coordinates their
+shared concerns (locking, revision accounting and persistence) while leaving
+chunk ownership and actor behavior to the managers themselves.  The lower-level
+names are re-exported here so existing callers and save-format code keep a
+stable import location.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import secrets
 import threading
 import time
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-CHUNK_SIZE = 16
+from .actors import (
+    DEFAULT_COMPANION_NAME,
+    DEFAULT_HUMAN_NAME,
+    MAX_COMPANION_NAME_LENGTH,
+    MAX_COMPANION_STEPS,
+    MAX_SPEECH_LENGTH,
+    Actor,
+    ActorManager,
+    Companion,
+    Human,
+    JoinOutcome,
+    MoveOutcome,
+    TerrainProbe,
+    normalize_actor_name,
+    normalize_companion_name,
+)
+from .errors import InvalidSeedError, SaveError, WorldError
+from .managed import ManagedObject
+from .seeds import normalize_seed, random_seed, seed_value
+from .terrain import (
+    CHUNK_SIZE,
+    EMPTY_VARIANTS,
+    GENERATOR_ID,
+    TERRAIN_EMPTY,
+    VARIANTS_PER_TERRAIN,
+    Chunk,
+    ChunkManager,
+    chunk_key,
+    generate_chunk,
+    ground_variant,
+    is_walkable,
+    parse_chunk_key,
+    terrain_name,
+    tile_terrain,
+    tile_variant,
+)
+
 SAVE_FORMAT = 2
 SUPPORTED_SAVE_FORMATS = (1, 2)
-GENERATOR_ID = "empty-v1"
-TERRAIN_EMPTY = 0
-VARIANTS_PER_TERRAIN = 16
-EMPTY_VARIANTS = 4
-MAX_COMPANION_NAME_LENGTH = 24
-MAX_COMPANION_STEPS = 64
-MAX_SPEECH_LENGTH = 160
-DEFAULT_COMPANION_NAME = "DeepSeek"
-
-_MASK64 = (1 << 64) - 1
-
-
-class WorldError(Exception):
-    """Base class for world/save failures."""
-
-
-class SaveError(WorldError):
-    """Raised when a save cannot be read or written."""
-
-
-class InvalidSeedError(WorldError, ValueError):
-    """Raised when an unusable seed is supplied."""
-
-
-def random_seed() -> str:
-    """Return a short human-readable seed for a new world."""
-    return secrets.token_hex(4)
-
-
-def normalize_seed(seed: str | int | None) -> str:
-    if isinstance(seed, bool):
-        raise InvalidSeedError("种子必须是非空文本或整数。")
-    if isinstance(seed, int):
-        seed = str(seed)
-    if not isinstance(seed, str):
-        raise InvalidSeedError("种子必须是非空文本或整数。")
-    value = seed.strip()
-    if value == "":
-        raise InvalidSeedError("种子不能为空。")
-    return value
-
-
-def seed_value(seed: str) -> int:
-    """Hash a seed string into a stable 64-bit integer."""
-    return int.from_bytes(hashlib.blake2b(seed.encode("utf-8"), digest_size=8).digest(), "little")
-
-
-def _mix64(value: int) -> int:
-    value &= _MASK64
-    value ^= value >> 30
-    value = (value * 0xBF58476D1CE4E5B9) & _MASK64
-    value ^= value >> 27
-    value = (value * 0x94D049BB133111EB) & _MASK64
-    value ^= value >> 31
-    return value & _MASK64
-
-
-def ground_variant(seed_int: int, world_x: int, world_y: int) -> int:
-    """Return a deterministic empty-ground visual variant (0..3)."""
-    value = seed_int
-    value ^= (world_x * 0x9E3779B97F4A7C15) & _MASK64
-    value ^= (world_y * 0xC2B2AE3D27D4EB4F) & _MASK64
-    value = _mix64(value)
-    bucket = (value >> 32) & 0xFF
-    if bucket < 150:
-        return 0
-    if bucket < 205:
-        return 1
-    if bucket < 236:
-        return 2
-    return 3
-
-
-def tile_terrain(code: int) -> int:
-    return code // VARIANTS_PER_TERRAIN
-
-
-def tile_variant(code: int) -> int:
-    return code % VARIANTS_PER_TERRAIN
-
-
-def is_walkable(code: int) -> bool:
-    return tile_terrain(code) == TERRAIN_EMPTY
-
-
-def terrain_name(code: int) -> str:
-    return "empty" if tile_terrain(code) == TERRAIN_EMPTY else "unknown"
-
-
-def _validate_tile_code(code: Any) -> int:
-    if isinstance(code, bool) or not isinstance(code, int):
-        raise ValueError(f"invalid tile code: {code!r}")
-    # Only the current empty-v1 generator's variants are legal in a save.
-    if code < 0 or code >= EMPTY_VARIANTS:
-        raise ValueError(f"tile code out of range for {GENERATOR_ID}: {code!r}")
-    return code
-
-
-@dataclass(frozen=True, slots=True)
-class Chunk:
-    """A fixed-size square of generated tiles."""
-
-    cx: int
-    cy: int
-    tiles: tuple[tuple[int, ...], ...]
-
-    def __post_init__(self) -> None:
-        if len(self.tiles) != CHUNK_SIZE:
-            raise ValueError(f"chunk must have {CHUNK_SIZE} rows")
-        rows: list[tuple[int, ...]] = []
-        for row in self.tiles:
-            if len(row) != CHUNK_SIZE:
-                raise ValueError(f"chunk row must have {CHUNK_SIZE} cells")
-            rows.append(tuple(_validate_tile_code(code) for code in row))
-        object.__setattr__(self, "tiles", tuple(rows))
-
-    def tile(self, local_x: int, local_y: int) -> int:
-        return self.tiles[local_y][local_x]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"tiles": [list(row) for row in self.tiles]}
-
-    @classmethod
-    def from_dict(cls, cx: int, cy: int, payload: Any) -> "Chunk":
-        if not isinstance(payload, dict):
-            raise ValueError("chunk payload must be an object")
-        rows = payload.get("tiles")
-        if not isinstance(rows, list) or len(rows) != CHUNK_SIZE:
-            raise ValueError(f"chunk tiles must contain {CHUNK_SIZE} rows")
-        normalized: list[tuple[int, ...]] = []
-        for row in rows:
-            if not isinstance(row, (list, tuple)) or len(row) != CHUNK_SIZE:
-                raise ValueError(f"chunk row must contain {CHUNK_SIZE} cells")
-            normalized.append(tuple(row))
-        return cls(cx, cy, tuple(normalized))
-
-
-def generate_chunk(seed: str, cx: int, cy: int, *, seed_int: int | None = None) -> Chunk:
-    """Generate one chunk deterministically from the seed and chunk coordinates.
-
-    Nothing outside the requested chunk is inspected or generated, so this is
-    safe to call lazily in any order.
-    """
-    base = seed_value(seed) if seed_int is None else seed_int
-    rows: list[tuple[int, ...]] = []
-    for local_y in range(CHUNK_SIZE):
-        world_y = cy * CHUNK_SIZE + local_y
-        rows.append(tuple(
-            ground_variant(base, cx * CHUNK_SIZE + local_x, world_y)
-            for local_x in range(CHUNK_SIZE)
-        ))
-    return Chunk(cx, cy, tuple(rows))
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def chunk_key(cx: int, cy: int) -> str:
-    return f"{cx},{cy}"
-
-
-def parse_chunk_key(key: str) -> tuple[int, int]:
-    if not isinstance(key, str):
-        raise ValueError("chunk key must be a string")
-    parts = key.split(",")
-    if len(parts) != 2 or not all(part.strip() for part in parts):
-        raise ValueError(f"invalid chunk key: {key!r}")
-    return int(parts[0]), int(parts[1])
-
-
-def _require_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer")
-    return value
-
-
-def normalize_companion_name(name: Any) -> str:
-    if not isinstance(name, str):
-        raise ValueError("companion name must be a string")
-    value = name.strip()
-    if value == "":
-        raise ValueError("companion name must not be empty")
-    if len(value) > MAX_COMPANION_NAME_LENGTH:
-        raise ValueError(f"companion name must be at most {MAX_COMPANION_NAME_LENGTH} characters")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ValueError("companion name must not contain control characters")
-    return value
-
-
-@dataclass(frozen=True, slots=True)
-class Companion:
-    """The AI-controlled companion in the shared world."""
-
-    name: str
-    x: int
-    y: int
-    steps: int = 0
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "name", normalize_companion_name(self.name))
-        _require_int(self.x, "companion.x")
-        _require_int(self.y, "companion.y")
-        steps = _require_int(self.steps, "companion.steps")
-        if steps < 0:
-            raise ValueError("companion.steps must not be negative")
-        object.__setattr__(self, "steps", steps)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "x": self.x, "y": self.y, "steps": self.steps}
-
-    @classmethod
-    def from_dict(cls, payload: Any) -> "Companion":
-        if not isinstance(payload, dict):
-            raise ValueError("companion payload must be an object")
-        return cls(
-            name=payload.get("name"),
-            x=payload.get("x"),
-            y=payload.get("y"),
-            steps=payload.get("steps", 0),
-        )
-
-
 class World:
-    """A lazy infinite world plus its player and save file."""
+    """Manager for one save: composes terrain and actor managers."""
 
     def __init__(
         self,
         *,
-        seed: str,
+        seed: str | int | None,
         save_path: str | Path,
         chunks: dict[tuple[int, int], Chunk] | None = None,
         x: int = 0,
@@ -261,23 +79,36 @@ class World:
         created_at: str | None = None,
         updated_at: str | None = None,
     ) -> None:
-        if companion is not None and not isinstance(companion, Companion):
-            raise TypeError("companion must be a Companion or None")
         self._lock = threading.RLock()
-        self.seed = normalize_seed(seed)
-        self.seed_int = seed_value(self.seed)
+        self._chunk_manager = ChunkManager(seed=seed, chunks=chunks)
+        self._actor_manager = ActorManager(
+            human=Human(DEFAULT_HUMAN_NAME, int(x), int(y), int(steps)),
+            companion=companion,
+            terrain=self._chunk_manager,
+        )
         self.save_path = Path(save_path)
-        self.chunks: dict[tuple[int, int], Chunk] = dict(chunks or {})
-        self.x = int(x)
-        self.y = int(y)
-        self.steps = int(steps)
-        self.companion = companion
-        self.companion_speech: tuple[str, float] | None = None
         self.revision = 0
         self.created_at = created_at or _utc_now()
         self.updated_at = updated_at or self.created_at
         self.last_saved_at: float | None = None
         self.last_view_generated = 0
+
+    # -------------------------------------------------------------- managers
+
+    @property
+    def chunk_manager(self) -> ChunkManager:
+        """The composed terrain manager (read-only facade)."""
+        return self._chunk_manager
+
+    @property
+    def actor_manager(self) -> ActorManager:
+        """The composed actor manager (read-only facade)."""
+        return self._actor_manager
+
+    @property
+    def chunks(self) -> Mapping[tuple[int, int], Chunk]:
+        """A read-only view of the composed chunk manager's mapping."""
+        return self._chunk_manager.chunks
 
     # -------------------------------------------------------------- construction
 
@@ -330,14 +161,9 @@ class World:
         except WorldError as error:
             raise SaveError(f"存档中的种子无效: {error}") from error
 
-        player = payload.get("player")
-        if not isinstance(player, dict):
-            raise SaveError("存档缺少 player 对象。")
         try:
-            x = _require_int(player.get("x"), "player.x")
-            y = _require_int(player.get("y"), "player.y")
-            steps = _require_int(player.get("steps", 0), "player.steps")
-        except ValueError as error:
+            human = Human.from_dict(payload.get("player"))
+        except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的玩家位置无效: {error}") from error
 
         raw_chunks = payload.get("chunks")
@@ -361,25 +187,48 @@ class World:
 
         created_at = payload.get("createdAt")
         updated_at = payload.get("updatedAt")
-        world = cls(
+        return cls(
             seed=seed,
             save_path=path,
             chunks=chunks,
-            x=x,
-            y=y,
-            steps=steps,
+            x=human.x,
+            y=human.y,
+            steps=human.steps,
             companion=companion,
             created_at=created_at if isinstance(created_at, str) else None,
             updated_at=updated_at if isinstance(updated_at, str) else None,
         )
-        return world
 
     # -------------------------------------------------------------- geometry
 
     @property
+    def seed(self) -> str:
+        return self._chunk_manager.seed
+
+    @property
+    def seed_int(self) -> int:
+        return self._chunk_manager.seed_int
+
+    @property
+    def x(self) -> int:
+        return self._actor_manager.human.x
+
+    @property
+    def y(self) -> int:
+        return self._actor_manager.human.y
+
+    @property
+    def steps(self) -> int:
+        return self._actor_manager.human.steps
+
+    @property
+    def companion(self) -> Companion | None:
+        return self._actor_manager.companion
+
+    @property
     def chunk_count(self) -> int:
         with self._lock:
-            return len(self.chunks)
+            return self._chunk_manager.count
 
     @property
     def player_chunk(self) -> tuple[int, int]:
@@ -397,32 +246,19 @@ class World:
 
     def _ensure_chunk(self, cx: int, cy: int, *, save: bool) -> tuple[Chunk, bool]:
         with self._lock:
-            chunk = self.chunks.get((cx, cy))
-            if chunk is not None:
-                return chunk, False
-            chunk = generate_chunk(self.seed, cx, cy, seed_int=self.seed_int)
-            self.chunks[(cx, cy)] = chunk
-            self.revision += 1
-            if save:
-                self.save()
-            return chunk, True
+            chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
+            if created:
+                self.revision += 1
+                if save:
+                    self.save()
+            return chunk, created
 
     def ensure_rect(self, x0: int, y0: int, width: int, height: int, *, save: bool = True) -> int:
         """Generate every missing chunk that intersects the given rectangle."""
-        if width < 1 or height < 1:
-            raise ValueError("rectangle must have positive width and height")
         with self._lock:
-            cx0 = x0 // CHUNK_SIZE
-            cy0 = y0 // CHUNK_SIZE
-            cx1 = (x0 + width - 1) // CHUNK_SIZE
-            cy1 = (y0 + height - 1) // CHUNK_SIZE
-            created = 0
-            for cy in range(cy0, cy1 + 1):
-                for cx in range(cx0, cx1 + 1):
-                    _, new = self._ensure_chunk(cx, cy, save=False)
-                    if new:
-                        created += 1
+            created = self._chunk_manager.ensure_rect(x0, y0, width, height)
             if created:
+                self.revision += created
                 self.last_view_generated = created
                 if save:
                     self.save()
@@ -441,36 +277,18 @@ class World:
             chunk, _ = self._ensure_chunk(cx, cy, save=True)
             return chunk.tile(x % CHUNK_SIZE, y % CHUNK_SIZE)
 
-    # -------------------------------------------------------------- movement helpers
-
-    @staticmethod
-    def _validate_move_offsets(dx: int, dy: int) -> None:
-        if isinstance(dx, bool) or isinstance(dy, bool) or not isinstance(dx, int) or not isinstance(dy, int):
-            raise ValueError("movement offsets must be integers")
-        if dx == 0 and dy == 0:
-            raise ValueError("movement must change position")
-        if abs(dx) > 1 or abs(dy) > 1:
-            raise ValueError("movement is limited to one grid cell at a time")
-
-    # -------------------------------------------------------------- player
+    # -------------------------------------------------------------- actors
 
     def move_player(self, dx: int, dy: int, *, view: tuple[int, int] | None = None) -> bool:
         """Move the human one grid step if the destination is walkable and free."""
-        self._validate_move_offsets(dx, dy)
         with self._lock:
-            target_x, target_y = self.x + dx, self.y + dy
-            if self.companion is not None and (target_x, target_y) == (self.companion.x, self.companion.y):
-                return False
-            target_cx, target_cy = target_x // CHUNK_SIZE, target_y // CHUNK_SIZE
-            target_chunk, generated = self._ensure_chunk(target_cx, target_cy, save=False)
-            destination = target_chunk.tile(target_x % CHUNK_SIZE, target_y % CHUNK_SIZE)
-            if not is_walkable(destination):
-                if generated:
+            outcome = self._actor_manager.move_human(dx, dy)
+            if outcome.generated:
+                self.revision += outcome.generated
+            if not outcome.moved:
+                if outcome.generated:
                     self.save()
                 return False
-
-            self.x, self.y = target_x, target_y
-            self.steps += 1
             self.revision += 1
             if view is not None:
                 cols, rows = view
@@ -478,114 +296,42 @@ class World:
             self.save()
             return True
 
-    # -------------------------------------------------------------- AI companion
-
     def join_companion(self, name: str | None = None) -> tuple[Companion, bool]:
-        """Join or reuse the AI companion, spawning beside the human if needed.
-
-        An omitted name keeps an existing companion's name and defaults to
-        DEFAULT_COMPANION_NAME for a new companion. Passing an explicit name
-        renames an already-joined companion.
-        """
-        clean = normalize_companion_name(name) if name is not None else None
+        """Join or reuse the AI companion, spawning beside the human if needed."""
         with self._lock:
-            if self.companion is not None:
-                created = False
-                if clean is not None and self.companion.name != clean:
-                    self.companion = replace(self.companion, name=clean)
-                    self.revision += 1
-                    self.save()
-                return self.companion, created
-
-            candidates = (
-                (1, 0), (-1, 0), (0, 1), (0, -1),
-                (1, 1), (-1, 1), (1, -1), (-1, -1),
-            )
-            spawn: tuple[int, int] | None = None
-            for dx, dy in candidates:
-                x, y = self.x + dx, self.y + dy
-                if is_walkable(self.tile_code(x, y)):
-                    spawn = x, y
-                    break
-            if spawn is None:
-                raise WorldError("No open adjacent tile is available for the AI companion.")
-            self.companion = Companion(clean or DEFAULT_COMPANION_NAME, spawn[0], spawn[1], 0)
-            self.revision += 1
-            self.save()
-            return self.companion, True
+            outcome = self._actor_manager.join_companion(name)
+            if outcome.generated:
+                self.revision += outcome.generated
+            if outcome.created or outcome.renamed:
+                self.revision += 1
+                self.save()
+            elif outcome.generated:
+                self.save()
+            return outcome.companion, outcome.created
 
     def move_companion(self, dx: int, dy: int, steps: int = 1) -> dict[str, Any]:
         """Move the AI companion repeatedly in one unit direction until stopped."""
-        self._validate_move_offsets(dx, dy)
-        if isinstance(steps, bool) or not isinstance(steps, int):
-            raise ValueError("steps must be an integer")
-        if steps < 1 or steps > MAX_COMPANION_STEPS:
-            raise ValueError(f"steps must be between 1 and {MAX_COMPANION_STEPS}")
         with self._lock:
-            if self.companion is None:
-                raise WorldError("The AI companion has not joined yet.")
-
-            x, y = self.companion.x, self.companion.y
-            moved = 0
-            blocked: str | None = None
-            generated = False
-            for _ in range(steps):
-                target_x, target_y = x + dx, y + dy
-                if (target_x, target_y) == (self.x, self.y):
-                    blocked = "human"
-                    break
-                target_cx, target_cy = target_x // CHUNK_SIZE, target_y // CHUNK_SIZE
-                target_chunk, created = self._ensure_chunk(target_cx, target_cy, save=False)
-                if created:
-                    generated = True
-                destination = target_chunk.tile(target_x % CHUNK_SIZE, target_y % CHUNK_SIZE)
-                if not is_walkable(destination):
-                    blocked = "terrain"
-                    break
-                x, y = target_x, target_y
-                moved += 1
-
-            if moved > 0:
-                self.companion = replace(
-                    self.companion,
-                    x=x,
-                    y=y,
-                    steps=self.companion.steps + moved,
-                )
+            outcome = self._actor_manager.move_companion(dx, dy, steps)
+            if outcome.generated:
+                self.revision += outcome.generated
+            if outcome.moved:
                 self.revision += 1
                 self.save()
-            elif generated:
+            elif outcome.generated:
                 self.save()
-            return {"moved": moved, "blocked": blocked}
+            return {"moved": outcome.moved, "blocked": outcome.blocked}
 
     def set_companion_speech(self, text: str, duration: float = 8.0) -> None:
         with self._lock:
-            if self.companion is None:
-                raise WorldError("The AI companion has not joined yet.")
-            if not isinstance(text, str):
-                raise ValueError("speech must be a string")
-            message = text.strip()
-            if message == "":
-                raise ValueError("speech must not be empty")
-            if len(message) > MAX_SPEECH_LENGTH:
-                raise ValueError(f"speech must be at most {MAX_SPEECH_LENGTH} characters")
-            if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-                raise ValueError("duration must be a number")
-            seconds = float(duration)
-            if seconds <= 0 or seconds > 60:
-                raise ValueError("duration must be between 0 and 60 seconds")
-            self.companion_speech = (message, time.monotonic() + seconds)
+            self._actor_manager.set_companion_speech(text, duration)
             self.revision += 1
 
     def active_companion_speech(self) -> str | None:
         with self._lock:
-            speech = self.companion_speech
-            if speech is None:
-                return None
-            text, expires_at = speech
-            if time.monotonic() >= expires_at:
-                return None
-            return text
+            return self._actor_manager.active_companion_speech()
+
+    # -------------------------------------------------------------- AI snapshot
 
     def api_snapshot(self, view_width: int = 21, view_height: int = 11) -> dict[str, Any]:
         """Return the canonical state consumed by the AI companion tools.
@@ -602,11 +348,12 @@ class World:
             raise ValueError("view dimensions are too large")
 
         with self._lock:
-            companion = self.companion
+            companion = self._actor_manager.companion
+            human_actor = self._actor_manager.human
             if companion is not None:
                 center_x, center_y = companion.x, companion.y
             else:
-                center_x, center_y = self.x, self.y
+                center_x, center_y = human_actor.x, human_actor.y
             x0 = center_x - view_width // 2
             y0 = center_y - view_height // 2
             tiles = [
@@ -618,29 +365,20 @@ class World:
                 for row in tiles
             ]
 
-            human = {
-                "x": self.x,
-                "y": self.y,
-                "steps": self.steps,
-                "chunkX": self.x // CHUNK_SIZE,
-                "chunkY": self.y // CHUNK_SIZE,
-            }
+            human = human_actor.to_dict()
+            human["chunkX"] = human_actor.x // CHUNK_SIZE
+            human["chunkY"] = human_actor.y // CHUNK_SIZE
             companion_payload = None
             human_offset = None
             if companion is not None:
-                companion_payload = {
-                    "name": companion.name,
-                    "x": companion.x,
-                    "y": companion.y,
-                    "steps": companion.steps,
-                    "chunkX": companion.x // CHUNK_SIZE,
-                    "chunkY": companion.y // CHUNK_SIZE,
-                }
-                human_offset = {"dx": self.x - companion.x, "dy": self.y - companion.y}
+                companion_payload = companion.to_dict()
+                companion_payload["chunkX"] = companion.x // CHUNK_SIZE
+                companion_payload["chunkY"] = companion.y // CHUNK_SIZE
+                human_offset = {"dx": human_actor.x - companion.x, "dy": human_actor.y - companion.y}
             return {
                 "seed": self.seed,
                 "revision": self.revision,
-                "generatedChunks": len(self.chunks),
+                "generatedChunks": self._chunk_manager.count,
                 "human": human,
                 "companion": companion_payload,
                 "humanOffset": human_offset,
@@ -659,17 +397,16 @@ class World:
     def save(self) -> None:
         with self._lock:
             self.updated_at = _utc_now()
+            human = self._actor_manager.human
+            companion = self._actor_manager.companion
             payload = {
                 "format": SAVE_FORMAT,
                 "generator": GENERATOR_ID,
                 "seed": self.seed,
                 "chunkSize": CHUNK_SIZE,
-                "player": {"x": self.x, "y": self.y, "steps": self.steps},
-                "companion": self.companion.to_dict() if self.companion is not None else None,
-                "chunks": {
-                    chunk_key(cx, cy): self.chunks[(cx, cy)].to_dict()
-                    for cx, cy in sorted(self.chunks)
-                },
+                "player": human.to_dict(),
+                "companion": companion.to_dict() if companion is not None else None,
+                "chunks": self._chunk_manager.save_payload(),
                 "createdAt": self.created_at,
                 "updatedAt": self.updated_at,
             }

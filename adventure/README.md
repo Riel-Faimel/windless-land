@@ -152,8 +152,9 @@ python scripts/adventure-screenshot.py
 
 当前测试：
 
-- **Python 29 项**：
+- **Python 36 项**：
   - 生成核心与存档 17 项：同一种子/区块的确定性；不同种子纹理不同；新世界初始无区块；31×17 视口只生成相交的 4 个区块；再次计算不重复生成；负坐标和取模正确；读取存档时已保存区块优先；存档往返；`open_or_create` 默认续档、`force_new` 才覆盖；坏 JSON/格式/生成器版本/区块数据被拒绝；非法移动参数被拒绝；AI 同伴加入、移动、碰撞、重命名和保存；`format 1` 读档迁移；说话是否过期；API 快照字段。
+  - 管理者与接口 7 项：`ManagedObject` → `Chunk`、`Actor` → `Human`/`Companion` 的接口/继承关系；角色校验；区块管理器的懒惰生成与只读映射；`ActorManager` 的移动结果、地形探测、碰撞、加入/改名/语音；`World` 通过组合持有两个管理器。
   - 本地 API 5 项：会话文件和 Bearer 校验；加入、移动、说话；重复加入保留名字；参数校验和未知路由；世界替换后 API 跟随新世界；停服后移除会话文件。
   - 离屏 UI 7 项：方向键移动并自动保存；跨区块生成并落盘；`C` 键与按钮同步；替换世界后 HUD 更新；AI 同伴和气泡离屏渲染、轮询刷新；人类被同伴挡住时的提示。
 - **Node 插件 24 项**：
@@ -169,14 +170,22 @@ UI 测试强制使用 `QT_QPA_PLATFORM=offscreen`，不会弹出窗口。Node �
 
 ```text
 adventure/
-├─ world.py                  种子哈希、区块生成、World（懒惰生成/移动/存档/AI 同伴/API 快照）、Chunk
+├─ managed.py                被管理者接口 ManagedObject（kind / to_dict）
+├─ terrain.py                地形编码、Chunk（ManagedObject）、ChunkManager
+├─ actors.py                 Actor（ManagedObject）→ Human / Companion；ActorManager、TerrainProbe
+├─ errors.py                 核心异常类型
+├─ seeds.py                  种子规范化与哈希
+├─ validation.py             共享整数校验
+├─ world.py                  World 顶层管理者、存档、API 快照、兼容性 re-export
 ├─ api.py                    仅本机回环的 HTTP API、会话 token 文件
 ├─ ui.py                     PySide6 主窗口、图形化瓦片/角色/AI 同伴/气泡、HUD、键盘与轮询
 ├─ __main__.py               CLI：--save / --seed / --new
 ├─ tests/
 │  ├─ test_world.py          生成、存档、AI 同伴测试
+│  ├─ test_managers.py       接口/继承树、ActorManager、ChunkManager、World 组合测试
 │  ├─ test_api.py            本地 HTTP API 测试
 │  └─ test_ui.py             offscreen Qt 交互与渲染测试
+├─ ARCHITECTURE.md           管理者/被管理者模式与扩展说明
 └─ README.md
 adventure-plugin/             DSH Host 插件（@local/yam-adventure）
 ├─ index.js                  会话文件发现、工具注册、智能体绑定、事件唤醒与生命周期
@@ -204,6 +213,8 @@ saves/                       运行时存档（已加入 .gitignore）
 ```
 
 `world.py` 不导入 Qt，可以在没有图形环境的进程里使用；`api.py` 也只使用标准库。窗口只是世界核心的一个前端，DSH 插件通过 HTTP 适配器连接到同一个运行中的世界。工具层（`adventure-tools.js`）只依赖 `game-service.js` 中定义的接口，不直接读取 `world.py` 或特定服务端代码；事件监听层（`adventure-events.js`、`adventure-watcher.js`）也只消费同一份 `AdventureState` 快照。
+
+核心按 `管理者 / 被管理者` 组织：`World` 组合 `ChunkManager` 和 `ActorManager`；被管理者实现 `ManagedObject` 接口，并通过 `Actor → Human/Companion` 复用角色状态。`world.py` 只负责锁、版本号、存档和对外快照，区块与角色规则分别留在各自的管理器里。完整说明和扩展约定见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 当前不做/已知限制
 
