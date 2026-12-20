@@ -23,6 +23,7 @@
  *
  * @typedef {Object} AdventureService
  * @property {(input?: { signal?: AbortSignal }) => Promise<AdventureState>} getState
+ * @property {(input?: { radius?: number, waitMs?: number, sinceRevision?: number | null, signal?: AbortSignal }) => Promise<{ observation: object, changed: boolean, longPoll: boolean }>} [observe]
  * @property {(input?: { name?: string, signal?: AbortSignal }) => Promise<{ created: boolean, companion: object, state: AdventureState }>} join
  * @property {(input: { dx: number, dy: number, steps?: number, signal?: AbortSignal }) => Promise<{ result: { moved: number, blocked: string | null }, state: AdventureState }>} move
  * @property {(input: { text: string, signal?: AbortSignal }) => Promise<{ text: string }>} say
@@ -43,6 +44,9 @@ export function assertAdventureService(service) {
     if (typeof service[method] !== 'function') {
       throw new TypeError(`AdventureService is missing method "${method}()"`)
     }
+  }
+  if (service.observe !== undefined && typeof service.observe !== 'function') {
+    throw new TypeError('AdventureService observe must be a function when provided')
   }
   return /** @type {AdventureService} */ (service)
 }

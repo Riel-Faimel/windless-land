@@ -113,6 +113,78 @@ test('watcher ignores companion movement and suppressible observations', async (
   }
 })
 
+function compactObservation({ human = { x: 5, y: 0 }, companion = { x: 1, y: 0 }, revision = 7 } = {}) {
+  return {
+    seed: 'test-seed',
+    revision,
+    generatedChunks: 4,
+    radius: 2,
+    human: { ...human },
+    companion: { name: 'DeepSeek', ...companion },
+    area: {
+      x0: companion.x - 2,
+      y0: companion.y - 2,
+      width: 5,
+      height: 5,
+      tiles: Array.from({ length: 5 }, () => Array(5).fill(0)),
+      walkable: Array.from({ length: 5 }, () => Array(5).fill(true)),
+    },
+  }
+}
+
+test('watcher long-polls compact observations with a revision cursor', async () => {
+  const first = compactObservation()
+  const service = {
+    current: first,
+    calls: [],
+    async getState() {
+      throw new Error('the observer should use observe()')
+    },
+    async observe({ radius, waitMs, sinceRevision }) {
+      this.calls.push({ radius, waitMs, sinceRevision })
+      const until = Date.now() + 15
+      while (Date.now() < until && (!sinceRevision || this.current.revision === sinceRevision)) {
+        await sleep(2)
+      }
+      return {
+        observation: this.current,
+        changed: !sinceRevision || this.current.revision !== sinceRevision,
+        longPoll: true,
+      }
+    },
+  }
+  const events = []
+  const watcher = new AdventureNeighborhoodWatcher({
+    service,
+    intervalMs: 5,
+    observeWaitMs: 15,
+    errorBackoffMs: 5,
+    maxBackoffMs: 10,
+    onEvent: (agentId, event, state) => events.push({ agentId, event, state }),
+  })
+  try {
+    watcher.setAgent('agent-1', first)
+    await sleep(30)
+    assert.ok(service.calls.length >= 1)
+    assert.equal(service.calls[0].radius, 2)
+    assert.equal(service.calls[0].waitMs, 15)
+    assert.equal(service.calls[0].sinceRevision, 7)
+
+    service.current = compactObservation({
+      human: { x: 2, y: 0 },
+      revision: 8,
+    })
+    await waitFor(() => events.length === 1)
+    assert.equal(events[0].agentId, 'agent-1')
+    assert.equal(events[0].event.human.insideBefore, false)
+    assert.equal(events[0].event.human.insideAfter, true)
+    assert.equal(events[0].state.revision, 8)
+    assert.ok(service.calls.some((call) => call.sinceRevision === 7))
+  } finally {
+    watcher.stop()
+  }
+})
+
 test('watcher retries after connection errors and delivers a later change', async () => {
   const initial = baseState({ human: { x: 5, y: 0 } })
   let fail = true

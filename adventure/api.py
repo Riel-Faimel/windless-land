@@ -13,7 +13,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .world import (
     SaveError,
@@ -22,12 +22,14 @@ from .world import (
 )
 
 APP_NAME = "yam-adventure"
-API_VERSION = 1
+API_VERSION = 2
+API_CAPABILITIES = ("observe.compact", "observe.long-poll")
 DEFAULT_SESSION_FILE = Path(__file__).resolve().parents[1] / "saves" / "session.json"
 DEFAULT_VIEW_WIDTH = 21
 DEFAULT_VIEW_HEIGHT = 11
 DEFAULT_SPEECH_SECONDS = 8.0
 MAX_BODY_BYTES = 16 * 1024
+OBSERVE_MAX_WAIT_MS = 10_000
 
 
 class _HttpError(Exception):
@@ -106,6 +108,9 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             self._dispatch(self._state)
             return
+        if path == "/api/observe":
+            self._dispatch(self._observe)
+            return
         self._send_error_json(404, "NOT_FOUND", "Unknown API path.")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib API name
@@ -139,6 +144,56 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     def _state(self) -> None:
         state = self.server.world.api_snapshot(DEFAULT_VIEW_WIDTH, DEFAULT_VIEW_HEIGHT)
         self._send_json(200, {"ok": True, "state": state})
+
+    def _query_integer(
+        self,
+        query: dict[str, list[str]],
+        name: str,
+        default: int,
+        minimum: int,
+        maximum: int | None = None,
+    ) -> int:
+        values = query.get(name)
+        if not values:
+            return default
+        if len(values) != 1:
+            raise _HttpError(400, "INVALID_QUERY", f"{name} must be provided once.")
+        try:
+            value = int(values[0])
+        except ValueError as error:
+            raise _HttpError(400, "INVALID_QUERY", f"{name} must be an integer.") from error
+        if value < minimum or (maximum is not None and value > maximum):
+            range_text = f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
+            raise _HttpError(400, "INVALID_QUERY", f"{name} must be {range_text}.")
+        return value
+
+    def _observe(self) -> None:
+        """Return a compact observation; optional query fields long-poll it."""
+        query = parse_qs(urlparse(self.path).query)
+        radius = self._query_integer(query, "radius", 2, 1, 8)
+        wait_ms = self._query_integer(query, "waitMs", 0, 0, OBSERVE_MAX_WAIT_MS)
+        since_values = query.get("since")
+        since: int | None = None
+        if since_values:
+            if len(since_values) != 1:
+                raise _HttpError(400, "INVALID_QUERY", "since must be provided once.")
+            try:
+                since = int(since_values[0])
+            except ValueError as error:
+                raise _HttpError(400, "INVALID_QUERY", "since must be an integer.") from error
+            if since < 0:
+                raise _HttpError(400, "INVALID_QUERY", "since must not be negative.")
+
+        if since is not None and wait_ms > 0:
+            self.server.world.wait_for_revision_change(since, wait_ms / 1000.0)
+        world = self.server.world
+        observation = world.observation_snapshot(radius)
+        changed = since is None or observation["revision"] != since
+        self._send_json(200, {
+            "ok": True,
+            "changed": changed,
+            "observation": observation,
+        })
 
     def _post_action(self, path: str) -> None:
         body = self._read_json_body()
@@ -268,6 +323,7 @@ class GameApiServer:
         payload = {
             "app": APP_NAME,
             "apiVersion": API_VERSION,
+            "capabilities": list(API_CAPABILITIES),
             "host": self.host,
             "port": self.port,
             "token": self.token,

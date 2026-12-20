@@ -82,6 +82,7 @@ class World:
         updated_at: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._revision_condition = threading.Condition(self._lock)
         self._chunk_manager = ChunkManager(seed=seed, chunks=chunks)
         self._actor_manager = ActorManager(
             human=Human(DEFAULT_HUMAN_NAME, int(x), int(y), int(steps)),
@@ -244,13 +245,39 @@ class World:
         with self._lock:
             return self.x - cols // 2, self.y - rows // 2
 
+    # -------------------------------------------------------------- revisions
+
+    def _bump_revision(self, count: int = 1) -> None:
+        """Advance the public revision and wake API long-poll waiters.
+
+        Callers must hold ``self._lock``. Every state mutation that changes the
+        snapshot must go through this method so observation waiters cannot miss
+        it.
+        """
+        if count <= 0:
+            return
+        self.revision += count
+        self._revision_condition.notify_all()
+
+    def wait_for_revision_change(
+        self,
+        revision: int,
+        timeout: float | None = None,
+    ) -> bool:
+        """Wait until revision differs from ``revision`` or the timeout expires."""
+        with self._lock:
+            if self.revision != revision:
+                return True
+            self._revision_condition.wait(timeout)
+            return self.revision != revision
+
     # -------------------------------------------------------------- chunk access
 
     def _ensure_chunk(self, cx: int, cy: int, *, save: bool) -> tuple[Chunk, bool]:
         with self._lock:
             chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
             if created:
-                self.revision += 1
+                self._bump_revision(1)
                 if save:
                     self.save()
             return chunk, created
@@ -260,7 +287,7 @@ class World:
         with self._lock:
             created = self._chunk_manager.ensure_rect(x0, y0, width, height)
             if created:
-                self.revision += created
+                self._bump_revision(created)
                 self.last_view_generated = created
                 if save:
                     self.save()
@@ -286,12 +313,12 @@ class World:
         with self._lock:
             outcome = self._actor_manager.move_human(dx, dy)
             if outcome.generated:
-                self.revision += outcome.generated
+                self._bump_revision(outcome.generated)
             if not outcome.moved:
                 if outcome.generated:
                     self.save()
                 return False
-            self.revision += 1
+            self._bump_revision(1)
             if view is not None:
                 cols, rows = view
                 self.ensure_view(cols, rows, save=False)
@@ -303,9 +330,9 @@ class World:
         with self._lock:
             outcome = self._actor_manager.join_companion(name)
             if outcome.generated:
-                self.revision += outcome.generated
+                self._bump_revision(outcome.generated)
             if outcome.created or outcome.renamed:
-                self.revision += 1
+                self._bump_revision(1)
                 self.save()
             elif outcome.generated:
                 self.save()
@@ -316,9 +343,9 @@ class World:
         with self._lock:
             outcome = self._actor_manager.move_companion(dx, dy, steps)
             if outcome.generated:
-                self.revision += outcome.generated
+                self._bump_revision(outcome.generated)
             if outcome.moved:
-                self.revision += 1
+                self._bump_revision(1)
                 self.save()
             elif outcome.generated:
                 self.save()
@@ -327,7 +354,7 @@ class World:
     def set_companion_speech(self, text: str, duration: float = 8.0) -> None:
         with self._lock:
             self._actor_manager.set_companion_speech(text, duration)
-            self.revision += 1
+            self._bump_revision(1)
 
     def active_companion_speech(self) -> str | None:
         with self._lock:
@@ -392,6 +419,71 @@ class World:
                     "tiles": tiles,
                     "walkable": walkable,
                 },
+            }
+
+    def observation_snapshot(self, radius: int = 2) -> dict[str, Any]:
+        """Return the compact observation used by API v2 watchers.
+
+        Unlike :meth:`api_snapshot`, this omits the full viewport and includes
+        only the tiles inside ``radius`` around the companion. The area is
+        ``None`` until a companion has joined. Reading it can still generate
+        and save nearby chunks.
+        """
+        if isinstance(radius, bool) or not isinstance(radius, int):
+            raise ValueError("radius must be an integer")
+        if radius < 1 or radius > 8:
+            raise ValueError("radius must be between 1 and 8")
+
+        with self._lock:
+            human_actor = self._actor_manager.human
+            companion = self._actor_manager.companion
+            human_payload = {
+                "x": human_actor.x,
+                "y": human_actor.y,
+                "steps": human_actor.steps,
+            }
+            companion_payload = None
+            human_offset = None
+            area = None
+            if companion is not None:
+                companion_payload = {
+                    "name": companion.name,
+                    "x": companion.x,
+                    "y": companion.y,
+                    "steps": companion.steps,
+                }
+                human_offset = {
+                    "dx": human_actor.x - companion.x,
+                    "dy": human_actor.y - companion.y,
+                }
+                width = radius * 2 + 1
+                x0 = companion.x - radius
+                y0 = companion.y - radius
+                tiles = [
+                    [self.tile_code(x0 + col, y0 + row) for col in range(width)]
+                    for row in range(width)
+                ]
+                walkable = [
+                    [is_walkable(code) for code in row]
+                    for row in tiles
+                ]
+                area = {
+                    "x0": x0,
+                    "y0": y0,
+                    "width": width,
+                    "height": width,
+                    "tiles": tiles,
+                    "walkable": walkable,
+                }
+            return {
+                "seed": self.seed,
+                "revision": self.revision,
+                "generatedChunks": self._chunk_manager.count,
+                "human": human_payload,
+                "companion": companion_payload,
+                "humanOffset": human_offset,
+                "radius": radius,
+                "area": area,
             }
 
     # -------------------------------------------------------------- persistence

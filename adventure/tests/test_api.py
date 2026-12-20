@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -53,6 +55,9 @@ class GameApiTests(unittest.TestCase):
     def test_session_file_and_auth(self) -> None:
         payload = json.loads(self.session_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["app"], "yam-adventure")
+        self.assertEqual(payload["apiVersion"], 2)
+        self.assertIn("observe.compact", payload["capabilities"])
+        self.assertIn("observe.long-poll", payload["capabilities"])
         self.assertEqual(payload["port"], self.server.port)
         self.assertEqual(payload["token"], self.server.token)
         self.assertEqual(payload["seed"], "api-test")
@@ -106,6 +111,49 @@ class GameApiTests(unittest.TestCase):
         self.assertTrue(spoke["ok"])
         self.assertEqual(self.world.active_companion_speech(), "hello")
 
+    def test_observe_is_compact_and_long_poll_wakes_on_change(self) -> None:
+        status, joined = self.request("POST", "/api/join", {"name": "Watcher"})
+        self.assertEqual(status, 200)
+        self.assertTrue(joined["created"])
+
+        status, result = self.request("GET", "/api/observe")
+        self.assertEqual(status, 200)
+        observation = result["observation"]
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["changed"])
+        self.assertNotIn("view", observation)
+        self.assertEqual(observation["radius"], 2)
+        self.assertEqual(observation["companion"]["name"], "Watcher")
+        self.assertEqual(observation["area"]["width"], 5)
+        self.assertEqual(len(observation["area"]["tiles"]), 5)
+        self.assertEqual(observation["area"]["x0"], observation["companion"]["x"] - 2)
+        revision = observation["revision"]
+
+        result_box = []
+        waiter = threading.Thread(
+            target=lambda: result_box.append(
+                self.request("GET", f"/api/observe?since={revision}&waitMs=2000")
+            )
+        )
+        waiter.start()
+        time.sleep(0.05)
+        self.assertTrue(self.world.move_player(0, 1))
+        waiter.join(timeout=3)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(len(result_box), 1)
+        status, changed = result_box[0]
+        self.assertEqual(status, 200)
+        self.assertTrue(changed["changed"])
+        self.assertGreater(changed["observation"]["revision"], revision)
+
+        status, unchanged = self.request(
+            "GET",
+            f"/api/observe?since={changed['observation']['revision']}&waitMs=50",
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(unchanged["changed"])
+        self.assertEqual(unchanged["observation"]["revision"], changed["observation"]["revision"])
+
     def test_validation_and_unknown_routes(self) -> None:
         status, result = self.request("POST", "/api/join", {"name": "x" * 25})
         self.assertEqual(status, 400)
@@ -134,6 +182,14 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
         status, result = self.request("POST", "/api/say", {"text": "y" * 161})
+        self.assertEqual(status, 400)
+
+        status, result = self.request("GET", "/api/observe?radius=0")
+        self.assertEqual(status, 400)
+        self.assertEqual(result["error"]["code"], "INVALID_QUERY")
+        status, result = self.request("GET", "/api/observe?waitMs=10001")
+        self.assertEqual(status, 400)
+        status, result = self.request("GET", "/api/observe?since=not-an-int")
         self.assertEqual(status, 400)
 
     def test_api_tracks_world_provider_after_world_replacement(self) -> None:

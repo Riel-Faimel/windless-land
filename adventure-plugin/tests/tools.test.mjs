@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { assertAdventureService } from '../lib/game-service.js'
 import { ADVENTURE_TOOL_NAMES, defineAdventureTools } from '../lib/adventure-tools.js'
+import { applyPolicyPatch, defaultPolicy } from '../lib/adventure-policy.js'
 import { formatMoveResult } from '../lib/adventure-format.js'
 
 function baseState(overrides = {}) {
@@ -33,6 +34,7 @@ function makeHarness() {
     state: baseState(),
     moveResult: { moved: 1, blocked: null },
   }
+  harness.policy = defaultPolicy()
   harness.service = {
     async getState(input) {
       harness.calls.push(['getState', input])
@@ -51,11 +53,20 @@ function makeHarness() {
       return { text: input.text }
     },
   }
+  const eventPolicy = {
+    getPolicy: () => harness.policy,
+    updatePolicy: (patch) => {
+      harness.policy = applyPolicyPatch(harness.policy, patch)
+      return harness.policy
+    },
+    isController: (agentId) => agentId === harness.agentId,
+  }
   harness.tools = new Map(
     defineAdventureTools({
       service: harness.service,
       bindAgent: (agentId, state) => harness.bindings.push({ agentId, state }),
       observeState: (agentId, state) => harness.observations.push({ agentId, state }),
+      eventPolicy,
     }).map((tool) => [tool.name, tool]),
   )
   return harness
@@ -77,8 +88,14 @@ test('AdventureService validation catches incomplete adapters', () => {
     say: async () => {},
   }
   assert.equal(assertAdventureService(valid), valid)
+  const withObserve = { ...valid, observe: async () => {} }
+  assert.equal(assertAdventureService(withObserve), withObserve)
   assert.throws(() => assertAdventureService(null), /must be an object/)
   assert.throws(() => assertAdventureService({ getState: async () => {} }), /missing method "join\(\)"/)
+  assert.throws(
+    () => assertAdventureService({ ...valid, observe: 'not-a-function' }),
+    /observe must be a function/,
+  )
 })
 
 test('Adventure tools register with descriptions and a text output renderer', () => {
@@ -177,6 +194,41 @@ test('adventure_say trims and forwards speech and validates length', async () =>
 
   await assert.rejects(() => callTool(harness, 'adventure_say', { message: '   ' }), /must not be empty/)
   await assert.rejects(() => callTool(harness, 'adventure_say', { message: 'x'.repeat(161) }), /at most 160/)
+})
+
+test('adventure_event_policy reads and updates the companion-wide policy', async () => {
+  const harness = makeHarness()
+  const initial = await callTool(harness, 'adventure_event_policy')
+  assert.match(initial.text, /Adventure event policy:/)
+  assert.match(initial.text, /wakeAt=2/)
+  assert.match(initial.text, /human_moved: level=1, action=default/)
+
+  const updated = await callTool(harness, 'adventure_event_policy', {
+    wakeAt: 1,
+    rules: {
+      human_moved: { level: 2, action: 'say', text: 'follow me', cooldownMs: 1000 },
+      human_entered: { action: 'follow' },
+    },
+  })
+  assert.match(updated.text, /Updated the Adventure event policy/)
+  assert.match(updated.text, /wakeAt=1/)
+  assert.match(updated.text, /human_moved: level=2, action=say "follow me", cooldownMs=1000/)
+  assert.match(updated.text, /human_entered: level=2, action=follow/)
+  assert.equal(harness.policy.wakeAt, 1)
+  assert.equal(harness.policy.events.human_moved.level, 2)
+
+  await assert.rejects(
+    () => callTool(harness, 'adventure_event_policy', { wakeAt: 0 }, 'other-agent'),
+    /Only the agent currently controlling/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_event_policy', { rules: { human_entered: { action: 'say' } } }),
+    /say text must be a string/,
+  )
+
+  const reset = await callTool(harness, 'adventure_event_policy', { reset: true })
+  assert.match(reset.text, /wakeAt=2/)
+  assert.equal(harness.policy.events.human_moved.level, 1)
 })
 
 test('event callbacks are optional when tool execution has no live agent', async () => {

@@ -1,3 +1,4 @@
+import { describePolicy, EVENT_TYPES, MAX_COOLDOWN_MS } from './adventure-policy.js'
 import { formatMoveResult, formatState } from './adventure-format.js'
 
 const DEFAULT_COMPANION_NAME = 'DeepSeek'
@@ -27,7 +28,31 @@ export const ADVENTURE_TOOL_NAMES = Object.freeze([
   'adventure_get_state',
   'adventure_move',
   'adventure_say',
+  'adventure_event_policy',
 ])
+
+function ruleSchema() {
+  return {
+    type: 'object',
+    properties: {
+      level: { type: 'integer', minimum: 0, maximum: 3, description: '0=silent, 1=low, 2=normal, 3=high.' },
+      action: {
+        type: 'string',
+        enum: ['default', 'notify', 'ignore', 'say', 'follow'],
+        description: '"default" uses the level threshold; "notify" always wakes you; "say" speaks fixed text; "follow" chases the human. Fixed actions run without waking you.',
+      },
+      text: { type: 'string', minLength: 1, maxLength: 160, description: 'Fixed speech for action "say".' },
+      cooldownMs: { type: 'integer', minimum: 0, maximum: MAX_COOLDOWN_MS, description: 'Suppress repeated handling of this event type for this many milliseconds.' },
+    },
+    additionalProperties: false,
+  }
+}
+
+const EVENT_POLICY_SCHEMA = {
+  type: 'object',
+  properties: Object.fromEntries(EVENT_TYPES.map((type) => [type, ruleSchema()])),
+  additionalProperties: false,
+}
 
 function argObject(args) {
   return args && typeof args === 'object' && !Array.isArray(args) ? args : {}
@@ -101,9 +126,10 @@ function observeIfPossible(agentId, state, observeState) {
  * @param {import('./game-service.js').AdventureService} deps.service
  * @param {(agentId: string, state: import('./game-service.js').AdventureState) => void} [deps.bindAgent]
  * @param {(agentId: string, state: import('./game-service.js').AdventureState) => void} [deps.observeState]
+ * @param {{ getPolicy: () => object | Promise<object>, updatePolicy: (patch: object) => object | Promise<object>, isController?: (agentId: string) => boolean }} [deps.eventPolicy]
  * @returns {object[]}
  */
-export function defineAdventureTools({ service, bindAgent, observeState }) {
+export function defineAdventureTools({ service, bindAgent, observeState, eventPolicy }) {
   const tools = []
 
   tools.push({
@@ -196,6 +222,57 @@ export function defineAdventureTools({ service, bindAgent, observeState }) {
       const message = speechArg(args)
       const result = await service.say({ text: message, signal: exec?.signal })
       return { text: `The companion spoke in the game window: "${result.text}"` }
+    },
+  })
+
+  tools.push({
+    name: 'adventure_event_policy',
+    description: 'Read or change the companion-wide Adventure event policy. Event types are human_entered, human_left, human_moved, and terrain_changed. Levels are 0=silent, 1=low, 2=normal, 3=high. wakeAt is the threshold for rules without a fixed action. A rule can set level and one action: default (use wakeAt), notify (always wake you), ignore, say (speak fixed text), or follow (move toward the human until adjacent). Fixed actions run inside the plugin without waking you. Call with no arguments to read. Rule fields are partial updates: omitted fields keep their current values; action "default" removes a fixed handler. Use action "follow" for standing follow requests and set cooldownMs for say rules to avoid spam. Requires being the bound controller agent (use adventure_join first).',
+    parameters: {
+      type: 'object',
+      properties: {
+        wakeAt: { type: 'integer', minimum: 0, maximum: 3, description: 'Notify rules without an explicit action when their level is at least this value. Default 2.' },
+        rules: EVENT_POLICY_SCHEMA,
+        reset: { type: 'boolean', description: 'Start from the built-in policy before applying the other fields.' },
+      },
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      if (!eventPolicy
+        || typeof eventPolicy.getPolicy !== 'function'
+        || typeof eventPolicy.updatePolicy !== 'function') {
+        throw new Error('Event policy is not available in this game adapter.')
+      }
+      const agentId = agentIdOf(exec)
+      if (!agentId) throw new Error('This tool requires a live agent context.')
+      if (typeof eventPolicy.isController === 'function' && !eventPolicy.isController(agentId)) {
+        throw new Error('Only the agent currently controlling the companion can read or change its event policy. Call adventure_join first.')
+      }
+      const input = argObject(args)
+      for (const key of Object.keys(input)) {
+        if (!['wakeAt', 'rules', 'reset'].includes(key)) throw new Error(`unknown parameter "${key}".`)
+      }
+      if (input.reset !== undefined && typeof input.reset !== 'boolean') {
+        throw new Error('reset must be a boolean.')
+      }
+      const hasUpdate = input.reset === true || input.wakeAt !== undefined || input.rules !== undefined
+      if (!hasUpdate) {
+        const policy = await eventPolicy.getPolicy()
+        return { text: `Adventure event policy:\n\n${describePolicy(policy)}` }
+      }
+      if (input.rules !== undefined) {
+        const rules = input.rules
+        if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+          throw new Error('rules must be an object.')
+        }
+      }
+      const patch = {}
+      if (input.wakeAt !== undefined) patch.wakeAt = input.wakeAt
+      if (input.rules !== undefined) patch.rules = input.rules
+      if (input.reset === true) patch.reset = true
+      const policy = await eventPolicy.updatePolicy(patch)
+      return { text: `Updated the Adventure event policy.\n\n${describePolicy(policy)}` }
     },
   })
 

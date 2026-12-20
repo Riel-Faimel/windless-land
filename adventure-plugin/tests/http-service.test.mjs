@@ -138,6 +138,54 @@ test('adapter reads the session file and calls the loopback API', async () => {
   }
 })
 
+test('adapter uses compact long-poll observations on API v2 and falls back on v1', async () => {
+  const work = await makeCase()
+  let server
+  try {
+    server = await startServer((request) => {
+      if (request.url.startsWith('/api/observe?')) {
+        return {
+          body: {
+            ok: true,
+            changed: true,
+            observation: {
+              seed: 'mock-seed',
+              revision: 4,
+              human: { x: 0, y: 0, steps: 2 },
+              companion: { name: 'DeepSeek', x: 1, y: 0, steps: 0 },
+              radius: 2,
+              area: { x0: -1, y0: -2, width: 5, height: 5, tiles: [], walkable: [] },
+            },
+          },
+        }
+      }
+      if (request.url === '/api/state') {
+        return { body: { ok: true, state: sampleState() } }
+      }
+      return { status: 404, body: { ok: false, error: { code: 'NOT_FOUND', message: 'unknown' } } }
+    })
+    const sessionFile = join(work.dir, 'session.json')
+
+    await writeSession(sessionFile, { port: server.port, apiVersion: 2 })
+    const v2 = new AdventureHttpService({ sessionFile })
+    const compact = await v2.observe({ radius: 2, waitMs: 123, sinceRevision: 3 })
+    assert.equal(compact.longPoll, true)
+    assert.equal(compact.changed, true)
+    assert.equal(compact.observation.revision, 4)
+    assert.equal(server.requests.at(-1).url, '/api/observe?radius=2&waitMs=123&since=3')
+
+    await writeSession(sessionFile, { port: server.port, apiVersion: 1 })
+    const v1 = new AdventureHttpService({ sessionFile })
+    const legacy = await v1.observe({ radius: 2, waitMs: 123, sinceRevision: 3 })
+    assert.equal(legacy.longPoll, false)
+    assert.equal(legacy.observation.seed, 'mock-seed')
+    assert.equal(server.requests.at(-1).url, '/api/state')
+  } finally {
+    if (server) await server.close()
+    await work.cleanup()
+  }
+})
+
 test('missing or invalid session files produce clear errors', async () => {
   const work = await makeCase()
   try {

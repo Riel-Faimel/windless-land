@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Adventure companion",
-    "description": "Lets the AI join the local Adventure game as a companion. Open the game with python -m adventure, then ask the AI to join. Adds adventure_join, adventure_get_state, adventure_move and adventure_say tools so the AI can see nearby positions, walk and speak in the game window. After joining, changes within two tiles of the companion are delivered as automatic events that wake the bound AI. The plugin reads the loopback session at saves/session.json and talks only to 127.0.0.1; it does not start the game. Disabling the plugin leaves the companion in the save but stops AI control and nearby events."
+    "description": "Lets the AI join the local Adventure game as a companion. Adds adventure_join, adventure_get_state, adventure_move, adventure_say, and adventure_event_policy. The bound controller receives a scoped control prompt; the plugin grades nearby events and can execute fixed say/follow actions without waking the model. API v2 uses compact long-poll observations, with a legacy polling fallback. Open the game with python -m adventure, then ask the AI to join. The plugin reads the loopback session at saves/session.json and talks only to 127.0.0.1; it does not start the game. Disabling the plugin leaves the companion in the save but stops AI control and events."
   }
 }

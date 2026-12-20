@@ -69,7 +69,16 @@ GameApiServer / PySide6 UI ── use ── World
 
 - 存档仍为 `format 2`（仍可读取 `format 1`）和相同的 JSON 结构。
 - `adventure.world.World` 的公开方法、兼容属性（`x`、`y`、`steps`、`companion`、`chunks`、`seed` 等）继续可用。
-- 本地 HTTP API 的状态字段和插件工具的输出不变。
+- 本次管理器拆分本身没有改变本地 HTTP API 的状态字段或插件工具输出；之后新增的 API v2、事件策略和提示词见插件 README。
 - UI 与 API 不需要知道内部管理器的实现。
 
-DSH 插件端已经有自己的接口/适配器层（`game-service.js` 定义工具依赖的契约，`adventure-http-service.js` 实现它，watcher 通过构造函数组合 service）。本次重构没有改动插件代码，以免把 Python 核心的对象模型和 Node 侧的传输层耦合在一起。
+## 插件侧
+
+DSH 插件也按同样的思路组织，传输、事件循环和策略彼此独立：
+
+- `AdventureHttpService` 实现 `GameService` 契约；工具和 watcher 只依赖 `getState`、`move`、`say`、可选的 `observe` 等方法。
+- `AdventureNeighborhoodWatcher` 负责轮询/长轮询和 5×5 快照；API v2 的紧凑观察与 revision 游标在这里消费，API v1 自动回退。
+- `AdventureEventDispatcher` 组合事件分类、策略决策和固定动作：`say`/`follow` 由插件直接执行，只有策略选择 `notify` 的事件才交给绑定 Agent。
+- 系统提示词、事件规则和动作表都是插件运行时的独立输入；规则可以通过 `adventure_event_policy` 修改，不需要改变游戏核心或事件监听循环。
+
+游戏服务端通过 `World` 的条件变量在 revision 变化时唤醒 `/api/observe` 长轮询；完整状态仍由 `/api/state` 提供。Python 核心和 Node 插件只通过版本化 HTTP 契约耦合。

@@ -2,8 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   WATCH_RADIUS,
+  classifyNeighborhoodEvent,
   detectNeighborhoodChange,
-  formatNearbyEvent,
+  formatEventNotifications,
   snapshotNeighborhood,
 } from '../lib/adventure-events.js'
 
@@ -45,6 +46,10 @@ function moveHuman(state, x, y) {
   }
 }
 
+function withLevels(event, level = 2) {
+  return classifyNeighborhoodEvent(event).map((entry) => ({ ...entry, level }))
+}
+
 test('snapshotNeighborhood covers the 5x5 area around the companion', () => {
   const snapshot = snapshotNeighborhood(baseState())
   assert.equal(snapshot.radius, WATCH_RADIUS)
@@ -55,6 +60,30 @@ test('snapshotNeighborhood covers the 5x5 area around the companion', () => {
   assert.ok(snapshot.terrain.some((cell) => cell.x === 3 && cell.y === 2))
   assert.ok(!snapshot.terrain.some((cell) => cell.x === 4))
   assert.equal(snapshotNeighborhood(baseState({ companion: null })), null)
+})
+
+test('snapshotNeighborhood also accepts a compact API v2 observation', () => {
+  const full = baseState()
+  const compact = {
+    seed: full.seed,
+    revision: full.revision,
+    generatedChunks: full.generatedChunks,
+    human: { x: 0, y: 0, steps: 4 },
+    companion: { name: 'DeepSeek', x: 1, y: 0, steps: 0 },
+    radius: 2,
+    area: {
+      x0: -1,
+      y0: -2,
+      width: 5,
+      height: 5,
+      tiles: Array.from({ length: 5 }, () => Array(5).fill(0)),
+      walkable: Array.from({ length: 5 }, () => Array(5).fill(true)),
+    },
+  }
+  const snapshot = snapshotNeighborhood(compact)
+  assert.equal(snapshot.terrain.length, 25)
+  assert.ok(snapshot.terrain.some((cell) => cell.x === 3))
+  assert.ok(!snapshot.terrain.some((cell) => cell.x === 4))
 })
 
 test('human entering, leaving and moving within the watch area are distinct events', () => {
@@ -114,20 +143,49 @@ test('terrain changes outside the 5x5 area are ignored', () => {
   assert.equal(detectNeighborhoodChange(snapshotNeighborhood(previousState), snapshotNeighborhood(nextState)), null)
 })
 
-test('nearby event text explains the change and includes the current state', () => {
+test('classifyNeighborhoodEvent splits a change into typed policy components', () => {
+  const companion = { x: 1, y: 0 }
+  const far = baseState({ human: { x: 5, y: 0 }, companion })
+  const near = moveHuman(far, 2, 0)
+  const entered = detectNeighborhoodChange(snapshotNeighborhood(far), snapshotNeighborhood(near))
+  assert.deepEqual(classifyNeighborhoodEvent(entered).map((entry) => entry.type), ['human_entered'])
+
+  const moved = moveHuman(near, 2, 1)
+  const within = detectNeighborhoodChange(snapshotNeighborhood(near), snapshotNeighborhood(moved))
+  assert.equal(classifyNeighborhoodEvent(within)[0].type, 'human_moved')
+
+  const left = detectNeighborhoodChange(snapshotNeighborhood(near), snapshotNeighborhood(far))
+  assert.equal(classifyNeighborhoodEvent(left)[0].type, 'human_left')
+
+  const terrainState = baseState()
+  const row = 1 - terrainState.view.y0
+  const col = 2 - terrainState.view.x0
+  terrainState.view.tiles[row][col] = 16
+  terrainState.view.walkable[row][col] = false
+  const terrain = detectNeighborhoodChange(
+    snapshotNeighborhood(baseState()),
+    snapshotNeighborhood(terrainState),
+  )
+  const components = classifyNeighborhoodEvent(terrain)
+  assert.equal(components.length, 1)
+  assert.equal(components[0].type, 'terrain_changed')
+  assert.equal(components[0].terrainChanges.length, 1)
+})
+
+test('event notifications are compact and carry the event type and level', () => {
   const far = baseState({ human: { x: 5, y: 0 } })
   const near = moveHuman(far, 2, 0)
   const event = detectNeighborhoodChange(snapshotNeighborhood(far), snapshotNeighborhood(near))
-  const text = formatNearbyEvent(event, near)
-  assert.match(text, /^\[Yam Adventure\]\[event:nearby-change\]\[v:7\] Nearby change within 2 tiles \(5x5 area\)/)
-  assert.match(text, /The human entered your 2-tile watch area: \(5, 0\) -> \(2, 0\)\./)
+  const text = formatEventNotifications(withLevels(event, 2), near)
+  assert.match(text, /^\[Yam Adventure\]\[v:7\] 1 automatic game event \(not a message from the human\):\n/)
+  assert.match(text, /- \[event:human_entered\]\[level:2\] The human entered your 2-tile watch area: \(5, 0\) -> \(2, 0\)\./)
   assert.match(text, /Relative to you: 4 tiles east \(outside\) -> 1 tile east \(inside\)\./)
-  assert.match(text, /This is an automatic game event, not a message from the human\./)
-  assert.match(text, /Adventure world · seed "test-seed" · revision 7/)
-  assert.match(text, /A=you, H=human/)
+  assert.match(text, /You \(DeepSeek\) are at \(1, 0\)\. The human is at \(2, 0\), 1 tile east \(dx=\+1, dy=0\)\./)
+  assert.match(text, /Use adventure_get_state if you need a map/)
+  assert.doesNotMatch(text, /Local view|A=you, H=human/)
 })
 
-test('terrain-only event text lists the changed cells', () => {
+test('terrain-only event notifications list the changed cells compactly', () => {
   const previousState = baseState()
   const nextState = baseState()
   const row = 1 - nextState.view.y0
@@ -135,7 +193,7 @@ test('terrain-only event text lists the changed cells', () => {
   nextState.view.tiles[row][col] = 16
   nextState.view.walkable[row][col] = false
   const event = detectNeighborhoodChange(snapshotNeighborhood(previousState), snapshotNeighborhood(nextState))
-  const text = formatNearbyEvent(event, nextState)
-  assert.match(text, /Nearby terrain changed at 1 cell:/)
-  assert.match(text, /- \(2, 1\): tile 0 \(walkable\) -> tile 16 \(blocked\)/)
+  const text = formatEventNotifications(withLevels(event, 3), nextState)
+  assert.match(text, /- \[event:terrain_changed\]\[level:3\] Nearby terrain changed at 1 cell:/)
+  assert.match(text, /  - \(2, 1\): tile 0 \(walkable\) -> tile 16 \(blocked\)/)
 })

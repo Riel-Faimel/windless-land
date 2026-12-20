@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { detectNeighborhoodChange, snapshotNeighborhood, WATCH_RADIUS } from './adventure-events.js'
 
 export const DEFAULT_WATCH_INTERVAL_MS = 350
+export const DEFAULT_OBSERVE_WAIT_MS = 4000
 
 function pause(ms, signal) {
   if (signal.aborted) return Promise.resolve()
@@ -19,6 +20,7 @@ export class AdventureNeighborhoodWatcher {
     onEvent,
     log = () => {},
     intervalMs = DEFAULT_WATCH_INTERVAL_MS,
+    observeWaitMs = DEFAULT_OBSERVE_WAIT_MS,
     errorBackoffMs = 800,
     maxBackoffMs = 5000,
     radius = WATCH_RADIUS,
@@ -33,11 +35,13 @@ export class AdventureNeighborhoodWatcher {
     this.onEvent = onEvent
     this.log = log
     this.intervalMs = intervalMs
+    this.observeWaitMs = observeWaitMs
     this.errorBackoffMs = errorBackoffMs
     this.maxBackoffMs = maxBackoffMs
     this.radius = radius
     this._agentId = null
     this._baseline = null
+    this._lastRevision = null
     this._epoch = 0
     this._abort = null
     this._loop = null
@@ -59,6 +63,9 @@ export class AdventureNeighborhoodWatcher {
     }
     this._agentId = agentId
     this._baseline = initialState ? snapshotNeighborhood(initialState, this.radius) : null
+    this._lastRevision = initialState && Number.isInteger(initialState.revision)
+      ? initialState.revision
+      : null
     this._epoch += 1
     this._ensureLoop()
   }
@@ -70,6 +77,7 @@ export class AdventureNeighborhoodWatcher {
   observe(agentId, state) {
     if (agentId !== this._agentId) return false
     this._baseline = snapshotNeighborhood(state, this.radius)
+    if (state && Number.isInteger(state.revision)) this._lastRevision = state.revision
     this._epoch += 1
     return true
   }
@@ -77,6 +85,7 @@ export class AdventureNeighborhoodWatcher {
   stop() {
     this._agentId = null
     this._baseline = null
+    this._lastRevision = null
     this._epoch += 1
     const controller = this._abort
     this._abort = null
@@ -111,6 +120,25 @@ export class AdventureNeighborhoodWatcher {
     this.log('Adventure nearby watcher:', error?.message || error)
   }
 
+  async _nextObservation(signal) {
+    if (typeof this.service.observe === 'function') {
+      const result = await this.service.observe({
+        radius: this.radius,
+        waitMs: this.observeWaitMs,
+        sinceRevision: this._lastRevision,
+        signal,
+      })
+      if (!result
+        || typeof result !== 'object'
+        || !result.observation
+        || typeof result.observation !== 'object') {
+        throw new Error('Adventure state service returned an invalid observation.')
+      }
+      return { state: result.observation, longPoll: Boolean(result.longPoll) }
+    }
+    return { state: await this.service.getState({ signal }), longPoll: false }
+  }
+
   async _run(controller) {
     const signal = controller.signal
     let failures = 0
@@ -119,14 +147,18 @@ export class AdventureNeighborhoodWatcher {
       const agentId = this._agentId
       if (!agentId) break
       const epoch = this._epoch
+      let longPoll = false
 
       try {
-        const state = await this.service.getState({ signal })
+        const result = await this._nextObservation(signal)
+        longPoll = result.longPoll
         if (signal.aborted) break
         if (this._agentId !== agentId || this._epoch !== epoch) {
           await pause(this.intervalMs, signal)
           continue
         }
+        const state = result.state
+        if (Number.isInteger(state.revision)) this._lastRevision = state.revision
 
         failures = 0
         const snapshot = snapshotNeighborhood(state, this.radius)
@@ -139,7 +171,7 @@ export class AdventureNeighborhoodWatcher {
           this._baseline = snapshot
           if (event) {
             try {
-              this.onEvent(agentId, event, state)
+              await this.onEvent(agentId, event, state, signal)
             } catch (error) {
               this.log('Adventure nearby event handler failed:', error?.message || error)
             }
@@ -153,7 +185,7 @@ export class AdventureNeighborhoodWatcher {
         continue
       }
 
-      await pause(this.intervalMs, signal)
+      if (!longPoll) await pause(this.intervalMs, signal)
     }
   }
 }

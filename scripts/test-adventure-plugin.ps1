@@ -4,16 +4,26 @@ Push-Location $root
 try {
     $files = @(
         'adventure-plugin\index.js',
+        'adventure-plugin\lib\adventure-actions.js',
         'adventure-plugin\lib\adventure-binding-store.js',
+        'adventure-plugin\lib\adventure-event-dispatcher.js',
         'adventure-plugin\lib\adventure-events.js',
         'adventure-plugin\lib\adventure-format.js',
         'adventure-plugin\lib\adventure-http-service.js',
+        'adventure-plugin\lib\adventure-policy.js',
+        'adventure-plugin\lib\adventure-policy-store.js',
+        'adventure-plugin\lib\adventure-prompt.js',
         'adventure-plugin\lib\adventure-tools.js',
         'adventure-plugin\lib\adventure-watcher.js',
         'adventure-plugin\lib\game-service.js',
+        'adventure-plugin\tests\actions.test.mjs',
         'adventure-plugin\tests\binding-store.test.mjs',
+        'adventure-plugin\tests\dispatcher.test.mjs',
         'adventure-plugin\tests\events.test.mjs',
         'adventure-plugin\tests\http-service.test.mjs',
+        'adventure-plugin\tests\policy-store.test.mjs',
+        'adventure-plugin\tests\policy.test.mjs',
+        'adventure-plugin\tests\prompt.test.mjs',
         'adventure-plugin\tests\tools.test.mjs',
         'adventure-plugin\tests\watcher.test.mjs'
     )
@@ -23,9 +33,14 @@ try {
     }
 
     $tests = @(
+        'adventure-plugin\tests\actions.test.mjs',
         'adventure-plugin\tests\binding-store.test.mjs',
+        'adventure-plugin\tests\dispatcher.test.mjs',
         'adventure-plugin\tests\events.test.mjs',
         'adventure-plugin\tests\http-service.test.mjs',
+        'adventure-plugin\tests\policy-store.test.mjs',
+        'adventure-plugin\tests\policy.test.mjs',
+        'adventure-plugin\tests\prompt.test.mjs',
         'adventure-plugin\tests\tools.test.mjs',
         'adventure-plugin\tests\watcher.test.mjs'
     )

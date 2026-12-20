@@ -1,4 +1,4 @@
-import { formatState, relativePhrase } from './adventure-format.js'
+import { relativePhrase, signed } from './adventure-format.js'
 
 export const WATCH_RADIUS = 2
 
@@ -8,7 +8,7 @@ export function chebyshev(dx, dy) {
 
 function snapshotTerrain(state, radius) {
   const companion = state.companion
-  const view = state.view
+  const view = state.area || state.view
   if (!view || !Array.isArray(view.tiles) || !Array.isArray(view.walkable)) return []
   const cells = []
   for (let dy = -radius; dy <= radius; dy += 1) {
@@ -94,39 +94,90 @@ export function detectNeighborhoodChange(previous, current) {
   }
 }
 
+/**
+ * Split one watcher change into typed, policy-matchable events.
+ * @param {object | null} event
+ * @returns {Array<{ type: string, human?: object, terrainChanges?: object[] }>}
+ */
+export function classifyNeighborhoodEvent(event) {
+  if (!event) return []
+  const events = []
+  if (event.human) {
+    let type = 'human_moved'
+    if (!event.human.insideBefore && event.human.insideAfter) type = 'human_entered'
+    else if (event.human.insideBefore && !event.human.insideAfter) type = 'human_left'
+    events.push({ type, human: event.human })
+  }
+  if (Array.isArray(event.terrainChanges) && event.terrainChanges.length > 0) {
+    events.push({ type: 'terrain_changed', terrainChanges: event.terrainChanges })
+  }
+  return events
+}
+
 function describeTerrain(cell) {
   return `tile ${cell.tile} (${cell.walkable ? 'walkable' : 'blocked'})`
 }
 
-export function formatNearbyEvent(event, state) {
-  const lines = []
+function describeMovement(event) {
+  const { insideBefore, insideAfter } = event
+  if (!insideBefore && insideAfter) return 'entered'
+  if (insideBefore && !insideAfter) return 'left'
+  return 'moved within'
+}
+
+/**
+ * Format the compact batch that reaches the agent. The full map stays behind
+ * adventure_get_state; this keeps automatic events short.
+ * @param {Array<{ type: string, level: number, human?: object, terrainChanges?: object[] }>} events
+ * @param {object} state
+ */
+export function formatEventNotifications(events, state) {
+  if (!Array.isArray(events) || events.length === 0) return ''
   const revision = Number.isInteger(state.revision) ? state.revision : 0
-  const side = event.radius * 2 + 1
-  lines.push(`[Yam Adventure][event:nearby-change][v:${revision}] Nearby change within ${event.radius} tiles (${side}x${side} area) of your companion.`)
+  const radius = Number.isInteger(state.radius) ? state.radius : WATCH_RADIUS
+  const lines = []
+  lines.push(
+    `[Yam Adventure][v:${revision}] ${events.length} automatic game event${events.length === 1 ? '' : 's'} (not a message from the human):`,
+  )
 
-  if (event.human) {
-    const companion = state.companion
-    const { from, to, insideBefore, insideAfter } = event.human
-    let movement = 'moved within'
-    if (!insideBefore && insideAfter) movement = 'entered'
-    else if (insideBefore && !insideAfter) movement = 'left'
-    const fromPhrase = relativePhrase(from.x - companion.x, from.y - companion.y)
-    const toPhrase = relativePhrase(to.x - companion.x, to.y - companion.y)
-    lines.push(`The human ${movement} your ${event.radius}-tile watch area: (${from.x}, ${from.y}) -> (${to.x}, ${to.y}).`)
-    lines.push(`Relative to you: ${fromPhrase} (${insideBefore ? 'inside' : 'outside'}) -> ${toPhrase} (${insideAfter ? 'inside' : 'outside'}).`)
-  }
-
-  if (event.terrainChanges.length > 0) {
-    const count = event.terrainChanges.length
-    lines.push(`Nearby terrain changed at ${count} cell${count === 1 ? '' : 's'}:`)
-    for (const change of event.terrainChanges.slice(0, 8)) {
-      lines.push(`- (${change.x}, ${change.y}): ${describeTerrain(change.from)} -> ${describeTerrain(change.to)}`)
+  for (const entry of events) {
+    if (entry.human) {
+      const { from, to, insideBefore, insideAfter } = entry.human
+      const companion = state.companion
+      const fromPhrase = companion
+        ? relativePhrase(from.x - companion.x, from.y - companion.y)
+        : `(${from.x}, ${from.y})`
+      const toPhrase = companion
+        ? relativePhrase(to.x - companion.x, to.y - companion.y)
+        : `(${to.x}, ${to.y})`
+      lines.push(
+        `- [event:${entry.type}][level:${entry.level}] The human ${describeMovement(entry.human)} your ${radius}-tile watch area: (${from.x}, ${from.y}) -> (${to.x}, ${to.y}). Relative to you: ${fromPhrase} (${insideBefore ? 'inside' : 'outside'}) -> ${toPhrase} (${insideAfter ? 'inside' : 'outside'}).`,
+      )
     }
-    if (count > 8) lines.push(`- ... and ${count - 8} more`)
+    if (Array.isArray(entry.terrainChanges) && entry.terrainChanges.length > 0) {
+      const count = entry.terrainChanges.length
+      lines.push(
+        `- [event:terrain_changed][level:${entry.level}] Nearby terrain changed at ${count} cell${count === 1 ? '' : 's'}:`,
+      )
+      for (const change of entry.terrainChanges.slice(0, 8)) {
+        lines.push(`  - (${change.x}, ${change.y}): ${describeTerrain(change.from)} -> ${describeTerrain(change.to)}`)
+      }
+      if (count > 8) lines.push(`  - ... and ${count - 8} more`)
+    }
   }
 
-  lines.push('This is an automatic game event, not a message from the human. Respond only if it makes sense in the moment. Use adventure_get_state if you need a fresh view, and adventure_say to speak in the game window.')
-  lines.push('')
-  lines.push(formatState(state))
+  const companion = state.companion
+  const human = state.human
+  if (companion && human) {
+    const dx = human.x - companion.x
+    const dy = human.y - companion.y
+    lines.push(
+      `You (${companion.name}) are at (${companion.x}, ${companion.y}). The human is at (${human.x}, ${human.y}), ${relativePhrase(dx, dy)} (dx=${signed(dx)}, dy=${signed(dy)}).`,
+    )
+  } else if (human) {
+    lines.push(`The human is at (${human.x}, ${human.y}); your companion has not joined yet.`)
+  }
+
+  lines.push('Use adventure_get_state if you need a map; use adventure_say to speak. Respond only if it makes sense in the moment.')
   return lines.join('\n')
 }

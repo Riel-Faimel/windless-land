@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 
 const DEFAULT_TIMEOUT_MS = 8000
-const API_VERSION = 1
+const SUPPORTED_API_VERSIONS = new Set([1, 2])
 
 /**
  * Adapter for the loopback HTTP API exposed by the running Python game.
@@ -33,7 +33,7 @@ export class AdventureHttpService {
     if (!info || info.app !== 'yam-adventure') {
       throw new Error(`The session file at ${this.sessionFile} does not belong to the Adventure game.`)
     }
-    if (info.apiVersion !== API_VERSION) {
+    if (!SUPPORTED_API_VERSIONS.has(info.apiVersion)) {
       throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}).`)
     }
     if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535 || typeof info.token !== 'string' || info.token === '') {
@@ -42,9 +42,9 @@ export class AdventureHttpService {
     return info
   }
 
-  async _request(method, path, { body, signal } = {}) {
+  async _request(method, path, { body, signal, timeoutMs = this.timeoutMs } = {}) {
     const session = await this._session()
-    const timeout = AbortSignal.timeout(this.timeoutMs)
+    const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs))
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     const headers = { Accept: 'application/json', Authorization: `Bearer ${session.token}` }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -92,6 +92,36 @@ export class AdventureHttpService {
   async getState({ signal } = {}) {
     const response = await this._request('GET', '/api/state', { signal })
     return this._state(response)
+  }
+
+  /**
+   * Fetch a compact observation. API v2 can long-poll for a revision change;
+   * an API v1 game has no observe route, so this falls back to legacy polling.
+   */
+  async observe({ radius = 2, waitMs = 4000, sinceRevision, signal } = {}) {
+    const session = await this._session()
+    if (session.apiVersion < 2) {
+      const state = await this.getState({ signal })
+      return { observation: state, changed: true, longPoll: false }
+    }
+
+    const query = new URLSearchParams()
+    query.set('radius', String(radius))
+    if (Number.isInteger(waitMs) && waitMs > 0) query.set('waitMs', String(waitMs))
+    if (Number.isInteger(sinceRevision)) query.set('since', String(sinceRevision))
+    const response = await this._request('GET', `/api/observe?${query.toString()}`, {
+      signal,
+      timeoutMs: Math.max(this.timeoutMs, waitMs + 2000),
+    })
+    if (!response || response.ok !== true
+      || !response.observation || typeof response.observation !== 'object') {
+      throw new Error('The Adventure game API returned an invalid observation response.')
+    }
+    return {
+      observation: response.observation,
+      changed: Boolean(response.changed),
+      longPoll: true,
+    }
   }
 
   async join({ name, signal } = {}) {
