@@ -2,7 +2,7 @@
   "name": "@local/yam-adventure",
   "version": "1.0.0",
   "private": true,
-  "description": "Let the AI join the local Adventure game as a companion and walk and speak in its world.",
+  "description": "Let the AI join the local Adventure game as a companion, respond to nearby events, walk, and speak in its world.",
   "type": "module",
   "exports": {
     ".": "./index.js",

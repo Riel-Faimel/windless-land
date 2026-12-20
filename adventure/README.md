@@ -2,7 +2,7 @@
 
 这是冒险游戏的原型：程序化生成“空地”世界，按需生成区块并保存；现在还可以让一个 AI 同伴加入世界，和人类一起移动。客户端不是网页，而是一个 **Python + PySide6 桌面窗口**，俯视 2D 图形化网格，人类用方向键逐格移动。
 
-AI 通过配套的 DSH Host 插件 `@local/yam-adventure`（[`adventure-plugin/`](../adventure-plugin/README.md)）调用游戏进程里的本地 API，加入、观察、移动和说话。
+AI 通过配套的 DSH Host 插件 `@local/yam-adventure`（[`adventure-plugin/`](../adventure-plugin/README.md)）调用游戏进程里的本地 API，加入、观察、移动和说话。加入后，同伴周围两格内的变化会作为自动事件唤醒绑定的 AI。
 
 ![AI 同伴和对话气泡](../docs/screenshots/adventure-worldgen-ai.png)
 
@@ -17,7 +17,8 @@ AI 通过配套的 DSH Host 插件 `@local/yam-adventure`（[`adventure-plugin/`
 - **可肉眼验证的种子纹理**：为了让空地图上能看出滚动和种子差异，每个空地格子有一个 `0..3` 的地表纹理编号，由种子和世界坐标决定；它只影响显示，不改变“空地”这个地形类型。纹理编号和地形一起存档。
 - **图形化 2D 视图**：程序化草地瓦片（不同草色、草叶、小花、碎石）、带提灯的蓝色旅人角色、暖光与暗角。
 - **AI 同伴**：加入后显示为金色小精灵，带名字标签；说话时出现深色圆角气泡和名字标题；离开视口时在地图边缘显示名字指示条。人类和 AI 不能站在同一格；被同伴挡住时底部会短暂提示。
-- **AI 工具**：四个 `adventure_*` 工具让 AI 读取双方位置/局部地图、移动、说话。AI 只在被要求时行动；游戏内目前没有呼叫做按钮或自动唤醒。
+- **AI 工具**：四个 `adventure_*` 工具让 AI 读取双方位置/局部地图、移动、说话。游戏内目前没有呼叫按钮；除了下面的事件唤醒，其他行动仍由人类在 DSH 中要求 AI 完成。
+- **附近变化事件**：AI 加入后会绑定调用 `adventure_join` 的智能体。插件约每 350ms 观察 AI 周围 5×5 格（半径 2，含斜向）；人类进入/离开范围、在范围内移动，或范围内地形发生变化时，会把变化作为自动事件发送给绑定的 AI，必要时唤醒它。AI 自己的移动、完全在范围外的人类移动，以及说话/改名不会触发。事件不是人类消息，包含变化摘要和当前地图。事件消息由插件经 DSH followup 发出，会出现在该智能体会话中；它不改变游戏存档。
 - **本地会话 API**：游戏窗口启动时在 `127.0.0.1` 上绑定随机端口，并把端口与本次启动随机生成的会话 token 写入 `saves/session.json`；窗口正常退出时删除该文件。插件只走本机回环，不开放局域网。
 - **现代 HUD**：顶部显示种子、位置、当前区块和已生成数量；`区块边界`、`新世界`、`?` 三个按钮；底部显示操作提示和存档路径。
 - **方向键移动**：上下左右逐格移动；人类保持在视口中心，世界向反方向滚动。视口随窗口大小变化；AI 通过工具移动后，窗口用定时轮询（约 120ms）更新同伴位置和对话气泡。
@@ -65,7 +66,7 @@ python -m adventure --save saves/other.json
 
 1. 先启动游戏窗口（上面的命令）。
 2. 在本 DSH 会话里让 AI 加入，例如说“加入游戏”或“来我旁边”。
-3. AI 调用 `adventure_join`；如果没有同伴，它会在人类旁边的空格出现；之后可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`。
+3. AI 调用 `adventure_join`；如果没有同伴，它会在人类旁边的空格出现；之后可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`。成功加入后，该智能体会被绑定为附近事件的接收者；人类在 AI 周围两格内走动时，AI 会被自动唤醒。
 4. 关闭游戏窗口时，`saves/session.json` 会被移除；重新打开游戏后可以再次让 AI 加入，同伴位置会从存档恢复。
 
 插件源码和安装目录在 [`adventure-plugin/`](../adventure-plugin/README.md)，包名 `@local/yam-adventure`。如果换到新的 DSH profile，需要把该本地目录作为 bundle 安装并启用；游戏本身不会自动安装或启动插件。
@@ -74,7 +75,7 @@ python -m adventure --save saves/other.json
 
 | 工具 | 作用 |
 |---|---|
-| `adventure_join` | 以 AI 同伴身份加入当前游戏；如果还没有同伴，就生成在人类旁边的空格，新同伴默认叫 `DeepSeek`。已有同伴则复用并保留名字；显式传不同的 `name` 才会改名。 |
+| `adventure_join` | 以 AI 同伴身份加入当前游戏，并绑定当前智能体作为附近事件接收者；如果还没有同伴，就生成在人类旁边的空格，新同伴默认叫 `DeepSeek`。已有同伴则复用并保留名字；显式传不同的 `name` 才会改名。 |
 | `adventure_get_state` | 读取双方位置、方向/距离和局部地图。地图标记 `A` 是 AI 同伴，`H` 是人类，`.` 是可走地面，`#` 是不可走地面。 |
 | `adventure_move` | 移动同伴。`dx` 为东西方向（`-1` 西、`+1` 东），`dy` 为南北方向（`-1` 北、`+1` 南），`steps` 为重复步数（1–30，默认 1）。遇到地形阻挡或人类所在格会提前停下。 |
 | `adventure_say` | 让同伴在游戏窗口里说话，人类会看到一个约 8 秒的对话气泡。最多 160 个字符。 |
@@ -84,6 +85,14 @@ python -m adventure --save saves/other.json
 - 人类方向键只能上下左右；AI 的 `dx`/`dy` 可以组合为斜向移动。
 - 当前每个世界只有一个 AI 同伴；人类和同伴不能进入对方所在格。移动撞到对方时停下并返回原因。
 - `adventure_get_state` 会为局部视图补齐缺失区块，因此可能按需生成并写入存档；它不会移动角色，但并非严格只读。
+
+### 附近变化事件
+
+- 范围是切比雪夫距离 ≤ 2，即 AI 同伴中心的 5×5 格；当前实际会触发的是人类走动，地形变化检测已实现并留给以后加入可变地形。
+- 每次成功 `adventure_join` 都会把调用它的智能体会话绑定为事件接收者；之后新的 join 会接管。插件约每 350ms 读取一次状态并比较 5×5 快照，事件不会按每一步单独排队，轮询之间的多个动作会合并成一个前后位置变化。
+- 触发条件：人类进入、离开 5×5，或在 5×5 内移动；5×5 内任意格子的地形/可走性发生变化。不触发：AI 自己的移动、人类完全在范围外移动、说话/改名。AI 自己调用 `adventure_join`、`adventure_get_state`、`adventure_move` 后，返回的状态会刷新监听基线，并清理尚未投递的旧事件，避免重复唤醒。
+- 事件通过 DSH 智能体 followup 作为一条自动消息排队/唤醒；它明确标注“不是人类消息”，并附带当前地图。智能体忙碌时排到下一回合，空闲时可立即被唤醒。它不是自动巡逻，AI 是否移动或说话仍由自己决定。
+- 绑定记录在 `adventure-plugin/data/binding.json`，只包含智能体会话 ID，已被 `.gitignore` 忽略；插件重载或 DSH 重启后，如果同一个智能体会话仍然存活/恢复，事件监听会继续。没有存活的绑定智能体时不会投递事件。
 
 本地 API 只有四个路由：`GET /api/state`、`POST /api/join`、`POST /api/move`、`POST /api/say`。请求必须携带 `Authorization: Bearer <session token>`。`GET /api/state` 返回的局部视图包含地形编号和可直接使用的 `walkable` 掩码，避免工具依赖地形编码细节。完整说明见插件 README。
 
@@ -132,7 +141,7 @@ python -m adventure --save saves/other.json
 
 ```powershell
 .\scripts\test-adventure.ps1          # Python：世界、API、离屏 UI
-.\scripts\test-adventure-plugin.ps1   # Node：工具层和 HTTP 适配器
+.\scripts\test-adventure-plugin.ps1   # Node：事件、watcher、工具层、绑定和 HTTP 适配器
 
 # 或直接运行 Python 测试
 python -m unittest discover -s adventure/tests -v
@@ -147,8 +156,11 @@ python scripts/adventure-screenshot.py
   - 生成核心与存档 17 项：同一种子/区块的确定性；不同种子纹理不同；新世界初始无区块；31×17 视口只生成相交的 4 个区块；再次计算不重复生成；负坐标和取模正确；读取存档时已保存区块优先；存档往返；`open_or_create` 默认续档、`force_new` 才覆盖；坏 JSON/格式/生成器版本/区块数据被拒绝；非法移动参数被拒绝；AI 同伴加入、移动、碰撞、重命名和保存；`format 1` 读档迁移；说话是否过期；API 快照字段。
   - 本地 API 5 项：会话文件和 Bearer 校验；加入、移动、说话；重复加入保留名字；参数校验和未知路由；世界替换后 API 跟随新世界；停服后移除会话文件。
   - 离屏 UI 7 项：方向键移动并自动保存；跨区块生成并落盘；`C` 键与按钮同步；替换世界后 HUD 更新；AI 同伴和气泡离屏渲染、轮询刷新；人类被同伴挡住时的提示。
-- **Node 插件 12 项**：
-  - 工具层 8 项：四个工具注册与文本输出；地图和方向渲染；未加入时的提示；`adventure_join`、`adventure_move`、`adventure_say` 的参数校验和结果格式；被人类/地形阻挡时的说明。
+- **Node 插件 24 项**：
+  - 工具层 9 项：四个工具注册与文本输出；地图和方向渲染；未加入时的提示；`adventure_join`、`adventure_move`、`adventure_say` 的参数校验和结果格式；被人类/地形阻挡时的说明；join 绑定、get_state/move 刷新基线回调，以及无 live agent 时不调用回调。
+  - 附近事件 7 项：5×5 快照范围；进入/离开/范围内移动；忽略 AI 自己移动；人类范围外移动不触发；范围外地形变化不进入事件；地形变化检测和事件文本。
+  - 事件 watcher 3 项：事件不重复；自身移动不唤醒；观察刷新和断线重试后仍能投递。
+  - 绑定持久化 1 项：写入、覆盖、坏文件/缺字段处理。
   - HTTP 适配器 4 项：读取 `saves/session.json`、带 token 请求本地 API、解析响应；缺失/损坏/错误应用/错误版本会话文件；API 错误保留状态码与服务端消息；游戏关闭后的连接错误。
 
 UI 测试强制使用 `QT_QPA_PLATFORM=offscreen`，不会弹出窗口。Node 测试使用 Node 内置测试运行器和一个进程内 mock HTTP 服务，不需要真实游戏在运行。插件在 DSH 中加载后的实际联机效果已通过当前会话里的 `adventure_*` 工具验证。
@@ -167,17 +179,21 @@ adventure/
 │  └─ test_ui.py             offscreen Qt 交互与渲染测试
 └─ README.md
 adventure-plugin/             DSH Host 插件（@local/yam-adventure）
-├─ index.js                  默认会话文件发现、工具注册
+├─ index.js                  会话文件发现、工具注册、智能体绑定、事件唤醒与生命周期
 ├─ lib/
 │  ├─ game-service.js        GameService 契约与适配器校验
 │  ├─ adventure-http-service.js 当前 Python API 的 HTTP 适配器
 │  ├─ adventure-format.js    地图和状态文本格式
-│  └─ adventure-tools.js     四个 adventure_* 工具
+│  ├─ adventure-tools.js     四个 adventure_* 工具
+│  ├─ adventure-events.js    5×5 快照、变化检测和事件文本
+│  ├─ adventure-watcher.js   350ms 事件轮询、基线与重试
+│  └─ adventure-binding-store.js 绑定智能体会话的本地状态文件
 ├─ locale/{en,zh}.json       插件管理器标题与描述
 ├─ icon.svg                  原创插件图标
 ├─ cordis.patch.yml          bundle 插入配置
-├─ README.md                 安装、工具、行为与限制说明
-└─ tests/                    Node 工具层与 HTTP 适配器测试
+├─ data/                     运行时绑定状态（已加入 .gitignore）
+├─ README.md                 安装、工具、事件、行为与限制说明
+└─ tests/                    Node 事件、watcher、工具层、绑定与 HTTP 测试
 scripts/
 ├─ run-adventure.ps1         启动桌面原型
 ├─ test-adventure.ps1        运行 adventure 的 Python 测试
@@ -187,11 +203,12 @@ docs/screenshots/            文档截图
 saves/                       运行时存档（已加入 .gitignore）
 ```
 
-`world.py` 不导入 Qt，可以在没有图形环境的进程里使用；`api.py` 也只使用标准库。窗口只是世界核心的一个前端，DSH 插件通过 HTTP 适配器连接到同一个运行中的世界。工具层（`adventure-tools.js`）只依赖 `game-service.js` 中定义的接口，不直接读取 `world.py` 或特定服务端代码。
+`world.py` 不导入 Qt，可以在没有图形环境的进程里使用；`api.py` 也只使用标准库。窗口只是世界核心的一个前端，DSH 插件通过 HTTP 适配器连接到同一个运行中的世界。工具层（`adventure-tools.js`）只依赖 `game-service.js` 中定义的接口，不直接读取 `world.py` 或特定服务端代码；事件监听层（`adventure-events.js`、`adventure-watcher.js`）也只消费同一份 `AdventureState` 快照。
 
 ## 当前不做/已知限制
 
-- 目前没有游戏内呼叫按钮或自动唤醒；是人类先在 DSH 对话中要求 AI 行动，AI 再调用工具。没有定时任务替 AI 自动巡逻或自动回应。
+- 目前没有游戏内呼叫按钮。附近变化事件是唯一的自动唤醒来源；其他时候仍然由人类先在 DSH 对话中要求 AI 行动。事件只负责唤醒并提供最新状态，不会自动巡逻、自动跟随或替 AI 决定动作；没有定时任务。
+- 事件监听依赖存活的绑定智能体会话，并且约每 350ms 合并一次观察结果；两次轮询之间人类快速穿过 5×5 范围时，可能只看到最终状态或错过短暂穿越。多个智能体会话中，最后一次成功 `adventure_join` 的会话成为事件接收者。
 - 没有寻路；AI 根据 `adventure_get_state` 返回的位置和方向逐格决定下一步，`adventure_move` 可以一次尝试多格但不会绕路。
 - 只有一个 AI 同伴；不支持多个 AI 或人类联机。同时启动多个游戏窗口会争用同一个 `saves/session.json`，插件只会看到最后启动的那个。
 - 只有 `empty` 一种地形；没有水、墙、障碍碰撞、兴趣点或实体。地图里的 `#` 和 `walkable` 掩码是给以后加入真实障碍预留的。

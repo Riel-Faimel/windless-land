@@ -81,19 +81,34 @@ function speechArg(args) {
   return trimmed
 }
 
+function agentIdOf(exec) {
+  const id = exec?.agent?.id
+  return typeof id === 'string' && id.trim() !== '' ? id : undefined
+}
+
+function bindIfPossible(agentId, state, bindAgent) {
+  if (agentId && typeof bindAgent === 'function') bindAgent(agentId, state)
+}
+
+function observeIfPossible(agentId, state, observeState) {
+  if (agentId && typeof observeState === 'function') observeState(agentId, state)
+}
+
 /**
  * Build the Adventure companion tools against an AdventureService.
  *
  * @param {object} deps
  * @param {import('./game-service.js').AdventureService} deps.service
+ * @param {(agentId: string, state: import('./game-service.js').AdventureState) => void} [deps.bindAgent]
+ * @param {(agentId: string, state: import('./game-service.js').AdventureState) => void} [deps.observeState]
  * @returns {object[]}
  */
-export function defineAdventureTools({ service }) {
+export function defineAdventureTools({ service, bindAgent, observeState }) {
   const tools = []
 
   tools.push({
     name: 'adventure_join',
-    description: 'Join the running Adventure game as the AI companion. If your companion is not in the game yet, it appears beside the human; otherwise the existing companion is reused. Pass name when joining for the first time to choose the display name; passing a different name later renames the existing companion. The desktop game window must already be open. Returns your position, the human position, distance and direction, and a local map.',
+    description: 'Join the running Adventure game as the AI companion. If your companion is not in the game yet, it appears beside the human; otherwise the existing companion is reused. Pass name when joining for the first time to choose the display name; passing a different name later renames the existing companion. The desktop game window must already be open. Returns your position, the human position, distance and direction, and a local map. After joining, changes within 2 tiles of your companion can wake you with an automatic event; this is not a human message.',
     parameters: {
       type: 'object',
       properties: {
@@ -117,6 +132,7 @@ export function defineAdventureTools({ service }) {
       const firstLine = result.created
         ? `Joined the game as ${companionName}.`
         : `Already in the game as ${companionName}.`
+      bindIfPossible(agentIdOf(exec), result.state, bindAgent)
       return { text: `${firstLine}\n\n${formatState(result.state)}` }
     },
   })
@@ -132,6 +148,7 @@ export function defineAdventureTools({ service }) {
     output: TEXT_OUTPUT,
     async execute(_args, exec) {
       const state = await service.getState({ signal: exec?.signal })
+      observeIfPossible(agentIdOf(exec), state, observeState)
       return { text: formatState(state) }
     },
   })
@@ -153,6 +170,7 @@ export function defineAdventureTools({ service }) {
     async execute(args, exec) {
       const { dx, dy, steps } = moveArgs(args)
       const result = await service.move({ dx, dy, steps, signal: exec?.signal })
+      observeIfPossible(agentIdOf(exec), result.state, observeState)
       return { text: `${formatMoveResult(result.result, dx, dy)}\n\n${formatState(result.state)}` }
     },
   })

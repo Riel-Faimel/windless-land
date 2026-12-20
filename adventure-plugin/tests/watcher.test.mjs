@@ -1,0 +1,145 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { AdventureNeighborhoodWatcher } from '../lib/adventure-watcher.js'
+
+function baseState({ human = { x: 0, y: 0 }, companion = { x: 1, y: 0 } } = {}) {
+  return {
+    seed: 'test-seed',
+    revision: 7,
+    generatedChunks: 4,
+    human: { ...human, steps: 4, chunkX: 0, chunkY: 0 },
+    companion: { ...companion, name: 'DeepSeek', steps: 0, chunkX: 0, chunkY: 0 },
+    humanOffset: null,
+    view: {
+      x0: companion.x - 10,
+      y0: companion.y - 5,
+      width: 21,
+      height: 11,
+      tiles: Array.from({ length: 11 }, () => Array(21).fill(0)),
+      walkable: Array.from({ length: 11 }, () => Array(21).fill(true)),
+    },
+  }
+}
+
+function withHuman(state, x, y) {
+  return { ...state, human: { ...state.human, x, y } }
+}
+
+async function waitFor(predicate, timeoutMs = 1000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('condition was not met in time')
+    await sleep(5)
+  }
+}
+
+function makeWatcher(initial, options = {}) {
+  const service = {
+    current: initial,
+    calls: 0,
+    async getState() {
+      this.calls += 1
+      return this.current
+    },
+  }
+  const events = []
+  const watcher = new AdventureNeighborhoodWatcher({
+    service,
+    intervalMs: 10,
+    errorBackoffMs: 10,
+    maxBackoffMs: 20,
+    onEvent: (agentId, event, state) => events.push({ agentId, event, state }),
+    ...options,
+  })
+  return { watcher, service, events }
+}
+
+test('watcher emits entered, within and left events without repeating the same state', async () => {
+  const { watcher, service, events } = makeWatcher(baseState({ human: { x: 5, y: 0 } }))
+  try {
+    watcher.setAgent('agent-1')
+    await sleep(35)
+    assert.equal(events.length, 0)
+
+    const near = withHuman(service.current, 2, 0)
+    service.current = near
+    await waitFor(() => events.length === 1)
+    assert.equal(events[0].agentId, 'agent-1')
+    assert.equal(events[0].event.human.insideBefore, false)
+    assert.equal(events[0].event.human.insideAfter, true)
+
+    await sleep(35)
+    assert.equal(events.length, 1)
+
+    service.current = withHuman(near, 2, 1)
+    await waitFor(() => events.length === 2)
+    assert.deepEqual(events[1].event.human.from, { x: 2, y: 0 })
+    assert.deepEqual(events[1].event.human.to, { x: 2, y: 1 })
+
+    service.current = withHuman(service.current, 5, 0)
+    await waitFor(() => events.length === 3)
+    assert.equal(events[2].event.human.insideBefore, true)
+    assert.equal(events[2].event.human.insideAfter, false)
+
+    watcher.stop()
+    service.current = withHuman(service.current, 0, 0)
+    await sleep(35)
+    assert.equal(events.length, 3)
+  } finally {
+    watcher.stop()
+  }
+})
+
+test('watcher ignores companion movement and suppressible observations', async () => {
+  const { watcher, service, events } = makeWatcher(baseState({ human: { x: 0, y: 0 } }))
+  try {
+    watcher.setAgent('agent-1', service.current)
+    await sleep(35)
+    assert.equal(events.length, 0)
+
+    service.current = baseState({ human: { x: 0, y: 0 }, companion: { x: 2, y: 0 } })
+    await sleep(45)
+    assert.equal(events.length, 0)
+
+    const near = withHuman(service.current, 4, 0)
+    service.current = near
+    assert.equal(watcher.observe('some-other-agent', near), false)
+    assert.equal(watcher.observe('agent-1', near), true)
+    await sleep(45)
+    assert.equal(events.length, 0)
+  } finally {
+    watcher.stop()
+  }
+})
+
+test('watcher retries after connection errors and delivers a later change', async () => {
+  const initial = baseState({ human: { x: 5, y: 0 } })
+  let fail = true
+  const events = []
+  const service = {
+    current: initial,
+    async getState() {
+      if (fail) throw new Error('game is closed')
+      return this.current
+    },
+  }
+  const watcher = new AdventureNeighborhoodWatcher({
+    service,
+    intervalMs: 10,
+    errorBackoffMs: 10,
+    maxBackoffMs: 20,
+    onEvent: (agentId, event, state) => events.push({ agentId, event, state }),
+  })
+  try {
+    watcher.setAgent('agent-1', initial)
+    await sleep(60)
+    assert.equal(events.length, 0)
+    fail = false
+    service.current = withHuman(initial, 2, 0)
+    await waitFor(() => events.length === 1)
+    assert.equal(events[0].event.human.insideAfter, true)
+  } finally {
+    watcher.stop()
+  }
+})

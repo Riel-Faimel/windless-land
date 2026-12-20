@@ -4,23 +4,35 @@ Push-Location $root
 try {
     $files = @(
         'adventure-plugin\index.js',
+        'adventure-plugin\lib\adventure-binding-store.js',
+        'adventure-plugin\lib\adventure-events.js',
         'adventure-plugin\lib\adventure-format.js',
         'adventure-plugin\lib\adventure-http-service.js',
         'adventure-plugin\lib\adventure-tools.js',
+        'adventure-plugin\lib\adventure-watcher.js',
         'adventure-plugin\lib\game-service.js',
+        'adventure-plugin\tests\binding-store.test.mjs',
+        'adventure-plugin\tests\events.test.mjs',
         'adventure-plugin\tests\http-service.test.mjs',
-        'adventure-plugin\tests\tools.test.mjs'
+        'adventure-plugin\tests\tools.test.mjs',
+        'adventure-plugin\tests\watcher.test.mjs'
     )
     foreach ($file in $files) {
         node --check (Join-Path $root $file)
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
-    node --test-force-exit (Join-Path $root 'adventure-plugin\tests\tools.test.mjs')
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    node --test-force-exit (Join-Path $root 'adventure-plugin\tests\http-service.test.mjs')
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $tests = @(
+        'adventure-plugin\tests\binding-store.test.mjs',
+        'adventure-plugin\tests\events.test.mjs',
+        'adventure-plugin\tests\http-service.test.mjs',
+        'adventure-plugin\tests\tools.test.mjs',
+        'adventure-plugin\tests\watcher.test.mjs'
+    )
+    foreach ($testFile in $tests) {
+        node --test-force-exit (Join-Path $root $testFile)
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 } finally {
     Pop-Location
 }

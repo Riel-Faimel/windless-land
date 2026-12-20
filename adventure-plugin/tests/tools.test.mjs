@@ -27,6 +27,9 @@ function baseState(overrides = {}) {
 function makeHarness() {
   const harness = {
     calls: [],
+    bindings: [],
+    observations: [],
+    agentId: 'test-agent',
     state: baseState(),
     moveResult: { moved: 1, blocked: null },
   }
@@ -49,15 +52,21 @@ function makeHarness() {
     },
   }
   harness.tools = new Map(
-    defineAdventureTools({ service: harness.service }).map((tool) => [tool.name, tool]),
+    defineAdventureTools({
+      service: harness.service,
+      bindAgent: (agentId, state) => harness.bindings.push({ agentId, state }),
+      observeState: (agentId, state) => harness.observations.push({ agentId, state }),
+    }).map((tool) => [tool.name, tool]),
   )
   return harness
 }
 
-async function callTool(harness, name, args = {}) {
+async function callTool(harness, name, args = {}, agentId = harness.agentId) {
   const tool = harness.tools.get(name)
   if (!tool) throw new Error(`missing tool ${name}`)
-  return tool.execute(args, { signal: new AbortController().signal })
+  const exec = { signal: new AbortController().signal }
+  if (agentId) exec.agent = { id: agentId }
+  return tool.execute(args, exec)
 }
 
 test('AdventureService validation catches incomplete adapters', () => {
@@ -92,6 +101,10 @@ test('adventure_get_state renders both actors, direction and map', async () => {
   assert.match(result.text, /A=you, H=human, \.=walkable, #=blocked/)
   assert.ok(result.text.split('\n').includes('.........HA..........'))
   assert.equal(harness.calls[0][0], 'getState')
+  assert.equal(harness.bindings.length, 0)
+  assert.equal(harness.observations.length, 1)
+  assert.equal(harness.observations[0].agentId, 'test-agent')
+  assert.equal(harness.observations[0].state, harness.state)
 })
 
 test('adventure_get_state handles a game without a companion', async () => {
@@ -120,10 +133,14 @@ test('adventure_join calls the service and reports the result', async () => {
   assert.match(result.text, /Seed|Adventure world · seed "test-seed"/)
   assert.equal(harness.calls[0][0], 'join')
   assert.equal(harness.calls[0][1].name, '同行者')
+  assert.equal(harness.bindings.length, 1)
+  assert.equal(harness.bindings[0].agentId, 'test-agent')
+  assert.equal(harness.bindings[0].state, harness.state)
 
   harness.created = false
   const again = await callTool(harness, 'adventure_join')
   assert.match(again.text, /^Already in the game as DeepSeek\./)
+  assert.equal(harness.bindings.length, 2)
 })
 
 test('adventure_move forwards validated movement and renders the result', async () => {
@@ -136,6 +153,9 @@ test('adventure_move forwards validated movement and renders the result', async 
     { dx: harness.calls[0][1].dx, dy: harness.calls[0][1].dy, steps: harness.calls[0][1].steps },
     { dx: 1, dy: 0, steps: 2 },
   )
+  assert.equal(harness.observations.length, 1)
+  assert.equal(harness.observations[0].agentId, 'test-agent')
+  assert.equal(harness.observations[0].state, harness.state)
 
   harness.moveResult = { moved: 1, blocked: 'human' }
   const stopped = await callTool(harness, 'adventure_move', { dx: 0, dy: 1, steps: 2 })
@@ -153,9 +173,21 @@ test('adventure_say trims and forwards speech and validates length', async () =>
   assert.equal(result.text, 'The companion spoke in the game window: "你好"')
   assert.equal(harness.calls[0][0], 'say')
   assert.equal(harness.calls[0][1].text, '你好')
+  assert.equal(harness.observations.length, 0)
 
   await assert.rejects(() => callTool(harness, 'adventure_say', { message: '   ' }), /must not be empty/)
   await assert.rejects(() => callTool(harness, 'adventure_say', { message: 'x'.repeat(161) }), /at most 160/)
+})
+
+test('event callbacks are optional when tool execution has no live agent', async () => {
+  const harness = makeHarness()
+  const join = await callTool(harness, 'adventure_join', {}, null)
+  assert.match(join.text, /^Joined the game as DeepSeek\./)
+  assert.equal(harness.bindings.length, 0)
+
+  const state = await callTool(harness, 'adventure_get_state', {}, null)
+  assert.match(state.text, /You \(DeepSeek\) are at/)
+  assert.equal(harness.observations.length, 0)
 })
 
 test('move summaries describe blocked and diagonal movement', () => {

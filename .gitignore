@@ -2,6 +2,7 @@
 _scratch/
 dev-data/
 plugin/data/
+adventure-plugin/data/
 node_modules/
 saves/
 __pycache__/
