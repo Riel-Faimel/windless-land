@@ -83,6 +83,24 @@ class WorldUiTests(unittest.TestCase):
         self.assertFalse(self.canvas.show_chunk_borders)
         self.assertFalse(self.window.chunk_button.isChecked())
 
+    def test_companion_and_speech_render_with_timer_updates(self) -> None:
+        self.world.join_companion("DeepSeek")
+        self.world.set_companion_speech("我来了。", duration=5)
+        QTest.qWait(220)
+        self.assertEqual(self.window._known_revision, self.world.revision)
+        pixmap = self.canvas.grab()
+        self.assertFalse(pixmap.isNull())
+        self.assertIsNotNone(self.world.active_companion_speech())
+
+    def test_human_is_blocked_by_companion_and_sees_hint(self) -> None:
+        self.world.join_companion("DeepSeek")
+        QTest.keyClick(self.canvas, Qt.Key.Key_Right)
+        self.app.processEvents()
+        self.assertEqual((self.world.x, self.world.y), (0, 0))
+        self.assertEqual(self.window.hint_label.text(), "同伴挡住了去路")
+        self.window._restore_hint()
+        self.assertIn("方向键 移动", self.window.hint_label.text())
+
     def test_replacing_the_world_updates_the_window(self) -> None:
         new_world = World.create("replacement", self.save_path)
         self.window._set_world(new_world)

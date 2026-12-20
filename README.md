@@ -1,6 +1,6 @@
 # 弈 · 在线五子棋
 
-> 本仓库现在另有一个新的冒险游戏世界生成原型：`adventure/`，使用 Python + PySide6 桌面窗口（不是网页）。说明见 [adventure/README.md](adventure/README.md)。下面仍是已冻结的在线五子棋版本说明。
+> 本仓库现在另有一个新的冒险游戏原型：`adventure/`，使用 Python + PySide6 桌面窗口（不是网页），并配有可以让 AI 加入游戏的同伴插件 `adventure-plugin/`。说明见 [adventure/README.md](adventure/README.md) 和 [adventure-plugin/README.md](adventure-plugin/README.md)。下面仍是已冻结的在线五子棋版本说明。
 
 一个给 DeepSeek Harness（DSH）使用的**在线五子棋插件**，以及配套的**本地游戏服务 + 浏览器对局界面**。
 
@@ -9,7 +9,7 @@
 - 轮到 AI 时，插件会自动唤醒它，不需要人类再发消息提醒；
 - 纯 Go 标准库服务端 + 纯 Node 标准库插件，没有第三方运行时依赖。
 
-当前目录 `E:\projects\ds_work\yam` 就是完整项目；插件已经安装到本机 DSH profile，服务默认地址：
+当前目录 `E:\projects\ds_work\yam` 就是完整项目；五子棋插件和冒险游戏同伴插件都已经安装到本机 DSH profile。五子棋服务默认地址：
 
 **http://127.0.0.1:47901**
 

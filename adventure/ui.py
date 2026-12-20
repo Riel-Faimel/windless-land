@@ -6,7 +6,7 @@ import math
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -41,6 +41,7 @@ from .world import CHUNK_SIZE, EMPTY_VARIANTS, World, WorldError, random_seed
 
 CELL_SIZE = 30
 WINDOW_TITLE = "世界生成原型"
+HINT_TEXT = "方向键 移动   ·   C 区块边界   ·   Ctrl+N 新世界   ·   F1 帮助"
 
 CANVAS_BACKGROUND = QColor("#07100b")
 TILE_PALETTE = {
@@ -136,6 +137,7 @@ class GameCanvas(QWidget):
     worldChanged = Signal()
     worldError = Signal(str)
     chunkBordersChanged = Signal(bool)
+    movementBlocked = Signal()
 
     def __init__(self, world: World, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -149,6 +151,10 @@ class GameCanvas(QWidget):
         self._tile_pixmaps = self._build_tile_pixmaps()
         self._chunk_label_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self._chunk_label_font.setPixelSize(11)
+        self._name_font = QFont("Microsoft YaHei UI", 8)
+        self._bubble_name_font = QFont("Microsoft YaHei UI", 8)
+        self._bubble_name_font.setBold(True)
+        self._bubble_font = QFont("Microsoft YaHei UI", 9)
 
     def sizeHint(self) -> QSize:
         return QSize(CELL_SIZE * 33, CELL_SIZE * 20)
@@ -196,10 +202,16 @@ class GameCanvas(QWidget):
             super().keyPressEvent(event)
             return
         cols, rows = self.view_size()
+        moved = False
         try:
-            self.world.move_player(direction[0], direction[1], view=(cols, rows))
+            moved = self.world.move_player(direction[0], direction[1], view=(cols, rows))
         except (WorldError, OSError) as error:
             self.worldError.emit(str(error))
+        if not moved:
+            companion = self.world.companion
+            target = (self.world.x + direction[0], self.world.y + direction[1])
+            if companion is not None and target == (companion.x, companion.y):
+                self.movementBlocked.emit()
         self.update()
         self.worldChanged.emit()
         event.accept()
@@ -353,6 +365,254 @@ class GameCanvas(QWidget):
 
         painter.restore()
 
+    def _draw_companion_ui(
+        self,
+        painter: QPainter,
+        cols: int,
+        rows: int,
+        offset_x: int,
+        offset_y: int,
+        grid_rect: QRectF,
+        player_screen_x: int,
+        player_screen_y: int,
+    ) -> None:
+        companion = self.world.companion
+        if companion is None:
+            return
+        rel_x = companion.x - self.world.x
+        rel_y = companion.y - self.world.y
+        screen_x = player_screen_x + rel_x
+        screen_y = player_screen_y + rel_y
+        center_x = offset_x + (screen_x + 0.5) * CELL_SIZE
+        center_y = offset_y + (screen_y + 0.5) * CELL_SIZE
+        speech = self.world.active_companion_speech()
+        human_dx = player_screen_x - screen_x
+        human_dy = player_screen_y - screen_y
+        human_close = abs(human_dx) <= 3 and abs(human_dy) <= 2
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if 0 <= screen_x < cols and 0 <= screen_y < rows:
+            self._draw_companion_token(painter, center_x, center_y)
+            if speech:
+                self._draw_speech_bubble(
+                    painter,
+                    center_x,
+                    center_y,
+                    grid_rect,
+                    companion.name,
+                    speech,
+                    prefer_below=human_close and human_dy < 0,
+                )
+            else:
+                self._draw_name_tag(
+                    painter,
+                    center_x,
+                    center_y,
+                    grid_rect,
+                    companion.name,
+                    prefer_above=human_close and human_dy > 0,
+                )
+        else:
+            margin = 24.0
+            marker_x = max(grid_rect.left() + margin, min(center_x, grid_rect.right() - margin))
+            marker_y = max(grid_rect.top() + margin, min(center_y, grid_rect.bottom() - margin))
+            if speech:
+                self._draw_speech_bubble(painter, marker_x, marker_y, grid_rect, companion.name, speech)
+            else:
+                self._draw_edge_marker(painter, marker_x, marker_y, grid_rect, companion.name)
+        painter.restore()
+
+    def _draw_companion_token(self, painter: QPainter, cx: float, cy: float) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        glow = QRadialGradient(QPointF(cx, cy), 30)
+        glow.setColorAt(0.0, QColor(255, 224, 146, 88))
+        glow.setColorAt(0.45, QColor(255, 210, 122, 26))
+        glow.setColorAt(1.0, QColor(255, 210, 122, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(glow))
+        painter.drawEllipse(QPointF(cx, cy), 30, 30)
+
+        painter.setBrush(QColor(0, 0, 0, 90))
+        painter.drawEllipse(QPointF(cx, cy + 11.8), 8.0, 2.6)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 222, 147, 205), 1.5))
+        painter.drawEllipse(QPointF(cx, cy - 12.0), 5.3, 1.8)
+
+        body = QPainterPath()
+        body.moveTo(cx, cy - 8.8)
+        body.cubicTo(cx + 7.5, cy - 8.8, cx + 8.4, cy + 0.4, cx + 5.4, cy + 5.2)
+        body.cubicTo(cx + 3.8, cy + 7.8, cx + 2.8, cy + 8.2, cx + 2.0, cy + 10.0)
+        body.cubicTo(cx + 1.2, cy + 9.1, cx + 0.8, cy + 8.0, cx, cy + 8.2)
+        body.cubicTo(cx - 0.8, cy + 8.0, cx - 1.2, cy + 9.1, cx - 2.0, cy + 10.0)
+        body.cubicTo(cx - 2.8, cy + 8.2, cx - 3.8, cy + 7.8, cx - 5.4, cy + 5.2)
+        body.cubicTo(cx - 8.4, cy + 0.4, cx - 7.5, cy - 8.8, cx, cy - 8.8)
+        body.closeSubpath()
+        body_gradient = QLinearGradient(QPointF(cx, cy - 9), QPointF(cx, cy + 10))
+        body_gradient.setColorAt(0.0, QColor("#fff4c6"))
+        body_gradient.setColorAt(0.55, QColor("#ffe29a"))
+        body_gradient.setColorAt(1.0, QColor("#eeb15a"))
+        painter.setPen(QPen(QColor("#8f622c"), 1.0))
+        painter.setBrush(QBrush(body_gradient))
+        painter.drawPath(body)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 95))
+        painter.drawEllipse(QPointF(cx - 2.8, cy - 3.0), 2.2, 1.3)
+
+        painter.setBrush(QColor(242, 141, 96, 80))
+        painter.drawEllipse(QPointF(cx - 4.2, cy + 1.4), 1.3, 0.9)
+        painter.drawEllipse(QPointF(cx + 4.2, cy + 1.4), 1.3, 0.9)
+
+        painter.setBrush(QColor("#4a3520"))
+        painter.drawEllipse(QPointF(cx - 2.4, cy - 1.8), 0.95, 1.25)
+        painter.drawEllipse(QPointF(cx + 2.4, cy - 1.8), 0.95, 1.25)
+        painter.setBrush(QColor(255, 255, 255, 190))
+        painter.drawEllipse(QPointF(cx - 2.6, cy - 2.15), 0.28, 0.38)
+        painter.drawEllipse(QPointF(cx + 2.2, cy - 2.15), 0.28, 0.38)
+
+        smile = QPainterPath(QPointF(cx - 1.4, cy + 1.2))
+        smile.quadTo(QPointF(cx, cy + 2.4), QPointF(cx + 1.4, cy + 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#6f4b26"), 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawPath(smile)
+        painter.restore()
+
+    def _draw_name_tag(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        grid_rect: QRectF,
+        name: str,
+        *,
+        prefer_above: bool = False,
+    ) -> None:
+        metrics = QFontMetrics(self._name_font)
+        width = metrics.horizontalAdvance(name) + 14
+        height = metrics.height() + 5
+        left = max(grid_rect.left() + 4, min(cx - width / 2, grid_rect.right() - 4 - width))
+        if prefer_above and cy - 16 - height >= grid_rect.top() + 4:
+            top = cy - 16 - height
+        else:
+            top = max(grid_rect.top() + 4, min(cy + 13, grid_rect.bottom() - 4 - height))
+        rect = QRectF(left, top, width, height)
+        painter.setFont(self._name_font)
+        painter.setPen(QPen(QColor(255, 215, 140, 55), 1.0))
+        painter.setBrush(QColor(9, 16, 11, 195))
+        painter.drawRoundedRect(rect, 6, 6)
+        painter.setPen(QColor(255, 234, 193))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
+
+    def _draw_edge_marker(self, painter: QPainter, x: float, y: float, grid_rect: QRectF, name: str) -> None:
+        metrics = QFontMetrics(self._name_font)
+        width = metrics.horizontalAdvance(name) + 26
+        height = metrics.height() + 6
+        left = max(grid_rect.left() + 4, min(x - width / 2, grid_rect.right() - 4 - width))
+        top = max(grid_rect.top() + 4, min(y - height / 2, grid_rect.bottom() - 4 - height))
+        rect = QRectF(left, top, width, height)
+        painter.setPen(QPen(QColor(255, 215, 140, 90), 1.0))
+        painter.setBrush(QColor(9, 16, 11, 215))
+        painter.drawRoundedRect(rect, 7, 7)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 220, 148))
+        painter.drawEllipse(QPointF(left + 10, top + height / 2), 2.4, 2.4)
+        painter.setPen(QColor(255, 234, 193))
+        painter.setFont(self._name_font)
+        painter.drawText(rect.adjusted(17, 0, 0, 0), Qt.AlignmentFlag.AlignCenter, name)
+
+    def _draw_speech_bubble(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        grid_rect: QRectF,
+        name: str,
+        text: str,
+        *,
+        prefer_below: bool = False,
+    ) -> None:
+        header_metrics = QFontMetrics(self._bubble_name_font)
+        message_metrics = QFontMetrics(self._bubble_font)
+        wrap_flags = int(Qt.TextFlag.TextWordWrap)
+        max_message_width = 230
+        message_bounds = message_metrics.boundingRect(
+            QRect(0, 0, max_message_width, 1000),
+            wrap_flags,
+            text,
+        )
+        header_width = header_metrics.horizontalAdvance(name)
+        content_width = max(header_width, min(max_message_width, message_bounds.width()), 24)
+        padding_x = 11
+        padding_top = 7
+        padding_bottom = 9
+        gap = 2
+        header_height = header_metrics.height()
+        message_height = message_bounds.height()
+        width = content_width + padding_x * 2
+        height = padding_top + header_height + gap + message_height + padding_bottom
+
+        above_top = cy - 20 - height
+        below_top = cy + 22
+        above_fits = above_top >= grid_rect.top() + 8
+        below_fits = below_top + height <= grid_rect.bottom() - 8
+        if prefer_below:
+            if below_fits or not above_fits:
+                below = True
+                top = below_top
+            else:
+                below = False
+                top = above_top
+        else:
+            if above_fits or not below_fits:
+                below = False
+                top = above_top
+            else:
+                below = True
+                top = below_top
+        left = max(grid_rect.left() + 8, min(cx - width / 2, grid_rect.right() - 8 - width))
+        top = max(grid_rect.top() + 8, min(top, grid_rect.bottom() - 8 - height))
+        rect = QRectF(left, top, width, height)
+
+        bubble = QPainterPath()
+        bubble.addRoundedRect(rect, 10, 10)
+        tail_x = max(rect.left() + 12, min(cx, rect.right() - 12))
+        tail = QPainterPath()
+        if below:
+            tail.moveTo(tail_x - 5, rect.top())
+            tail.lineTo(tail_x + 5, rect.top())
+            tail.lineTo(tail_x, rect.top() - 7)
+        else:
+            tail.moveTo(tail_x - 5, rect.bottom())
+            tail.lineTo(tail_x + 5, rect.bottom())
+            tail.lineTo(tail_x, rect.bottom() + 7)
+        tail.closeSubpath()
+        speech_path = bubble.united(tail)
+        painter.setPen(QPen(QColor(255, 215, 132, 120), 1.0))
+        painter.setBrush(QColor(9, 15, 11, 238))
+        painter.drawPath(speech_path)
+
+        header_rect = QRectF(left + padding_x, top + padding_top, content_width, header_height)
+        message_rect = QRectF(
+            left + padding_x,
+            top + padding_top + header_height + gap,
+            content_width,
+            message_height,
+        )
+        painter.setFont(self._bubble_name_font)
+        painter.setPen(QColor("#ffd992"))
+        painter.drawText(
+            header_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            name,
+        )
+        painter.setFont(self._bubble_font)
+        painter.setPen(QColor("#fff3d6"))
+        painter.drawText(message_rect, wrap_flags, text)
+
     def _draw_chunk_labels(self, painter: QPainter, origin_x: int, origin_y: int, cols: int, rows: int, offset_x: int, offset_y: int) -> None:
         chunk_x0 = origin_x // CHUNK_SIZE
         chunk_y0 = origin_y // CHUNK_SIZE
@@ -434,6 +694,16 @@ class GameCanvas(QWidget):
             painter.restore()
 
         self._draw_player(painter, player_center_x, player_center_y)
+        self._draw_companion_ui(
+            painter,
+            cols,
+            rows,
+            offset_x,
+            offset_y,
+            grid_rect,
+            player_screen_x,
+            player_screen_y,
+        )
         painter.end()
 
 
@@ -444,6 +714,8 @@ class MainWindow(QMainWindow):
         self._new_world_action: QAction | None = None
         self._quit_action: QAction | None = None
         self._help_action: QAction | None = None
+        self._known_revision = world.revision
+        self._speech_was_active = world.active_companion_speech() is not None
 
         central = QWidget(self)
         central.setObjectName("appRoot")
@@ -459,6 +731,11 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_topbar(central))
         root.addWidget(self.canvas, 1)
         root.addWidget(self._build_bottombar(central))
+        self.canvas.movementBlocked.connect(self._on_movement_blocked)
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.setInterval(1600)
+        self._hint_timer.timeout.connect(self._restore_hint)
         central.setStyleSheet(self._stylesheet())
         self.setCentralWidget(central)
         self.setWindowIcon(logo_icon())
@@ -467,6 +744,10 @@ class MainWindow(QMainWindow):
 
         self._install_shortcuts()
         self._refresh_hud()
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(120)
+        self._poll_timer.timeout.connect(self._poll_world)
+        self._poll_timer.start()
         self.canvas.setFocus()
 
     # -------------------------------------------------------------- chrome
@@ -630,10 +911,7 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(bottombar)
         layout.setContentsMargins(16, 4, 16, 8)
         layout.setSpacing(10)
-        self.hint_label = QLabel(
-            "方向键 移动   ·   C 区块边界   ·   Ctrl+N 新世界   ·   F1 帮助",
-            bottombar,
-        )
+        self.hint_label = QLabel(HINT_TEXT, bottombar)
         self.hint_label.setObjectName("hint")
         self.hint_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.hint_label)
@@ -687,6 +965,28 @@ class MainWindow(QMainWindow):
         self.path_label.setText(f"自动保存  {path_text}")
         self.path_label.setToolTip(str(world.save_path))
         self.setWindowTitle(f"{WINDOW_TITLE} · 种子 {world.seed}")
+        self._known_revision = world.revision
+
+    def _poll_world(self) -> None:
+        revision = self.world.revision
+        if revision != self._known_revision:
+            self._known_revision = revision
+            self._refresh_hud()
+            self.canvas.update()
+        speech_active = self.world.active_companion_speech() is not None
+        if speech_active != self._speech_was_active:
+            self._speech_was_active = speech_active
+            self.canvas.update()
+
+    def _on_movement_blocked(self) -> None:
+        self.hint_label.setText("同伴挡住了去路")
+        self.hint_label.setStyleSheet("color: #ffd68a;")
+        self._hint_timer.start()
+
+    def _restore_hint(self) -> None:
+        self._hint_timer.stop()
+        self.hint_label.setText(HINT_TEXT)
+        self.hint_label.setStyleSheet("")
 
     def _on_world_error(self, message: str) -> None:
         print(f"[adventure] {message}", file=sys.stderr)
@@ -699,6 +999,8 @@ class MainWindow(QMainWindow):
 
     def _set_world(self, world: World) -> None:
         self.world = world
+        self._known_revision = world.revision
+        self._speech_was_active = world.active_companion_speech() is not None
         self.canvas.set_world(world)
         self.canvas.setFocus()
 
@@ -742,7 +1044,9 @@ class MainWindow(QMainWindow):
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "Ctrl+N 或“新世界”：输入种子，创建新世界（会覆盖当前存档）\n"
             "F1 或“?”：操作说明\n\n"
-            "每次移动或新生成区块后都会自动保存。",
+            "AI 同伴：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动和说话。\n"
+            "人类和 AI 不能站在同一格；被同伴挡住时底部会短暂提示。\n"
+            "每次移动、AI 行动或新生成区块后都会自动保存。",
         )
         self.canvas.setFocus()
 
@@ -751,6 +1055,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.canvas.setFocus)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._poll_timer.stop()
         try:
             self.world.save()
         except (WorldError, OSError) as error:
@@ -762,9 +1067,29 @@ def run_app(world: World) -> int:
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Adventure Worldgen")
     apply_dark_theme(app)
+
     window = MainWindow(world)
     window.show()
     window.raise_()
     window.activateWindow()
     window.canvas.setFocus()
+
+    from .api import GameApiServer
+
+    api_error: Exception | None = None
+    try:
+        # Resolve through the window so 新世界 also retargets the API to the
+        # replacement world instead of leaving it attached to the old save.
+        api_server = GameApiServer(lambda: window.world)
+        api_server.start()
+    except (OSError, ValueError) as error:
+        api_error = error
+    else:
+        app.aboutToQuit.connect(api_server.stop)
+    if api_error is not None:
+        QTimer.singleShot(0, lambda: QMessageBox.warning(
+            window,
+            "AI 接口未启动",
+            f"无法启动本地 AI 接口：{api_error}",
+        ))
     return app.exec()

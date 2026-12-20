@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -9,12 +10,15 @@ from adventure.world import (
     GENERATOR_ID,
     SAVE_FORMAT,
     Chunk,
+    Companion,
     InvalidSeedError,
     SaveError,
     World,
+    WorldError,
     chunk_key,
     generate_chunk,
     is_walkable,
+    normalize_companion_name,
     normalize_seed,
     parse_chunk_key,
     seed_value,
@@ -178,6 +182,114 @@ class WorldGenerationTests(unittest.TestCase):
             world.move_player(2, 0)
         self.assertTrue(world.move_player(1, 1, view=(31, 17)))
         self.assertEqual((world.x, world.y, world.steps), (1, 1, 1))
+
+    def test_ai_companion_join_move_collision_and_persistence(self) -> None:
+        world = World.create("companion", self.save_path)
+        companion, created = world.join_companion("DeepSeek")
+        self.assertTrue(created)
+        self.assertEqual(companion.name, "DeepSeek")
+        self.assertEqual((companion.x, companion.y), (1, 0))
+
+        again, created_again = world.join_companion("DeepSeek")
+        self.assertFalse(created_again)
+        self.assertEqual(again, companion)
+
+        # The human cannot walk onto the companion, and vice versa.
+        self.assertFalse(world.move_player(1, 0))
+        self.assertEqual((world.x, world.y), (0, 0))
+        blocked = world.move_companion(-1, 0)
+        self.assertEqual(blocked, {"moved": 0, "blocked": "human"})
+
+        moved = world.move_companion(0, 1, steps=2)
+        self.assertEqual(moved, {"moved": 2, "blocked": None})
+        self.assertEqual((world.companion.x, world.companion.y), (1, 2))
+        self.assertEqual(world.companion.steps, 2)
+
+        loaded = World.load(self.save_path)
+        self.assertIsNotNone(loaded.companion)
+        self.assertEqual(loaded.companion.name, "DeepSeek")
+        self.assertEqual((loaded.companion.x, loaded.companion.y), (1, 2))
+        self.assertEqual(loaded.companion.steps, 2)
+
+        # Renaming an existing companion keeps its position.
+        renamed, created_again = loaded.join_companion("同伴")
+        self.assertFalse(created_again)
+        self.assertEqual(renamed.name, "同伴")
+        self.assertEqual((renamed.x, renamed.y), (1, 2))
+
+        # Rejoining without a name preserves the chosen name.
+        preserved, created_again = loaded.join_companion()
+        self.assertFalse(created_again)
+        self.assertEqual(preserved.name, "同伴")
+        self.assertEqual((preserved.x, preserved.y), (1, 2))
+
+    def test_legacy_format_one_save_loads_without_a_companion(self) -> None:
+        world = World.create("legacy", self.save_path)
+        world.ensure_view(31, 17)
+        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload["format"] = 1
+        payload.pop("companion", None)
+        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        loaded = World.load(self.save_path)
+        self.assertIsNone(loaded.companion)
+        self.assertEqual(loaded.seed, "legacy")
+        self.assertEqual(loaded.chunk_count, 4)
+
+        joined, created = loaded.join_companion()
+        self.assertTrue(created)
+        data = json.loads(self.save_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["format"], SAVE_FORMAT)
+        self.assertEqual(data["companion"]["name"], "DeepSeek")
+        self.assertEqual((joined.x, joined.y), (1, 0))
+
+    def test_companion_speech_is_ephemeral(self) -> None:
+        world = World.create("speech", self.save_path)
+        with self.assertRaises(WorldError):
+            world.set_companion_speech("hello")
+        world.join_companion("DeepSeek")
+        world.set_companion_speech("你好", duration=0.02)
+        self.assertEqual(world.active_companion_speech(), "你好")
+        time.sleep(0.04)
+        self.assertIsNone(world.active_companion_speech())
+        with self.assertRaises(ValueError):
+            world.set_companion_speech("   ", duration=1)
+        with self.assertRaises(ValueError):
+            world.set_companion_speech("x" * 161, duration=1)
+
+    def test_api_snapshot_contains_actors_and_local_view(self) -> None:
+        world = World.create("snapshot", self.save_path)
+        world.ensure_view(31, 17)
+        world.join_companion("DeepSeek")
+        world.move_companion(0, 1)
+        snapshot = world.api_snapshot()
+        self.assertEqual(snapshot["seed"], "snapshot")
+        self.assertEqual(snapshot["human"]["x"], 0)
+        self.assertEqual(snapshot["humanOffset"], {"dx": -1, "dy": -1})
+        self.assertEqual(snapshot["companion"]["name"], "DeepSeek")
+        self.assertEqual((snapshot["view"]["width"], snapshot["view"]["height"]), (21, 11))
+        self.assertEqual(len(snapshot["view"]["tiles"]), 11)
+        self.assertEqual(len(snapshot["view"]["tiles"][0]), 21)
+        self.assertEqual(len(snapshot["view"]["walkable"]), 11)
+        self.assertTrue(all(cell for row in snapshot["view"]["walkable"] for cell in row))
+        # The view is centered on the companion when one exists.
+        self.assertEqual(snapshot["view"]["x0"], 1 - 10)
+        self.assertEqual(snapshot["view"]["y0"], 1 - 5)
+        with self.assertRaises(ValueError):
+            world.api_snapshot(0, 11)
+        with self.assertRaises(ValueError):
+            world.api_snapshot(21, 11.5)
+
+    def test_companion_name_validation(self) -> None:
+        self.assertEqual(normalize_companion_name("  DeepSeek  "), "DeepSeek")
+        with self.assertRaises(ValueError):
+            normalize_companion_name("")
+        with self.assertRaises(ValueError):
+            normalize_companion_name("x" * 25)
+        with self.assertRaises(ValueError):
+            normalize_companion_name("bad\nname")
+        with self.assertRaises(ValueError):
+            Companion("", 0, 0)
 
     def test_open_or_create_resumes_unless_forced_new(self) -> None:
         first = World.open_or_create(self.save_path, seed="first")

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="yam-adventure-star" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#55c894"/>
+      <stop offset="1" stop-color="#1c6048"/>
+    </linearGradient>
+  </defs>
+  <path d="M15.5 4 Q17.5 13.5 27 15.5 Q17.5 17.5 15.5 27 Q13.5 17.5 4 15.5 Q13.5 13.5 15.5 4 Z" fill="url(#yam-adventure-star)" stroke="#164a36" stroke-width="0.8" stroke-linejoin="round"/>
+  <path d="M27.5 22.8 Q28.3 26.2 31.8 27 Q28.3 27.8 27.5 31.2 Q26.7 27.8 23.2 27 Q26.7 26.2 27.5 22.8 Z" fill="#ffcf7a" stroke="#8a5a24" stroke-width="0.8" stroke-linejoin="round"/>
+</svg>

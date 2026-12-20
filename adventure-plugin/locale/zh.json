@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "冒险同伴",
+    "description": "让 AI 作为同伴加入本地的冒险游戏。先用 python -m adventure 打开游戏窗口，再让 AI 加入。插件提供 adventure_join、adventure_get_state、adventure_move 和 adventure_say 四个工具，让 AI 看到附近位置、移动并在游戏窗口中说话。插件读取 saves/session.json 中的本机会话，只连接 127.0.0.1，不会自行启动游戏。停用插件后，同伴仍留在存档中，但 AI 无法继续控制它。"
+  }
+}

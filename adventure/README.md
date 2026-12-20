@@ -1,28 +1,33 @@
-# 冒险游戏原型 · 空地世界生成
+# 冒险游戏原型 · 空地世界与 AI 同伴
 
-这是冒险游戏的第一个里程碑：先验证**程序化世界生成、按需区块和存档**。客户端不是网页，而是一个 **Python + PySide6 桌面窗口**，俯视 2D 图形化网格，方向键逐格移动。
+这是冒险游戏的原型：程序化生成“空地”世界，按需生成区块并保存；现在还可以让一个 AI 同伴加入世界，和人类一起移动。客户端不是网页，而是一个 **Python + PySide6 桌面窗口**，俯视 2D 图形化网格，人类用方向键逐格移动。
 
-![世界生成原型窗口](../docs/screenshots/adventure-worldgen.png)
+AI 通过配套的 DSH Host 插件 `@local/yam-adventure`（[`adventure-plugin/`](../adventure-plugin/README.md)）调用游戏进程里的本地 API，加入、观察、移动和说话。
 
-截图是真实离屏渲染的桌面窗口：程序化草地瓦片、带提灯的旅人、暖光与暗角，顶部是现代状态栏和操作按钮。打开区块边界后的调试视图：[区块边界与区块坐标](../docs/screenshots/adventure-worldgen-chunks.png)。
+![AI 同伴和对话气泡](../docs/screenshots/adventure-worldgen-ai.png)
+
+金色小精灵是加入后的 AI 同伴，气泡显示它说的话；蓝色旅人是人类。无 AI 的干净视图：[adventure-worldgen.png](../docs/screenshots/adventure-worldgen.png)；区块边界调试视图：[adventure-worldgen-chunks.png](../docs/screenshots/adventure-worldgen-chunks.png)。
 
 ## 当前完成的内容
 
 - **种子世界**：种子是一个字符串（例如 `tongtu`），先稳定哈希为 64 位整数；同一粒种子、同一区块坐标永远生成同样的区块。
 - **Minecraft 式按需生成**：区块大小 `16 × 16`，只生成视口覆盖到的区块；不预生成全世界，也不在启动时一次性算完整张地图。
-- **算出来的区块马上存盘**：每个新区块立即写入 JSON 存档；玩家位置和步数也在移动后自动保存。重新打开时，存档里的区块原样恢复，缺失的区块再用种子生成。
+- **算出来的区块马上存盘**：每个新区块立即写入 JSON 存档；人类和 AI 的位置、步数也在移动后自动保存。重新打开时，存档里的区块原样恢复，缺失的区块再用种子生成。
 - **目前只有“空地”一种地形**：所有格子都可走。
 - **可肉眼验证的种子纹理**：为了让空地图上能看出滚动和种子差异，每个空地格子有一个 `0..3` 的地表纹理编号，由种子和世界坐标决定；它只影响显示，不改变“空地”这个地形类型。纹理编号和地形一起存档。
-- **图形化 2D 视图**：程序化草地瓦片（不同草色、草叶、小花、碎石）、带提灯的旅人角色、暖光与暗角；不再使用 ASCII 字符棋盘。
+- **图形化 2D 视图**：程序化草地瓦片（不同草色、草叶、小花、碎石）、带提灯的蓝色旅人角色、暖光与暗角。
+- **AI 同伴**：加入后显示为金色小精灵，带名字标签；说话时出现深色圆角气泡和名字标题；离开视口时在地图边缘显示名字指示条。人类和 AI 不能站在同一格；被同伴挡住时底部会短暂提示。
+- **AI 工具**：四个 `adventure_*` 工具让 AI 读取双方位置/局部地图、移动、说话。AI 只在被要求时行动；游戏内目前没有呼叫做按钮或自动唤醒。
+- **本地会话 API**：游戏窗口启动时在 `127.0.0.1` 上绑定随机端口，并把端口与本次启动随机生成的会话 token 写入 `saves/session.json`；窗口正常退出时删除该文件。插件只走本机回环，不开放局域网。
 - **现代 HUD**：顶部显示种子、位置、当前区块和已生成数量；`区块边界`、`新世界`、`?` 三个按钮；底部显示操作提示和存档路径。
-- **方向键移动**：上下左右逐格移动；玩家保持在视口中心，世界向反方向滚动。视口随窗口大小变化。
+- **方向键移动**：上下左右逐格移动；人类保持在视口中心，世界向反方向滚动。视口随窗口大小变化；AI 通过工具移动后，窗口用定时轮询（约 120ms）更新同伴位置和对话气泡。
 - **调试/控制**：
   - `C` 或顶栏 `区块边界`：显示/隐藏区块边界和区块坐标；
   - `Ctrl+N` 或顶栏 `新世界`：输入新种子创建新世界（覆盖当前存档）；
   - `F1` 或 `?`：操作说明；
   - `Ctrl+Q`：退出。
-- **自动存档**：默认写入仓库根目录的 `saves/adventure.json`；支持 `--save` 指定别的路径。
-- **无兼容层**：`format` / `generator` 不匹配的存档会直接报错；以后改生成器时不要求向前兼容。
+- **自动存档**：默认写入仓库根目录的 `saves/adventure.json`；支持 `--save` 指定别的路径。AI 同伴的位置和步数也在存档里，说话气泡不保存。
+- **存档格式 version 2**：新增可选的 `companion` 字段；`format 1` 存档仍可读取，读取后下次保存会升级为 `format 2`。生成器版本不匹配仍直接报错，不保证未来版本兼容。
 
 ## 运行
 
@@ -54,28 +59,55 @@ python -m adventure --save saves/other.json
 - `--new` 会覆盖当前存档。
 - GUI 里的顶栏 `新世界` 按钮（或 `Ctrl+N`）也可以输入种子并覆盖当前存档。
 
-依赖：Python 3.13 + 本机已安装的 PySide6（Qt 6.9.1）。核心生成模块只使用标准库。
+依赖：Python 3.13 + 本机已安装的 PySide6（Qt 6.9.1）。核心生成模块、API 和存档只使用标准库。DSH 同伴插件运行在 DSH 进程中，只使用 Node 内置模块。
+
+### 让 AI 加入
+
+1. 先启动游戏窗口（上面的命令）。
+2. 在本 DSH 会话里让 AI 加入，例如说“加入游戏”或“来我旁边”。
+3. AI 调用 `adventure_join`；如果没有同伴，它会在人类旁边的空格出现；之后可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`。
+4. 关闭游戏窗口时，`saves/session.json` 会被移除；重新打开游戏后可以再次让 AI 加入，同伴位置会从存档恢复。
+
+插件源码和安装目录在 [`adventure-plugin/`](../adventure-plugin/README.md)，包名 `@local/yam-adventure`。如果换到新的 DSH profile，需要把该本地目录作为 bundle 安装并启用；游戏本身不会自动安装或启动插件。
+
+## AI 同伴与工具
+
+| 工具 | 作用 |
+|---|---|
+| `adventure_join` | 以 AI 同伴身份加入当前游戏；如果还没有同伴，就生成在人类旁边的空格，新同伴默认叫 `DeepSeek`。已有同伴则复用并保留名字；显式传不同的 `name` 才会改名。 |
+| `adventure_get_state` | 读取双方位置、方向/距离和局部地图。地图标记 `A` 是 AI 同伴，`H` 是人类，`.` 是可走地面，`#` 是不可走地面。 |
+| `adventure_move` | 移动同伴。`dx` 为东西方向（`-1` 西、`+1` 东），`dy` 为南北方向（`-1` 北、`+1` 南），`steps` 为重复步数（1–30，默认 1）。遇到地形阻挡或人类所在格会提前停下。 |
+| `adventure_say` | 让同伴在游戏窗口里说话，人类会看到一个约 8 秒的对话气泡。最多 160 个字符。 |
+
+- AI 可以通过工具读取人类相对自己的方向（例如 `1 tile west`），但没有寻路或自动跟随；每次行动由 AI 决定和调用工具。
+- AI 的普通回复只出现在 DSH 对话里；只有调用 `adventure_say` 才会在游戏窗口中显示气泡。
+- 人类方向键只能上下左右；AI 的 `dx`/`dy` 可以组合为斜向移动。
+- 当前每个世界只有一个 AI 同伴；人类和同伴不能进入对方所在格。移动撞到对方时停下并返回原因。
+- `adventure_get_state` 会为局部视图补齐缺失区块，因此可能按需生成并写入存档；它不会移动角色，但并非严格只读。
+
+本地 API 只有四个路由：`GET /api/state`、`POST /api/join`、`POST /api/move`、`POST /api/say`。请求必须携带 `Authorization: Bearer <session token>`。`GET /api/state` 返回的局部视图包含地形编号和可直接使用的 `walkable` 掩码，避免工具依赖地形编码细节。完整说明见插件 README。
 
 ## 生成与存档说明
 
 ### 区块生成
 
 - 世界是无限的，坐标是整数 `(x, y)`；`x` 向右增大，`y` 向下增大。
-- 玩家出生在 `(0, 0)`。
+- 新世界的人类出生在 `(0, 0)`；已有存档继续使用存档中的位置。AI 第一次加入时生成在人类旁边的空格。
 - 区块坐标 `(cx, cy)` 覆盖世界坐标 `x ∈ [cx·16, cx·16+15]`、`y ∈ [cy·16, cy·16+15]`。
 - 生成一个区块只读取种子和该区块坐标，不依赖其它区块是否先被访问。
 - 当前地形生成器 `empty-v1` 的每个格子写入一个 `0..3` 的纹理编号；`0..3` 都属于唯一地形 `empty`。以后加地形时，可以把编码改为 `地形 × 16 + 纹理`。
-- 视口由窗口尺寸决定；玩家在屏幕上的格子是 `(cols // 2, rows // 2)`，所以视口不一定恰好关于玩家对称。
+- 视口由窗口尺寸决定；人类在屏幕上的格子是 `(cols // 2, rows // 2)`，所以视口不一定恰好关于人类对称。AI 的状态视图固定为以 AI 为中心的 `21 × 11` 网格。
 
 ### 存档示例
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "generator": "empty-v1",
   "seed": "tongtu",
   "chunkSize": 16,
   "player": { "x": 0, "y": 0, "steps": 0 },
+  "companion": { "name": "DeepSeek", "x": 1, "y": 0, "steps": 0 },
   "chunks": {
     "0,0": {
       "tiles": [
@@ -87,60 +119,85 @@ python -m adventure --save saves/other.json
 }
 ```
 
-实际存档每块有 16 行、每行 16 个数字；这里为缩短示例只展示前两行。存档按区块坐标排序键，使用临时文件 + `os.replace` 原子写入。
+实际存档每块有 16 行、每行 16 个数字；这里为缩短示例只展示前两行。`companion` 可以是 `null`（还没有 AI 加入）。首次加入后，AI 的步数也会累计。AI 说话的气泡是临时的，不写入存档。存档按区块坐标排序键，使用临时文件 + `os.replace` 原子写入。
 
 读档时：
 
-1. 校验 `format`、`generator`、`chunkSize`、种子和玩家数据；
+1. 校验 `format`（当前支持 1 和 2）、`generator`、`chunkSize`、种子、玩家数据；`format 2` 会校验 `companion`；
 2. 存档中的区块数据直接使用，**不会重新生成**覆盖它；
-3. 只有之后访问到、而存档里不存在的区块才从种子生成并追加保存。
+3. 只有之后访问到、而存档里不存在的区块才从种子生成并追加保存；
+4. `format 1` 没有同伴字段，读取后视为还没有 AI 加入，下一次保存写成 `format 2`。
 
 ### 测试与验证
 
 ```powershell
-.\scripts\test-adventure.ps1
+.\scripts\test-adventure.ps1          # Python：世界、API、离屏 UI
+.\scripts\test-adventure-plugin.ps1   # Node：工具层和 HTTP 适配器
 
-# 或
+# 或直接运行 Python 测试
 python -m unittest discover -s adventure/tests -v
 
-# 重新生成文档截图（离屏）
+# 重新生成文档截图（离屏；使用独立的 saves/adventure-demo.json）
 python scripts/adventure-screenshot.py
 ```
 
-当前 17 项测试：
+当前测试：
 
-- **生成核心**：同一种子/区块的确定性；不同种子纹理不同；新世界初始无区块；31×17 视口只生成相交的 4 个区块；再次计算不重复生成；负坐标和取模正确；读取存档时已保存区块优先；存档中的玩家、步数、区块往返一致；`open_or_create` 默认续档、`force_new` 才覆盖；坏 JSON/格式/生成器版本/区块数据被拒绝；非法移动参数被拒绝。
-- **桌面 UI（离屏 Qt）**：方向键移动并自动保存；连续移动穿过区块边界会生成新区块并落盘；`C` 键与顶栏按钮切换区块边界且状态同步；替换世界后标题、种子状态胶囊和 HUD 更新。
+- **Python 29 项**：
+  - 生成核心与存档 17 项：同一种子/区块的确定性；不同种子纹理不同；新世界初始无区块；31×17 视口只生成相交的 4 个区块；再次计算不重复生成；负坐标和取模正确；读取存档时已保存区块优先；存档往返；`open_or_create` 默认续档、`force_new` 才覆盖；坏 JSON/格式/生成器版本/区块数据被拒绝；非法移动参数被拒绝；AI 同伴加入、移动、碰撞、重命名和保存；`format 1` 读档迁移；说话是否过期；API 快照字段。
+  - 本地 API 5 项：会话文件和 Bearer 校验；加入、移动、说话；重复加入保留名字；参数校验和未知路由；世界替换后 API 跟随新世界；停服后移除会话文件。
+  - 离屏 UI 7 项：方向键移动并自动保存；跨区块生成并落盘；`C` 键与按钮同步；替换世界后 HUD 更新；AI 同伴和气泡离屏渲染、轮询刷新；人类被同伴挡住时的提示。
+- **Node 插件 12 项**：
+  - 工具层 8 项：四个工具注册与文本输出；地图和方向渲染；未加入时的提示；`adventure_join`、`adventure_move`、`adventure_say` 的参数校验和结果格式；被人类/地形阻挡时的说明。
+  - HTTP 适配器 4 项：读取 `saves/session.json`、带 token 请求本地 API、解析响应；缺失/损坏/错误应用/错误版本会话文件；API 错误保留状态码与服务端消息；游戏关闭后的连接错误。
 
-UI 测试强制使用 `QT_QPA_PLATFORM=offscreen`，不会弹出窗口。
+UI 测试强制使用 `QT_QPA_PLATFORM=offscreen`，不会弹出窗口。Node 测试使用 Node 内置测试运行器和一个进程内 mock HTTP 服务，不需要真实游戏在运行。插件在 DSH 中加载后的实际联机效果已通过当前会话里的 `adventure_*` 工具验证。
 
 ## 代码结构
 
 ```text
 adventure/
-├─ world.py                  种子哈希、区块生成、World（懒惰生成/移动/存档）、Chunk
-├─ ui.py                     PySide6 主窗口、图形化瓦片/角色绘制、顶栏 HUD、键盘与按钮
+├─ world.py                  种子哈希、区块生成、World（懒惰生成/移动/存档/AI 同伴/API 快照）、Chunk
+├─ api.py                    仅本机回环的 HTTP API、会话 token 文件
+├─ ui.py                     PySide6 主窗口、图形化瓦片/角色/AI 同伴/气泡、HUD、键盘与轮询
 ├─ __main__.py               CLI：--save / --seed / --new
 ├─ tests/
-│  ├─ test_world.py          核心生成与存档测试
-│  └─ test_ui.py             offscreen Qt 交互测试
+│  ├─ test_world.py          生成、存档、AI 同伴测试
+│  ├─ test_api.py            本地 HTTP API 测试
+│  └─ test_ui.py             offscreen Qt 交互与渲染测试
 └─ README.md
+adventure-plugin/             DSH Host 插件（@local/yam-adventure）
+├─ index.js                  默认会话文件发现、工具注册
+├─ lib/
+│  ├─ game-service.js        GameService 契约与适配器校验
+│  ├─ adventure-http-service.js 当前 Python API 的 HTTP 适配器
+│  ├─ adventure-format.js    地图和状态文本格式
+│  └─ adventure-tools.js     四个 adventure_* 工具
+├─ locale/{en,zh}.json       插件管理器标题与描述
+├─ icon.svg                  原创插件图标
+├─ cordis.patch.yml          bundle 插入配置
+├─ README.md                 安装、工具、行为与限制说明
+└─ tests/                    Node 工具层与 HTTP 适配器测试
 scripts/
 ├─ run-adventure.ps1         启动桌面原型
-├─ test-adventure.ps1        运行 adventure 测试
-└─ adventure-screenshot.py   生成文档截图（离屏）
+├─ test-adventure.ps1        运行 adventure 的 Python 测试
+├─ test-adventure-plugin.ps1 运行同伴插件的 Node 测试
+└─ adventure-screenshot.py   生成文档截图（离屏，使用独立 demo 存档）
+docs/screenshots/            文档截图
 saves/                       运行时存档（已加入 .gitignore）
 ```
 
-`world.py` 不导入 Qt，可以在没有图形环境的进程里使用；窗口只是它的一个前端。这为后续把同一套核心接到服务端/AI 工具留出了边界。
+`world.py` 不导入 Qt，可以在没有图形环境的进程里使用；`api.py` 也只使用标准库。窗口只是世界核心的一个前端，DSH 插件通过 HTTP 适配器连接到同一个运行中的世界。工具层（`adventure-tools.js`）只依赖 `game-service.js` 中定义的接口，不直接读取 `world.py` 或特定服务端代码。
 
 ## 当前不做/已知限制
 
-- 还没有接入 AI 工具或新的服务端；这个里程碑只验证人类窗口中的生成与移动。
-- 只有 `empty` 一种地形；没有水、墙、障碍碰撞、兴趣点或实体。
-- 只支持方向键四向移动（核心允许八向偏移，但窗口暂不发送斜向输入）。
-- 不支持对角线键、鼠标、移动端触控。
+- 目前没有游戏内呼叫按钮或自动唤醒；是人类先在 DSH 对话中要求 AI 行动，AI 再调用工具。没有定时任务替 AI 自动巡逻或自动回应。
+- 没有寻路；AI 根据 `adventure_get_state` 返回的位置和方向逐格决定下一步，`adventure_move` 可以一次尝试多格但不会绕路。
+- 只有一个 AI 同伴；不支持多个 AI 或人类联机。同时启动多个游戏窗口会争用同一个 `saves/session.json`，插件只会看到最后启动的那个。
+- 只有 `empty` 一种地形；没有水、墙、障碍碰撞、兴趣点或实体。地图里的 `#` 和 `walkable` 掩码是给以后加入真实障碍预留的。
+- 人类的窗口只支持方向键四向移动；AI 工具支持八向偏移。鼠标、触控和手柄尚未支持。
 - 自动保存是每步整文件重写；探索很大的世界后会变慢，后续可改成增量区块文件或 SQLite。
-- 存档格式与生成器版本不保证向前/向后兼容；规则变化时直接新开世界。
-- 窗口里 `新世界` 会覆盖当前存档路径；尚未实现多存档浏览器或另存为。
+- 存档只支持当前的 `format 2` 和上一版 `format 1` 的读取迁移；生成器/未来格式不保证兼容。
+- 窗口里的 `新世界` 会覆盖当前存档路径；尚未实现多存档浏览器或另存为。新世界没有同伴，需要重新让 AI 加入。
 - 种子纹理是验证用的占位生成器，不代表最终美术/地形设计。
+- AI 的对话气泡约 8 秒后消失且不保存；名字、位置和步数会保存。

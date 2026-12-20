@@ -1,4 +1,4 @@
-"""Render the modern adventure UI offscreen to documentation screenshots."""
+"""Render the modern Adventure UI offscreen to documentation screenshots."""
 
 from __future__ import annotations
 
@@ -20,13 +20,21 @@ from adventure.ui import MainWindow, apply_dark_theme  # noqa: E402
 from adventure.world import World  # noqa: E402
 
 
+def _save(window: MainWindow, path: Path) -> bool:
+    if not window.grab().save(str(path)):
+        print(f"Could not save screenshot to {path}", file=sys.stderr)
+        return False
+    print(f"saved {path}")
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--out-dir",
         type=Path,
         default=ROOT / "docs" / "screenshots",
-        help="directory for adventure-worldgen.png and adventure-worldgen-chunks.png",
+        help="directory for the generated documentation screenshots",
     )
     parser.add_argument("--seed", default="tongtu")
     args = parser.parse_args()
@@ -34,9 +42,11 @@ def main() -> int:
     os.chdir(ROOT)
     save_dir = ROOT / "saves"
     save_dir.mkdir(exist_ok=True)
-    save_path = save_dir / "adventure.json"
-    if save_path.exists():
-        save_path = save_dir / f"adventure-screenshot-{os.getpid()}.json"
+    # Use a dedicated demo save so documentation screenshots never touch the
+    # player's real save or interfere with a running game.
+    save_path = save_dir / "adventure-demo.json"
+    save_path.unlink(missing_ok=True)
+    Path(str(save_path) + ".tmp").unlink(missing_ok=True)
 
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Adventure Worldgen")
@@ -47,25 +57,30 @@ def main() -> int:
         window.resize(1000, 720)
         window.show()
         app.processEvents()
-
         args.out_dir.mkdir(parents=True, exist_ok=True)
+
         clean_path = args.out_dir / "adventure-worldgen.png"
         chunks_path = args.out_dir / "adventure-worldgen-chunks.png"
+        ai_path = args.out_dir / "adventure-worldgen-ai.png"
 
         window.chunk_button.setChecked(False)
         app.processEvents()
-        if not window.grab().save(str(clean_path)):
-            print(f"Could not save screenshot to {clean_path}", file=sys.stderr)
+        if not _save(window, clean_path):
             return 1
 
         window.chunk_button.setChecked(True)
         app.processEvents()
-        if not window.grab().save(str(chunks_path)):
-            print(f"Could not save screenshot to {chunks_path}", file=sys.stderr)
+        if not _save(window, chunks_path):
             return 1
 
-        print(f"saved {clean_path}")
-        print(f"saved {chunks_path}")
+        window.chunk_button.setChecked(False)
+        world.join_companion("DeepSeek")
+        world.set_companion_speech("我来了，一起走吧。", duration=60)
+        window._poll_world()
+        app.processEvents()
+        if not _save(window, ai_path):
+            return 1
+
         window.close()
         app.processEvents()
     finally:

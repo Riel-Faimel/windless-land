@@ -1,0 +1,4 @@
+- insert:
+    - id: yam-adventure
+      name: '@local/yam-adventure'
+      config: {}
