@@ -38,6 +38,21 @@ from .defaults import (
     DEFAULT_SPECIES_MODULES,
     default_ecology_registry,
 )
+from .foodweb import (
+    DEFAULT_GUILD_RULES,
+    DEFAULT_GUILD_TABLE,
+    FOOD_WEB_PAYLOAD_VERSION,
+    FOODWEB_SAMPLER_VERSION,
+    FoodLink,
+    FoodWeb,
+    FoodWebConfig,
+    GuildRule,
+    GuildTable,
+    RegionHabitat,
+    default_guild_table,
+    eligible_food_links,
+    sample_food_web,
+)
 from .forage import ForageField
 from .interest import (
     DEFAULT_INTEREST_TTL_SECONDS,
@@ -47,6 +62,7 @@ from .interest import (
 )
 from .manager import (
     ECOLOGY_VERSION,
+    SUPPORTED_ECOLOGY_VERSIONS,
     EcologyConfig,
     EcologyManager,
     EcologyTickOutcome,
@@ -58,10 +74,24 @@ from .traits import ForageTraits, PopulationTraits
 __all__ = [
     "DEFAULT_BEHAVIOR_MODULES",
     "DEFAULT_ECOLOGY_REGISTRY",
+    "DEFAULT_GUILD_RULES",
+    "DEFAULT_GUILD_TABLE",
+    "FOOD_WEB_PAYLOAD_VERSION",
+    "FOODWEB_SAMPLER_VERSION",
+    "FoodLink",
+    "FoodWeb",
+    "FoodWebConfig",
+    "GuildRule",
+    "GuildTable",
+    "RegionHabitat",
+    "default_guild_table",
+    "eligible_food_links",
+    "sample_food_web",
     "DEFAULT_INTEREST_TTL_SECONDS",
     "DEFAULT_MAX_ACTIVE_LOCAL_REGIONS",
     "DEFAULT_SPECIES_MODULES",
     "ECOLOGY_VERSION",
+    "SUPPORTED_ECOLOGY_VERSIONS",
     "EcologyConfig",
     "EcologyManager",
     "EcologyTickOutcome",
