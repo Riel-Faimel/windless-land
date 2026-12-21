@@ -24,7 +24,7 @@ class RemoteWorldTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.save_path = Path(self.temp.name) / "world.json"
         self.session_file = Path(self.temp.name) / "session.json"
-        self.world = World.create("client-seed", self.save_path, name="客户端测试世界")
+        self.world = World.create("performance", self.save_path, name="客户端测试世界")
         self.ai = self.world.add_actor("ai", "RemoteAI").actor
         self.world.apply_command(self.ai.actor_id, {"action": "move", "dx": 0, "dy": 1})
         self.world.apply_command(self.ai.actor_id, {"action": "say", "text": "我在这里。", "duration": 5})
@@ -45,7 +45,7 @@ class RemoteWorldTests(unittest.TestCase):
     def test_client_claims_an_actor_and_reads_all_actors(self) -> None:
         session = read_session(self.session_file)
         self.assertEqual(session.world_name, "客户端测试世界")
-        self.assertEqual(session.seed, "client-seed")
+        self.assertEqual(session.seed, "performance")
         self.assertEqual(session.world_id, self.world.world_id)
         self.assertEqual(session.generator, self.world.generator_id)
         self.assertEqual(session.port, self.server.port)
@@ -67,7 +67,9 @@ class RemoteWorldTests(unittest.TestCase):
         self.assertEqual((ai_state.name, ai_state.kind), ("RemoteAI", "ai"))
         self.assertEqual((ai_state.x, ai_state.y), (1, 1))
         self.assertEqual(remote.speech_for(self.ai.actor_id), "我在这里。")
-        self.assertTrue(remote.tile_code(0, 0) in range(4))
+        self.assertEqual(remote.tile_code(0, 0), self.world.tile_code(0, 0))
+        # RemoteWorld only exposes terrain already in its last view; outside it
+        # keeps the historical grass fallback used by the renderer.
         self.assertEqual(remote.tile_code(1000, 1000), 0)
 
         response = remote.command({"action": "move", "dx": 0, "dy": 1})

@@ -62,7 +62,7 @@ class WorldGenerationTests(unittest.TestCase):
         )
 
     def test_new_world_saves_actor_list_and_generates_chunks_lazily(self) -> None:
-        world = World.create("lazy-seed", self.save_path, name="慵懒世界")
+        world = World.create("performance", self.save_path, name="慵懒世界")
         self.assertEqual(world.generator_id, DEFAULT_GENERATOR_ID)
         self.assertEqual(world.chunk_count, 1)
         self.assertEqual((world.actors[0].x, world.actors[0].y), (0, 0))
@@ -70,7 +70,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertEqual(payload["generator"], DEFAULT_GENERATOR_ID)
         self.assertEqual(set(payload["chunks"]), {"0,0"})
-        self.assertEqual(payload["seed"], "lazy-seed")
+        self.assertEqual(payload["seed"], "performance")
         self.assertEqual(payload["worldName"], "慵懒世界")
         self.assertEqual(payload["worldId"], world.world_id)
         self.assertEqual(len(payload["actors"]), 1)
@@ -92,6 +92,15 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertIn((-2, 2), world.chunks)
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertIn(chunk_key(-2, 2), payload["chunks"])
+
+    def test_initial_spawn_falls_back_to_land_when_the_origin_is_ocean(self) -> None:
+        world = World.create("ui-test-seed", self.save_path)
+        actor = world.actors[0]
+        self.assertNotEqual((actor.x, actor.y), (0, 0))
+        self.assertTrue(world.chunk_manager.is_walkable(world.tile_code(actor.x, actor.y)))
+        # The fallback searches nearby continental plate centres rather than
+        # leaving the actor stranded or materializing the whole map.
+        self.assertLessEqual(world.chunk_count, 4)
 
     def test_save_retries_a_transient_replace_permission_error(self) -> None:
         world = World.create("retry-seed", self.save_path)
@@ -135,7 +144,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(world.tile_code(-16, -16), direct.tile(0, 0))
 
     def test_round_trip_preserves_all_actors_and_chunks(self) -> None:
-        world = World.create("roundtrip", self.save_path)
+        world = World.create("performance", self.save_path)
         initial = world.actors[0].actor_id
         ai = world.add_actor("ai", "DeepSeek").actor
         world.view_snapshot(initial, 40, 20)
@@ -190,7 +199,7 @@ class WorldGenerationTests(unittest.TestCase):
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 
-        world = World.create("version-seed", self.save_path)
+        world = World.create("performance", self.save_path)
         world.view_snapshot(world.actors[0].actor_id, 31, 17)
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         payload["format"] = SAVE_FORMAT + 1
@@ -242,7 +251,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(world.require_actor(other_human.actor_id).actor_kind, "human")
 
     def test_spawn_avoids_occupied_cells(self) -> None:
-        world = World.create("spawn", self.save_path)
+        world = World.create("performance", self.save_path)
         initial = world.actors[0].actor_id
         ai = world.add_actor("ai", "A").actor
         others = {ai.actor_id, initial}
@@ -272,7 +281,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertIsNone(speech[ai.actor_id])
 
     def test_view_and_observation_snapshots_are_actor_centered(self) -> None:
-        world = World.create("snapshot", self.save_path, name="快照世界")
+        world = World.create("performance", self.save_path, name="快照世界")
         ai = world.add_actor("ai", "DeepSeek").actor
         world.apply_command(ai.actor_id, {"action": "move", "dx": 0, "dy": 1})
         state = world.view_snapshot(ai.actor_id, 21, 11)
@@ -360,12 +369,12 @@ class WorldGenerationTests(unittest.TestCase):
         resumed_actor = resumed.require_actor(first_actor)
         self.assertEqual((resumed_actor.x, resumed_actor.y), (1, 0))
         self.assertEqual(resumed.chunk_count, first.chunk_count)
-        fresh = World.open_or_create(self.save_path, seed="second", force_new=True)
-        self.assertEqual(fresh.seed, "second")
+        fresh = World.open_or_create(self.save_path, seed="flatland", force_new=True)
+        self.assertEqual(fresh.seed, "flatland")
         self.assertEqual(fresh.chunk_count, 1)
         fresh_actor = fresh.require_actor(fresh.actors[0].actor_id)
         self.assertEqual((fresh_actor.x, fresh_actor.y, fresh_actor.steps), (0, 0, 0))
-        self.assertEqual(World.load(self.save_path).seed, "second")
+        self.assertEqual(World.load(self.save_path).seed, "flatland")
 
 
 if __name__ == "__main__":

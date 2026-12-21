@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..managed import ManagedObject
+from ...managed import ManagedObject
 
 CHUNK_SIZE = 16
 VARIANTS_PER_TERRAIN = 16

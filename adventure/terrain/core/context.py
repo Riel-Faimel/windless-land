@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from ..seeds import MASK64, mix64
+from ...seeds import MASK64, mix64
 from .chunk import CHUNK_SIZE
 
 _CHUNK_SAMPLE_OFFSETS = (2, 5, 8, 11, 14)

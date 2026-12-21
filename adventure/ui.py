@@ -70,6 +70,42 @@ DIRECTIONS = {
 }
 
 
+def _normalize_walk_scale(value: object) -> float:
+    """Coerce a walk animation scale to a safe value (at least 1.0)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 1.0
+    scale = float(value)
+    if not math.isfinite(scale) or scale < 1.0:
+        return 1.0
+    return scale
+
+
+def _path_cells(
+    start: tuple[int, int],
+    end: tuple[int, int],
+) -> tuple[tuple[int, int], ...]:
+    """Return ``start``, every traversed cell and ``end`` on a straight grid line.
+
+    The path advances one cell at a time along the dominant axis, matching the
+    unit-step movement model (including diagonal steps). Both endpoints are
+    included, and a start equal to the end yields a single cell.
+    """
+    start_x, start_y = int(start[0]), int(start[1])
+    end_x, end_y = int(end[0]), int(end[1])
+    delta_x = end_x - start_x
+    delta_y = end_y - start_y
+    distance = max(abs(delta_x), abs(delta_y))
+    if distance == 0:
+        return ((start_x, start_y),)
+    return tuple(
+        (
+            start_x + round(delta_x * step / distance),
+            start_y + round(delta_y * step / distance),
+        )
+        for step in range(distance + 1)
+    )
+
+
 def apply_dark_theme(app: QApplication) -> None:
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
@@ -159,6 +195,7 @@ class _ActorMotion:
         "direction_y",
         "walk_started",
         "walk_until",
+        "walk_scale",
     )
 
     def __init__(self, x: int, y: int, now: float) -> None:
@@ -170,11 +207,19 @@ class _ActorMotion:
         self.direction_y = 0.0
         self.walk_started = 0.0
         self.walk_until = 0.0
+        self.walk_scale = 1.0
 
-    def retarget(self, x: int, y: int, now: float) -> None:
+    def retarget(
+        self,
+        x: int,
+        y: int,
+        now: float,
+        walk_scale: float = 1.0,
+    ) -> None:
         target_x, target_y = float(x), float(y)
         if target_x == self.target_x and target_y == self.target_y:
             return
+        self.walk_scale = _normalize_walk_scale(walk_scale)
         current_x, current_y = self.position(now)
         delta_x = target_x - current_x
         delta_y = target_y - current_y
@@ -190,10 +235,13 @@ class _ActorMotion:
             self.direction_y = 0.0
             return
 
-        self.duration = min(
+        base_duration = min(
             WALK_ANIM_MAX_SECONDS,
             WALK_ANIM_BASE_SECONDS + WALK_ANIM_SECONDS_PER_CELL * distance,
         )
+        # Wading slows only the client-side visual timeline; the server's
+        # position and move timing are untouched.
+        self.duration = base_duration * self.walk_scale
         self.direction_x = 1.0 if delta_x > 0 else (-1.0 if delta_x < 0 else 0.0)
         self.direction_y = 1.0 if delta_y > 0 else (-1.0 if delta_y < 0 else 0.0)
         if now >= self.walk_until:
@@ -217,6 +265,16 @@ class _ActorMotion:
             self.start_y + (self.target_y - self.start_y) * eased,
         )
 
+    def walk_phase(self, now: float) -> float:
+        """Return this actor's own gait phase, advanced slower while wading.
+
+        Each motion owns its phase instead of sharing one global phase, so two
+        actors that entered different terrain animate at different speeds.
+        """
+        elapsed = max(0.0, now - self.walk_started)
+        rate = WALK_ANIM_CYCLE_RADIANS_PER_SECOND / self.walk_scale
+        return elapsed * rate
+
     def walk_amount(self, now: float) -> float:
         if now >= self.walk_until:
             return 0.0
@@ -233,6 +291,16 @@ class _ActorMotion:
 
 
 class GameCanvas(QWidget):
+    # Extend this map (and add a matching painter) to support a new style.
+    _STYLE_PAINTERS = {
+        "grass": "_paint_grass",
+        "river": "_paint_river",
+        "wetland": "_paint_wetland",
+        "stream": "_paint_stream",
+        "great_river": "_paint_great_river",
+        "ocean": "_paint_ocean",
+    }
+
     worldChanged = Signal()
     worldError = Signal(str)
     chunkBordersChanged = Signal(bool)
@@ -299,15 +367,43 @@ class GameCanvas(QWidget):
         }
         self._motion_timer.stop()
 
+    def _walk_scale_for_path(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+    ) -> float:
+        """Return the slowest walk scale along the straight path start -> end.
+
+        Reads the client's cached view through ``world.tile_code`` and the
+        generator appearance metadata; it never mutates world state.
+        """
+        scale = 1.0
+        for x, y in _path_cells(start, end):
+            try:
+                code = int(self.world.tile_code(x, y))
+            except (WorldError, OSError, ValueError, TypeError):
+                continue
+            terrain_id = code // VARIANTS_PER_TERRAIN
+            appearance = self._appearances.get(terrain_id)
+            if appearance is not None:
+                scale = max(scale, appearance.walk_animation_scale)
+        return _normalize_walk_scale(scale)
+
     def _sync_motion_targets(self, now: float) -> None:
         present: set[str] = set()
         for actor in getattr(self.world, "actors", ()):
             present.add(actor.actor_id)
             motion = self._motions.get(actor.actor_id)
             if motion is None:
+                # A newly seen actor starts settled at its current cell.
                 self._motions[actor.actor_id] = _ActorMotion(actor.x, actor.y, now)
-            else:
-                motion.retarget(actor.x, actor.y, now)
+                continue
+            old_target = (round(motion.target_x), round(motion.target_y))
+            new_target = (int(actor.x), int(actor.y))
+            if new_target == old_target:
+                continue
+            walk_scale = self._walk_scale_for_path(old_target, new_target)
+            motion.retarget(actor.x, actor.y, now, walk_scale)
         for actor_id in list(self._motions):
             if actor_id not in present:
                 del self._motions[actor_id]
@@ -413,12 +509,10 @@ class GameCanvas(QWidget):
         painter.setBrush(QBrush(gradient))
         painter.drawRect(rect)
 
-        if style == "grass":
-            self._paint_grass(painter, variant)
-        elif style == "river":
-            self._paint_river(painter, variant)
-        else:
+        painter_name = self._STYLE_PAINTERS.get(style)
+        if painter_name is None:
             raise ValueError(f"unknown terrain appearance style {style!r}")
+        getattr(self, painter_name)(painter, variant)
 
     def _paint_grass(self, painter: QPainter, variant: int) -> None:
         if variant == 0:
@@ -496,6 +590,294 @@ class GameCanvas(QWidget):
             painter.setBrush(QColor(214, 239, 244, 80))
             for px, py in ((18.0, 10.0), (8.0, 18.0), (22.0, 23.0)):
                 painter.drawEllipse(QPointF(px, py), 0.9, 0.6)
+
+    def _paint_wetland(self, painter: QPainter, variant: int) -> None:
+        ripple_pen = QPen(
+            QColor(196, 226, 190, 80),
+            1.0,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if variant == 0:
+            # Reeds and cattails standing in still marsh water.
+            painter.setPen(ripple_pen)
+            for y, start, end in ((8.0, 3.0, 13.0), (20.0, 16.0, 28.0)):
+                path = QPainterPath(QPointF(start, y))
+                path.quadTo(QPointF((start + end) / 2.0, y - 1.0), QPointF(end, y))
+                painter.drawPath(path)
+            painter.setPen(
+                QPen(
+                    QColor(94, 126, 86, 210),
+                    1.2,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            reeds = ((8.0, 9.0, 1.4), (10.4, 12.0, -1.0), (12.2, 7.0, 1.0))
+            for x, top, lean in reeds:
+                painter.drawLine(QPointF(x, 25.0), QPointF(x + lean, top))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(126, 96, 58, 225))
+            for x, top, lean in (reeds[0], reeds[2]):
+                painter.drawEllipse(QPointF(x + lean, top + 1.2), 1.1, 2.4)
+        elif variant == 1:
+            # Lily pads with a small bloom.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(18, 42, 30, 70))
+            painter.drawEllipse(QPointF(11.4, 16.4), 5.2, 3.2)
+            painter.drawEllipse(QPointF(21.2, 11.2), 3.9, 2.5)
+            painter.setBrush(QColor(78, 124, 84, 232))
+            painter.drawEllipse(QPointF(11.0, 15.8), 5.2, 3.2)
+            painter.drawEllipse(QPointF(20.8, 10.6), 3.9, 2.5)
+            painter.setBrush(QColor(104, 150, 104, 180))
+            painter.drawEllipse(QPointF(10.1, 15.1), 1.9, 1.0)
+            painter.drawEllipse(QPointF(20.0, 10.0), 1.4, 0.8)
+            painter.setBrush(QColor(238, 208, 130, 230))
+            painter.drawEllipse(QPointF(20.8, 9.8), 1.3, 1.0)
+            painter.setBrush(QColor(232, 166, 176, 220))
+            painter.drawEllipse(QPointF(21.6, 9.2), 0.8, 0.7)
+            painter.setPen(ripple_pen)
+            painter.drawLine(QPointF(6.0, 22.0), QPointF(15.0, 22.0))
+            painter.drawLine(QPointF(19.0, 22.0), QPointF(27.0, 22.0))
+        elif variant == 2:
+            # Open water: layered ripples and a little duckweed.
+            painter.setPen(ripple_pen)
+            for y, start, end in ((7.0, 5.0, 17.0), (14.0, 13.0, 26.0), (21.0, 4.0, 14.0)):
+                path = QPainterPath(QPointF(start, y))
+                path.quadTo(QPointF((start + end) / 2.0, y + 1.1), QPointF(end, y))
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(128, 166, 108, 190))
+            for px, py in ((9.0, 9.5), (11.2, 10.2), (22.0, 17.0), (20.0, 17.6)):
+                painter.drawEllipse(QPointF(px, py), 1.1, 0.7)
+        else:
+            # Mud bank with marsh grass.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(20, 36, 26, 75))
+            painter.drawEllipse(QPointF(18.6, 22.0), 6.4, 2.6)
+            painter.setBrush(QColor(92, 88, 64, 220))
+            painter.drawEllipse(QPointF(18.0, 21.3), 6.0, 2.4)
+            painter.setBrush(QColor(120, 112, 82, 170))
+            painter.drawEllipse(QPointF(16.8, 20.5), 2.0, 0.8)
+            for x0, y0, cx, cy, x1, y1 in (
+                (8.0, 23.2, 7.2, 18.0, 9.4, 15.0),
+                (11.0, 23.4, 11.6, 19.0, 12.8, 16.4),
+                (14.0, 23.0, 14.8, 20.0, 15.6, 18.0),
+            ):
+                self._draw_grass_blade(painter, x0, y0, cx, cy, x1, y1)
+            painter.setPen(ripple_pen)
+            painter.drawLine(QPointF(3.0, 11.0), QPointF(10.0, 11.0))
+            painter.drawLine(QPointF(12.0, 5.0), QPointF(18.0, 5.0))
+
+    def _paint_stream(self, painter: QPainter, variant: int) -> None:
+        flow_pen = QPen(
+            QColor(200, 238, 246, 125),
+            1.1,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if variant == 0:
+            painter.setPen(flow_pen)
+            for x, y0, y1 in ((8.0, 5.0, 14.0), (15.0, 12.0, 23.0), (22.0, 4.0, 12.0)):
+                path = QPainterPath(QPointF(x, y0))
+                path.quadTo(QPointF(x + 2.6, (y0 + y1) / 2.0), QPointF(x - 0.8, y1))
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(224, 244, 248, 120))
+            painter.drawEllipse(QPointF(11.5, 18.5), 1.8, 0.9)
+        elif variant == 1:
+            # Rocks in the shallow edges with foam between them.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 38, 48, 75))
+            painter.drawEllipse(QPointF(5.4, 21.6), 4.5, 2.9)
+            painter.drawEllipse(QPointF(25.2, 8.4), 3.8, 2.5)
+            painter.setBrush(QColor(112, 126, 127, 230))
+            painter.drawEllipse(QPointF(5.0, 21.0), 4.2, 2.7)
+            painter.drawEllipse(QPointF(24.8, 7.8), 3.5, 2.3)
+            painter.setBrush(QColor(158, 172, 170, 170))
+            painter.drawEllipse(QPointF(4.0, 20.0), 1.6, 0.8)
+            painter.drawEllipse(QPointF(24.0, 7.0), 1.3, 0.6)
+            painter.setPen(flow_pen)
+            painter.drawLine(QPointF(10.0, 7.0), QPointF(13.0, 13.0))
+            painter.drawLine(QPointF(16.0, 15.0), QPointF(19.0, 23.0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(226, 245, 249, 130))
+            painter.drawEllipse(QPointF(9.0, 22.0), 1.9, 1.0)
+            painter.drawEllipse(QPointF(21.0, 13.0), 1.5, 0.8)
+        elif variant == 2:
+            # A darker central channel running through the tile.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(20, 54, 68, 85))
+            painter.drawEllipse(QPointF(15.0, 16.0), 11.0, 5.0)
+            painter.setPen(flow_pen)
+            painter.drawLine(QPointF(7.0, 9.0), QPointF(10.0, 15.0))
+            painter.drawLine(QPointF(17.0, 20.0), QPointF(21.0, 27.0))
+            painter.drawLine(QPointF(24.0, 6.0), QPointF(27.0, 12.0))
+        else:
+            # Fast whitewater: bright short dashes and spray.
+            painter.setPen(
+                QPen(
+                    QColor(230, 248, 252, 155),
+                    1.3,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            for x, y0, y1 in ((10.0, 5.0, 11.0), (18.0, 13.0, 20.0), (12.0, 20.0, 26.0)):
+                painter.drawLine(QPointF(x, y0), QPointF(x - 1.4, y1))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(235, 250, 253, 165))
+            for px, py in ((8.0, 15.0), (15.0, 8.0), (23.0, 17.0), (20.0, 24.0)):
+                painter.drawEllipse(QPointF(px, py), 1.0, 0.7)
+
+    def _paint_great_river(self, painter: QPainter, variant: int) -> None:
+        swell_pen = QPen(
+            QColor(172, 216, 234, 105),
+            1.3,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        foam_pen = QPen(
+            QColor(224, 244, 250, 140),
+            1.1,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if variant == 0:
+            painter.setPen(swell_pen)
+            for y, amplitude in ((8.0, 2.0), (20.0, 2.4)):
+                path = QPainterPath(QPointF(0.0, y))
+                path.cubicTo(
+                    QPointF(8.0, y - amplitude),
+                    QPointF(22.0, y + amplitude),
+                    QPointF(CELL_SIZE, y),
+                )
+                painter.drawPath(path)
+            painter.setPen(foam_pen)
+            painter.drawLine(QPointF(5.0, 14.0), QPointF(12.0, 14.0))
+            painter.drawLine(QPointF(19.0, 25.0), QPointF(27.0, 25.0))
+        elif variant == 1:
+            # Broad downstream current chevrons.
+            painter.setPen(swell_pen)
+            for y in (10.0, 20.0):
+                path = QPainterPath(QPointF(4.0, y))
+                path.lineTo(QPointF(15.0, y - 3.0))
+                path.lineTo(QPointF(26.0, y))
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(216, 240, 247, 120))
+            for px, py in ((8.0, 14.0), (22.0, 15.0), (15.0, 25.0)):
+                painter.drawEllipse(QPointF(px, py), 1.2, 0.7)
+        elif variant == 2:
+            # A deep swell with a long crease across the tile.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(12, 38, 52, 80))
+            painter.drawEllipse(QPointF(15.0, 16.0), 13.5, 5.2)
+            painter.setPen(swell_pen)
+            path = QPainterPath(QPointF(1.0, 17.0))
+            path.cubicTo(
+                QPointF(9.0, 14.0),
+                QPointF(21.0, 20.0),
+                QPointF(29.0, 17.0),
+            )
+            painter.drawPath(path)
+            painter.setPen(foam_pen)
+            painter.drawLine(QPointF(10.0, 7.0), QPointF(17.0, 7.0))
+            painter.drawLine(QPointF(20.0, 26.0), QPointF(26.0, 26.0))
+        else:
+            # Whitecaps and spray riding the current.
+            painter.setPen(foam_pen)
+            for y, start, end in ((7.0, 6.0, 15.0), (14.0, 17.0, 27.0), (24.0, 4.0, 13.0)):
+                path = QPainterPath(QPointF(start, y))
+                path.quadTo(QPointF((start + end) / 2.0, y - 1.8), QPointF(end, y))
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(228, 246, 251, 150))
+            for px, py in ((10.0, 18.0), (21.0, 10.0), (25.0, 20.0), (7.0, 12.0)):
+                painter.drawEllipse(QPointF(px, py), 1.1, 0.7)
+
+    def _paint_ocean(self, painter: QPainter, variant: int) -> None:
+        wave_pen = QPen(
+            QColor(190, 228, 242, 88),
+            1.2,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        spray_pen = QPen(
+            QColor(236, 250, 255, 155),
+            1.0,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if variant == 0:
+            # Long rolling swells.
+            painter.setPen(wave_pen)
+            for y, amplitude, start, end in (
+                (8.0, 2.2, 1.0, 29.0),
+                (19.0, 2.6, 5.0, 27.0),
+                (26.0, 1.8, 2.0, 16.0),
+            ):
+                path = QPainterPath(QPointF(start, y))
+                path.cubicTo(
+                    QPointF(start + (end - start) * 0.33, y - amplitude),
+                    QPointF(start + (end - start) * 0.66, y + amplitude),
+                    QPointF(end, y),
+                )
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(230, 247, 253, 130))
+            for px, py in ((20.0, 5.0), (9.0, 15.0)):
+                painter.drawEllipse(QPointF(px, py), 1.4, 0.8)
+        elif variant == 1:
+            # A foaming crest with spray.
+            painter.setPen(spray_pen)
+            path = QPainterPath(QPointF(2.0, 12.0))
+            path.cubicTo(QPointF(8.0, 8.5), QPointF(18.0, 15.0), QPointF(28.0, 11.5))
+            painter.drawPath(path)
+            painter.setPen(wave_pen)
+            path = QPainterPath(QPointF(3.0, 21.0))
+            path.cubicTo(QPointF(10.0, 18.0), QPointF(20.0, 24.0), QPointF(28.0, 21.0))
+            painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(240, 251, 255, 165))
+            for px, py in ((9.0, 8.0), (21.0, 12.0), (15.0, 16.0)):
+                painter.drawEllipse(QPointF(px, py), 1.1, 0.7)
+        elif variant == 2:
+            # A deep trough between two swells.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(10, 34, 52, 85))
+            painter.drawEllipse(QPointF(15.0, 16.0), 13.0, 6.0)
+            painter.setPen(wave_pen)
+            for y in (9.0, 23.0):
+                path = QPainterPath(QPointF(1.0, y))
+                path.cubicTo(QPointF(9.0, y - 2.4), QPointF(21.0, y + 2.4), QPointF(29.0, y))
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(226, 245, 251, 135))
+            painter.drawEllipse(QPointF(22.0, 15.0), 1.6, 0.8)
+        else:
+            # Sun glints scattered over gentle waves.
+            painter.setPen(wave_pen)
+            path = QPainterPath(QPointF(1.0, 12.0))
+            path.cubicTo(QPointF(9.0, 9.0), QPointF(20.0, 16.0), QPointF(29.0, 12.0))
+            painter.drawPath(path)
+            path = QPainterPath(QPointF(3.0, 24.0))
+            path.cubicTo(QPointF(10.0, 21.5), QPointF(20.0, 27.0), QPointF(27.0, 24.0))
+            painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(242, 252, 255, 175))
+            for px, py, rx, ry in (
+                (6.0, 6.0, 1.3, 0.6),
+                (14.0, 9.0, 1.0, 0.5),
+                (22.0, 6.5, 1.4, 0.6),
+                (17.0, 19.0, 1.2, 0.6),
+                (8.0, 17.0, 0.9, 0.5),
+            ):
+                painter.drawEllipse(QPointF(px, py), rx, ry)
 
     @staticmethod
     def _draw_grass_blade(
@@ -1006,7 +1388,7 @@ class GameCanvas(QWidget):
             self._draw_chunk_labels(painter, camera_x, camera_y, cols, rows, offset_x, offset_y)
             painter.restore()
 
-        walk_phase = (now * WALK_ANIM_CYCLE_RADIANS_PER_SECOND) % (2.0 * math.pi)
+        self_walk_phase = self_motion.walk_phase(now)
         others = [
             actor for actor in self.world.actors
             if actor.actor_id != self._self_id
@@ -1031,7 +1413,7 @@ class GameCanvas(QWidget):
                 camera_y,
                 actor_x,
                 actor_y,
-                walk_phase,
+                motion.walk_phase(now),
                 motion.walk_amount(now),
                 (motion.direction_x, motion.direction_y),
             )
@@ -1040,7 +1422,7 @@ class GameCanvas(QWidget):
                 painter,
                 player_center_x,
                 player_center_y,
-                walk_phase=walk_phase,
+                walk_phase=self_walk_phase,
                 walk_amount=self_motion.walk_amount(now),
                 walk_direction=(self_motion.direction_x, self_motion.direction_y),
             )
@@ -1049,7 +1431,7 @@ class GameCanvas(QWidget):
                 painter,
                 player_center_x,
                 player_center_y,
-                walk_phase=walk_phase,
+                walk_phase=self_walk_phase,
                 walk_amount=self_motion.walk_amount(now),
             )
         painter.end()

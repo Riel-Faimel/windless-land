@@ -68,7 +68,7 @@ class ManagedInterfaceTests(unittest.TestCase):
 
 class ChunkManagerTests(unittest.TestCase):
     def test_chunk_manager_generates_lazily_and_reports_creation(self):
-        manager = ChunkManager("manager-seed")
+        manager = ChunkManager("performance")
         self.assertEqual(manager.count, 0)
         walkable, generated = manager.probe_walkable(0, 0)
         self.assertTrue(walkable)

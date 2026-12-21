@@ -112,9 +112,9 @@ class World:
             generator=self._generator,
         )
         if actors is None:
-            spawn = self._chunk_manager.find_walkable_near(0, 0)
+            spawn = self._chunk_manager.find_initial_walkable()
             if spawn is None:
-                raise WorldError("Unable to find a walkable starting cell near the world origin.")
+                raise WorldError("Unable to find a walkable starting cell in the generated world.")
             default_actors = [
                 Actor(str(uuid.uuid4()), "human", DEFAULT_HUMAN_NAME, spawn[0], spawn[1], 0)
             ]

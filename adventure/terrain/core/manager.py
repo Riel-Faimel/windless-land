@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from types import MappingProxyType
 
-from ..seeds import normalize_seed, seed_value
+from ...seeds import normalize_seed, seed_value
 from .chunk import CHUNK_SIZE, Chunk, chunk_key
-from .generator import ChunkGenerator, GeneratorSpec
-from .generators import DEFAULT_GENERATOR_ID, get_generator
+from ..selection.generator import ChunkGenerator
+from .generators import DEFAULT_GENERATOR_ID, GeneratorSpec, get_generator
 from .registry import TerrainRegistry
 
 
@@ -142,17 +142,59 @@ class ChunkManager:
         y: int,
         *,
         max_radius: int = 64,
+        occupied: Iterable[tuple[int, int]] | None = None,
     ) -> tuple[int, int] | None:
-        """Find the nearest walkable cell, checking the origin first."""
+        """Find the nearest walkable cell, checking the origin first.
+
+        ``occupied`` optionally excludes actor cells; the world's normal actor
+        collision rules are still enforced separately by the actor manager.
+        """
         if isinstance(max_radius, bool) or not isinstance(max_radius, int) or max_radius < 0:
             raise ValueError("max_radius must be a non-negative integer")
-        if self.is_walkable(self.tile_code(x, y)):
+        blocked = set(occupied) if occupied is not None else set()
+        if (x, y) not in blocked and self.is_walkable(self.tile_code(x, y)):
             return x, y
         for radius in range(1, max_radius + 1):
             for dx, dy in _ring_cells(radius):
-                candidate_x, candidate_y = x + dx, y + dy
+                candidate = (x + dx, y + dy)
+                if candidate in blocked:
+                    continue
+                candidate_x, candidate_y = candidate
                 if self.is_walkable(self.tile_code(candidate_x, candidate_y)):
                     return candidate_x, candidate_y
+        return None
+
+    def find_initial_walkable(
+        self,
+        *,
+        occupied: Iterable[tuple[int, int]] | None = None,
+    ) -> tuple[int, int] | None:
+        """Find a land spawn for a new world.
+
+        A world origin no longer implies land.  Try a small area around the
+        origin first, then the centres of nearby continental plates (which are
+        normally interior land).  This avoids scanning a huge ocean cell by
+        cell with the origin as the only speculation.
+        """
+        blocked = set(occupied) if occupied is not None else set()
+        field_model = self._chunk_generator.field_model
+        # The cheap height-only probe avoids generating chunks just to discover
+        # that the origin is ocean.  An ocean origin goes directly to nearby
+        # continental plate centres, which are normally interior land.
+        if field_model.elevation.elevation(0, 0) >= 0.0:
+            spawn = self.find_walkable_near(
+                0, 0, max_radius=8, occupied=blocked
+            )
+            if spawn is not None:
+                return spawn
+        for seed_x, seed_y in field_model.plates.continental_seed_candidates(0, 0):
+            if field_model.elevation.elevation(seed_x, seed_y) < 0.0:
+                continue
+            spawn = self.find_walkable_near(
+                seed_x, seed_y, max_radius=8, occupied=blocked
+            )
+            if spawn is not None:
+                return spawn
         return None
 
     def save_payload(self) -> dict[str, dict[str, object]]:

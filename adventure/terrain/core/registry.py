@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .chunk import VARIANTS_PER_TERRAIN, Chunk
-from .spec import TerrainModule, TerrainSpec
+from ..modules.spec import TerrainModule, TerrainSpec
 
 
 class TerrainRegistry:
@@ -21,9 +21,8 @@ class TerrainRegistry:
             spec = getattr(module, "spec", None)
             if not isinstance(spec, TerrainSpec):
                 raise TypeError("terrain modules must expose a TerrainSpec as .spec")
-            for method in ("chunk_weight", "cell_weight", "generate"):
-                if not callable(getattr(module, method, None)):
-                    raise TypeError(f"terrain module {spec.key!r} is missing {method}()")
+            if not callable(getattr(module, "generate", None)):
+                raise TypeError(f"terrain module {spec.key!r} is missing generate()")
             if spec.id in by_id:
                 raise ValueError(f"duplicate terrain id {spec.id}")
             if spec.key in by_key:

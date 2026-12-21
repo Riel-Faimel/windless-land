@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .generators import get_generator
+from ..core.generators import get_generator
 
 
 class AppearanceError(ValueError):
@@ -16,6 +17,7 @@ class AppearanceError(ValueError):
 class TerrainAppearance:
     style: str
     palette: tuple[tuple[str, str], ...]
+    walk_animation_scale: float = 1.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.style, str) or self.style.strip() == "":
@@ -29,6 +31,14 @@ class TerrainAppearance:
                 or not all(isinstance(color, str) and color for color in pair)
             ):
                 raise ValueError("appearance palette entries must be (top, bottom) colors")
+        if isinstance(self.walk_animation_scale, bool) or not isinstance(
+            self.walk_animation_scale, (int, float)
+        ):
+            raise ValueError("walk animation scale must be a number")
+        scale = float(self.walk_animation_scale)
+        if not math.isfinite(scale) or scale < 1.0:
+            raise ValueError("walk animation scale must be finite and at least 1")
+        object.__setattr__(self, "walk_animation_scale", scale)
 
 
 _GRASS = TerrainAppearance(
@@ -41,6 +51,28 @@ _GRASS = TerrainAppearance(
     ),
 )
 
+_WETLAND = TerrainAppearance(
+    "wetland",
+    (
+        ("#3f614c", "#365243"),
+        ("#45684f", "#3a5846"),
+        ("#4b6e52", "#3e5d47"),
+        ("#527556", "#435f49"),
+    ),
+    walk_animation_scale=1.8,
+)
+
+_STREAM = TerrainAppearance(
+    "stream",
+    (
+        ("#356f80", "#2d5a6b"),
+        ("#3b7889", "#326273"),
+        ("#43818f", "#376a79"),
+        ("#4a8a96", "#3c727f"),
+    ),
+    walk_animation_scale=1.8,
+)
+
 _RIVER = TerrainAppearance(
     "river",
     (
@@ -51,10 +83,34 @@ _RIVER = TerrainAppearance(
     ),
 )
 
+_GREAT_RIVER = TerrainAppearance(
+    "great_river",
+    (
+        ("#26536d", "#1d3f55"),
+        ("#2b5c77", "#21465c"),
+        ("#316582", "#254b62"),
+        ("#366f8b", "#29516a"),
+    ),
+)
+
+_OCEAN = TerrainAppearance(
+    "ocean",
+    (
+        ("#1d4260", "#16324a"),
+        ("#20496a", "#18374f"),
+        ("#255175", "#1b3c55"),
+        ("#2a597f", "#1e425b"),
+    ),
+)
+
 _APPEARANCE_BY_GENERATOR = {
-    "terrain-v1": {
+    "terrain-v2": {
         0: _GRASS,
         1: _RIVER,
+        2: _WETLAND,
+        3: _STREAM,
+        4: _GREAT_RIVER,
+        5: _OCEAN,
     },
 }
 
@@ -77,3 +133,6 @@ def get_generator_appearance(generator_id: str) -> Mapping[int, TerrainAppearanc
             f"tile appearance for generator {generator_id!r} does not match its terrain variants"
         )
     return appearances
+
+
+__all__ = ["AppearanceError", "TerrainAppearance", "get_generator_appearance"]
