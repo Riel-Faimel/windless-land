@@ -19,7 +19,11 @@ class StreamTerrain(WaterSystemTerrain):
     habitat = (
         FieldBand("elevation", 0.05, 0.90, softness=0.0),
         FieldBand("slope", 0.05, 1.0, softness=0.0),
-        FieldBand("flow", 0.28, 0.60, softness=0.0),
+        # Flow level is deliberately non-overlapping across the three river
+        # classes; the shared endpoints are measure-zero boundaries.  Bands
+        # were calibrated against climate-driven source mode (see
+        # LITERATURE.md) instead of the old unit-source thresholds.
+        FieldBand("flow", 0.28, 0.40, softness=0.0),
     )
     compatibility = {
         "grass": COMPATIBILITY_HIGH,

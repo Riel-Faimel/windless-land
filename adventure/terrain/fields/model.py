@@ -22,9 +22,9 @@ class WorldModel:
     ``SeedTree -> PlateField -> ElevationField -> ClimateField/HydrologyField``
 
     Climate is a deterministic function of elevation, and hydrology is a
-    deterministic function of elevation plus the climate humidity source, so
-    neither receives the seed tree.  All public sampling is pure; the instance
-    LRU caches are only memoisation and never read generated chunks.
+    deterministic function of elevation plus the climate source and retention
+    callables, so neither receives the seed tree.  All public sampling is pure;
+    the instance LRU caches are only memoisation and never read generated chunks.
     """
 
     __slots__ = ("seed_tree", "plates", "elevation", "climate", "hydrology")
@@ -34,7 +34,11 @@ class WorldModel:
         self.plates = PlateField(self.seed_tree)
         self.elevation = ElevationField(self.plates)
         self.climate = ClimateField(self.elevation)
-        self.hydrology = HydrologyField(self.elevation, source=self.climate.humidity)
+        self.hydrology = HydrologyField(
+            self.elevation,
+            source=self.climate.hydrology_source,
+            retention=self.climate.hydrology_retention,
+        )
 
     @lru_cache(maxsize=_FIELD_CACHE_SIZE)
     def sample(self, x: float, y: float) -> FieldSample:

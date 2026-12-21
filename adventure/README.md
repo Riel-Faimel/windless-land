@@ -1,6 +1,6 @@
 # 冒险世界 · 通用角色与控制者
 
-这是冒险游戏的原型：按区块程序化生成地形并按需保存。当前地形由草地和河流模块组成。一个世界可以同时包含多个角色（人类或 AI），由不同的 **controller** 驱动。程序分成三个部分：
+这是冒险游戏的原型：地形由纯字段逐格程序化生成并按需保存。当前 generator 是 `terrain-v2`，包含草地、河流、湿地、小溪、江和海洋六种地形。一个世界可以同时包含多个角色（人类或 AI），由不同的 **controller** 驱动。程序分成三个部分：
 
 - **管理界面**（`python -m adventure`）：世界列表，新建/删除世界，启动/停止服务端和本地客户端。
 - **服务端**（`python -m adventure.server`）：唯一持有可变 `World` 和存档的进程，提供本地 HTTP API。
@@ -10,7 +10,7 @@
 
 ![世界管理界面](../docs/screenshots/adventure-world-list.png)
 
-![草地、河流与多个角色共用同一世界](../docs/screenshots/adventure-worldgen-ai.png)
+![地形与多个角色共用同一世界](../docs/screenshots/adventure-worldgen-ai.png)
 
 ## 角色、控制器和命令
 
@@ -22,22 +22,14 @@
 - **多 AI**：插件为每个绑定的智能体保存独立绑定、watcher 和事件策略。每个智能体领取自己的 AI 角色；多个 AI 可以同时在同一个世界活动。
 - **多人类**：本机可以打开多个客户端窗口；每个客户端领取一个空闲的人类角色，没有时新建一个。
 
-## 模块化地形生成
+## 地形生成（terrain-v2）
 
-地形生成按区块进行，代码集中在 [`adventure/terrain/`](terrain/)。当前 generator 是 `terrain-v1`，包含两个地形模块：
+地形代码集中在 [`adventure/terrain/`](terrain/)。当前唯一注册的 generator 是 `terrain-v2`：世界从单一根熵派生板块场，再由板块场派生高程、坡度和气候，最后由高程、有效水分源强和 D8 汇流得到 flow。所有字段都是世界坐标上的纯函数，按需采样，地图无限延伸。分层、参数、算法和限制见 [`terrain/README.md`](terrain/README.md)，模型依据和文献见 [`terrain/LITERATURE.md`](terrain/LITERATURE.md)。
 
-- **草地**（`grass`，id 0，可走）：区块基础权重 0.60，整体性 0.20。草地内部继续由模块决定花朵、草叶、石头等 4 种变体，变体不参与区块概率。
-- **河流**（`river`，id 1，不可走）：连续低频河道场决定河岸位置；区块基础权重取区块内采样点上的最大河道强度，整体性 0.75，单元格局部权重会集中到河道内。
-- 二者的相合性为 0.90。河流经过的区块可以同时包含河流和草地，实际单元格的位置仍由各模块的局部权重决定。
-
-每个区块大致按以下步骤生成：
-
-1. 各模块给出区块基础适配度 `B_i`。
-2. 周围 8 个区块的基础分布给出整体性 `I_i`；`w_i = B_i * (1 + integrity_i * (2*I_i - 1))`。
-3. 相合性矩阵给出跨地形加成；`v_i = w_i + k * Σ(w_j * C_ij)`，再归一化为地形组成并丢弃低于阈值的项。
-4. 每个单元格按 `组成比例 * 模块局部权重` 加权选择地形，再调用胜出模块的 `generate(ctx, x, y)` 取得变体。
-
-邻接区块只计算模块基础权重，不读取已生成区块，也不递归应用整体性，因此区块生成顺序不会影响结果。生成器不硬编码草地或河流的具体规则。
+- 六种地形：草地（id 0，可走）、河流（id 1，不可走）、湿地（id 2，可走）、小溪（id 3，可走）、江（id 4，不可走）、海洋（id 5，不可走）。河、湿地、小溪、江共享水系统地形基类。
+- 生成器按单元格选择地形：每个候选的 claim 由生境带成员、`base_weight`、区块邻域 `integrity` 和邻格 `local_integrity` 支持相乘得到；支持值只从纯字段函数采样，不读取已生成区块。候选两两按相合性做共享/排他仲裁，最终每格仍只有一种地形。
+- 不再按区块计算整体性、相合性组成或出现概率，也不存在区块生成顺序依赖。旧 `terrain-v1` 世界不会在运行时兼容，需用迁移工具转换为 `terrain-v2`。
+- 预览使用 `python -m adventure.terrain.tools.preview`，迁移使用 `python -m adventure.terrain.tools.migrate_worlds`。
 
 ## 服务端 API v3
 
@@ -71,13 +63,13 @@
     {"actorId": "…", "kind": "ai", "name": "DeepSeek", "x": 1, "y": 0, "steps": 0}
   ],
   "seed": "river-20",
-  "generator": "terrain-v1",
+  "generator": "terrain-v2",
   "chunkSize": 16,
   "chunks": {}
 }
 ```
 
-运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v1`，`empty-v1` 不是兼容别名。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
+运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 
 ## 运行
 
@@ -107,7 +99,7 @@ python -m adventure.client
 - 客户端窗口领取第一个空闲的人类角色；没有空闲角色时创建一个新角色。角色在客户端退出后仍保存在世界里，controller 被释放，下次客户端可以重新领取它。
 - 服务端和客户端只绑定本机回环地址，不支持 LAN/远程连接。
 - 世界名称最多 48 个字符；角色名称最多 24 个字符。
-- 新世界的初始人类角色从 (0,0) 出发寻找最近的可走地形；此后新建角色也只会在可走地形上生成。
+- 新世界的初始人类角色由 `find_initial_walkable` 生成：优先在原点附近寻找可走格；原点为海洋或附近找不到时，探测附近大陆板块中心。此后新建角色只会在锚点角色附近的可走且未占用格生成。
 
 依赖：Python 3.13 + PySide6（Qt 6.9.1）。世界核心、HTTP API、进程管理、存档和管理界面只使用标准库 + PySide6。
 
@@ -152,9 +144,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 .\scripts\test-adventure-plugin.ps1   # Node 插件
 ```
 
-当前 **Python 89 项、Node 51 项**。UI 测试使用 `QT_QPA_PLATFORM=offscreen`，并通过真实的 `RemoteWorld` → HTTP → `World` 路径运行。
-
-打包后的 `dist\YamAdventure.exe` 也做了本机流程验证：用 `river-origin-126` 种子启动一个 `terrain-v1` 世界，第一个客户端显示草地、草地内部变体和连续河流；再用“添加玩家”打开第二个客户端并创建 `Alice`。两个客户端分别领取 `Human` 和 `Alice`，服务端读取到 `generator=terrain-v1`。关闭两个客户端后，管理界面自动停止服务端、移除会话文件，没有留下子进程。
+`.\scripts\test-adventure.ps1` 同时运行 Python 中央测试和地形测试，`.\scripts\test-adventure-plugin.ps1` 运行 Node 插件测试。UI 测试使用 `QT_QPA_PLATFORM=offscreen`，并通过真实的 `RemoteWorld` → HTTP → `World` 路径运行。
 
 ## 当前限制
 
@@ -163,4 +153,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 - 一个 controller 只控制一个角色；一个角色同时只属于一个 controller。controller 是运行时的；host token 可以 reclaim 角色。
 - 多个客户端同时运行时，关闭所有客户端会停止服务端；如果只想保留服务端，请直接运行 `python -m adventure.server`。
 - 没有战斗、交互物品、通用寻路或可变地形；AI 通过工具移动和说话，固定 `follow` 是一个事件处理动作。
-- 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版绑定/策略文件和 `empty-v1` 地形 generator 不在运行时兼容；旧存档也不会自动迁移。
+- 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版绑定/策略文件和 `empty-v1` 地形 generator 不在运行时兼容；`terrain-v1` 存档不会自动迁移，需要运行迁移工具。

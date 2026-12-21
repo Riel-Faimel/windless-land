@@ -1,0 +1,58 @@
+"""Integration tests for the composed terrain-v2 field graph."""
+
+from __future__ import annotations
+
+import unittest
+
+from adventure.seeds import seed_value
+from adventure.terrain.fields import make_world_model
+from adventure.terrain.fields.hydrology import HydrologyField
+from adventure.terrain.fields.sample import FIELD_NAMES
+
+
+class WorldModelIntegrationTests(unittest.TestCase):
+    def test_sample_is_the_composition_of_its_field_layers(self) -> None:
+        model = make_world_model(seed_value("performance"), "terrain-v2")
+        # A land point inside the hydrology tile around (-704, 192).  Sampling
+        # it exercises elevation, climate, and the climate-driven hydrology.
+        point = (-700.0, 200.0)
+        sample = model.sample(*point)
+        elevation = model.elevation.sample(*point)
+        climate = model.climate.sample(*point)
+        self.assertEqual(
+            (sample.elevation, sample.slope),
+            (float(elevation.elevation), float(elevation.slope)),
+        )
+        self.assertEqual(
+            (sample.temperature, sample.humidity, sample.wind_x, sample.wind_y),
+            (
+                float(climate.temperature),
+                float(climate.humidity),
+                float(climate.wind_x),
+                float(climate.wind_y),
+            ),
+        )
+        self.assertEqual(sample.flow, float(model.hydrology.sample(*point)))
+        for name in FIELD_NAMES:
+            with self.subTest(field=name):
+                self.assertEqual(sample.value(name), float(getattr(sample, name)))
+
+    def test_hydrology_is_wired_to_climate_source_and_retention(self) -> None:
+        model = make_world_model(seed_value("performance"), "terrain-v2")
+        expected = HydrologyField(
+            model.elevation,
+            source=model.climate.hydrology_source,
+            retention=model.climate.hydrology_retention,
+        )
+        for point in ((-700.0, 200.0), (-640.0, 240.0), (64.0, 64.0)):
+            with self.subTest(point=point):
+                self.assertEqual(
+                    model.hydrology.sample(*point), expected.sample(*point)
+                )
+                self.assertEqual(
+                    model.hydrology.sample(*point), model.sample(*point).flow
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

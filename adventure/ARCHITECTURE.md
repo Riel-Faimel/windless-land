@@ -9,7 +9,7 @@
 3. **控制权是独立的运行时资源。** 人类客户端和 AI 智能体都通过 controller 获得 actor token；服务端按 controller 授权，不靠“这个角色是人类还是 AI”判断权限。
 4. **只有服务端写世界。** 客户端和插件只通过 HTTP 命令改变世界；管理界面只发现存档和调度进程。
 5. **身份跟着世界，不跟着服务端进程。** 存档有稳定的 `worldId`；每个 AI 绑定到 `{worldId, actorId}`。同一世界重启可以续接，换世界必须重新 join。
-6. **地形模块只给条件和局部生成，裁决在生成器。** 模块不直接写区块；生成器算区块组成，再让胜出模块决定该地形的变体。
+6. **地形模块只声明生境与变体，字段和裁决在生成器。** 模块不直接写区块；生成器按纯字段计算候选并逐格仲裁，再让胜出模块决定该地形的变体。
 
 ## 结构
 
@@ -17,8 +17,9 @@
 World (manager)
 ├── ChunkManager ── owns ── Chunk
 │    └── composes ── ChunkGenerator
+│         ├── WorldModel: SeedTree -> PlateField -> ElevationField -> ClimateField/HydrologyField
 │         ├── GeneratorSpec + TerrainRegistry
-│         └── TerrainModule: grass, river
+│         └── TerrainModule: grass, river, wetland, stream, great_river, ocean
 └── ActorManager ── owns ── Actor (human / ai)
      └── composes ── TerrainProbe (ChunkManager)
 
@@ -44,24 +45,22 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `Actor` 实现 `ManagedObject`，是所有角色的唯一类型：`actorId`、`kind`、`name`、`x`、`y`、`steps`。`to_dict()` 写 `actorId`/`kind`/`name`/`x`/`y`/`steps`。
 - `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
 - `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。
-- `World` 组合地形和角色管理者，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_walkable_near` 在原点附近放置初始人类角色；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
+- `World` 组合地形和角色管理者，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
 - `World.apply_command(actor_id, command)` 是唯一写角色状态的入口，当前支持 `move` 和 `say`。命令返回结构化的结果、生成区块数和 revision；保存与 revision 更新在锁内完成。
 - `ControllerManager` 持有运行时 controller：`controllerId`、随机 token、`actorId`、kind、创建时间和最近活动时间。`claim` 支持显式 actor 恢复、`reuse` 领取第一个空闲同类型角色、创建新角色、强制 reclaim 和改名，并用 TTL 判断过期 controller。
 - controller token 只可读取/命令自己的角色；host token 可以读取任意世界视图和创建 controller，但不能直接命令角色。
 
 ## 地形生成
 
-地形代码集中在 [`terrain/`](terrain/) 包；生成器、注册表、外观和模块放在同一目录。
+地形代码集中在 [`terrain/`](terrain/)；完整技术说明见 [`terrain/README.md`](terrain/README.md)，模型依据和限制见 [`terrain/LITERATURE.md`](terrain/LITERATURE.md)。当前唯一注册的 generator 是 `terrain-v2`。
 
-- `TerrainModule` 的接口是 `chunk_weight(ctx)`、`cell_weight(ctx, x, y)` 和 `generate(ctx, x, y)`；`TerrainSpec` 带 `id`、`key`、`name`、`walkable`、`variants`、`integrity`。
-- 每个模块的区块基础权重 `B_i` 只依赖世界种子、坐标和模块自己的确定性噪声条件。区块使用 5×5 个世界坐标采样点。
-- 整体性：8 个邻接区块（正交权重 1，对角 0.5）先按各自基础权重归一化，再求加权平均 `I_i`；`w_i = B_i * (1 + integrity_i * (2*I_i - 1))`。邻接区块只计算基础权重，不读取实际区块，也不递归应用整体性。
-- 相合性：generator 持有对称矩阵 `C_ij`；对基础权重为正的地形，`v_i = w_i + k_compat * Σ(w_j * C_ij)`，之后归一化并丢弃低于 `min_share` 的项。
-- 每个单元格在组成内按 `share_i * cell_weight_i(x, y)` 做确定性加权选择，再只调用胜出模块的 `generate` 取得变体。
-- 变体完全归模块所有；草地仍用花朵、草叶、石头等 4 个变体，河流内部也有 4 个水面变体。变体不参与整体性、相合性或区块组成。
-- 当前 `terrain-v1` 注册草地（id 0，可走，integrity 0.20）和河流（id 1，不可走，integrity 0.75，相合性 `C(草地, 河流)=0.90`）。河流使用低频 fBm 的 0.5 等值线；用线性插值保持等值线处的梯度，再由世界坐标梯度的倒数估计到河道的距离，形成约 6 格宽的连续河道。
-- tile 编码仍为 `terrain_id * 16 + variant`。`TerrainRegistry` 负责 `encode/decode`、变体范围校验、可走性和名称；`ChunkManager` 在加载、`put_chunk` 和生成时校验。
-- `terrain/appearance.py` 只保存与 Qt 无关的显示元数据。UI 按 `generator` 和 `terrain_id` 构建 pixmap，不认识任何地形规则。
+- **单一根与因果层。** 依赖图是 `SeedTree -> PlateField -> ElevationField -> ClimateField / HydrologyField`。`SeedTree` 由世界种子和 generator ID 构造；在字段图中只传给 `PlateField`，无限抖动 Voronoi 板块场是唯一拥有空间根熵/噪声的场，并按坐标懒惰求值。高程细节只用板块样本派生的键，气候和水文不接收种子或独立噪声。气候只依赖高程（温度、湿度、风，以及有效水分 source 和 retention 回调），水文只依赖高程和这两个回调。`WorldModel.sample` 组合出七个字段：elevation、slope、temperature、humidity、flow、wind_x、wind_y。
+- **六种地形模块。** `TerrainModule` 只声明 `spec` 并实现 `generate(ctx, x, y)`；`TerrainSpec` 带 `id`、`key`、`name`、`walkable`、`variants`、`base_weight`、`integrity`、`local_integrity`、`habitat` 和 `compatibility`。当前模块是草地（0，可走）、河流（1，不可走）、湿地（2，可走）、小溪（3，可走）、江（4，不可走）、海洋（5，不可走）；四个水系统地形共享 `WaterSystemTerrain`。所有地形都有 4 个变体。
+- **逐格选择。** 每个格按字段生境带得到候选和 claim：`base_weight * membership * (1 + integrity * overall_support) * (1 + local_integrity * local_support)`。`overall_support` 从周围 8 个区块的固定 5×5 字段采样点计算，`local_support` 从周围 8 格的字段计算；两者只调用纯字段函数，从不读取已生成区块。候选对按相合性做共享/排他仲裁：强度取两个方向的较小值；排他对比较 claim，共享对用根派生 hash 在按 claim 偏置后的概率中选择；所有配对胜场最多者胜，平局比较 claim 和地形 id。hash 只依赖根种子、格坐标和无序地形对，因此结果与候选顺序、区块划分和生成顺序无关。
+- **没有区块组成。** 生成器不再计算区块基础权重、整体性、相合性组成或 `min_share`，也不按“区块出现概率”分配地形；区块只是 16×16 个逐格结果的存储单位。旧 `terrain-v1` 与新生成器不兼容。
+- **tile 与注册表。** tile 编码是 `terrain_id * 16 + variant`。`TerrainRegistry` 负责 `encode/decode`、变体范围校验、可走性和名称；`ChunkManager` 在加载、`put_chunk` 和生成时校验。
+- **显示。** `terrain/display/appearance.py` 只保存与 Qt 无关的样式、四色调色板和 `walk_animation_scale`；UI 按 `generator` 和 `terrain_id` 构建 pixmap，不认识地形规则。湿地和小溪的客户端行走动画倍率为 1.8，只影响动画，服务端移动不变。
+- **工具。** `python -m adventure.terrain.tools.preview` 输出只读 ASCII 预览；`python -m adventure.terrain.tools.migrate_worlds` 将 `terrain-v1` 世界备份为 `.terrain-v1.bak`、清空区块、改用 `terrain-v2` 并把角色重新放到可走格。运行时只注册 `terrain-v2`；`empty-v1`、`terrain-v1` 和未知 generator 都直接报错，`terrain-v1` 存档需要显式迁移。
 
 ## 进程管理者
 
@@ -95,7 +94,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳。
 - 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。
 - 运行时不为旧格式（`player`/`companion`）提供读取或迁移分支，也不扫描 `saves/adventure.json`；旧数据需要先单独转换。
-- 当前只注册 `terrain-v1`；未知 generator、`empty-v1`、超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容。
+- 当前只注册 `terrain-v2`；未知 generator、`empty-v1`、`terrain-v1`（需先用迁移工具转换）和超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容。
 
 ## 插件侧
 
@@ -112,7 +111,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 |---|---|
 | [`actors.py`](actors.py) | `Actor`、`ActorManager`、`BlockedBy`、`MoveOutcome`、`SpawnOutcome` |
 | [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
-| [`terrain/`](terrain/) | `ChunkGenerator`、模块接口/注册表、草地与河流、外观元数据 |
+| [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、六种地形模块、逐格选择/仲裁、外观元数据、预览与迁移工具 |
 | [`world.py`](world.py) | `World`、format 5、通用命令、view/observe 快照 |
 | [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |

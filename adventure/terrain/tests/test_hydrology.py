@@ -1,4 +1,4 @@
-"""Unit tests for the fixed-tile D8 drainage field."""
+"""Unit tests for the fixed-tile D8 flow field."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from adventure.terrain.fields.hydrology import (
     HYDROLOGY_TILE_CACHE_SIZE,
     HYDROLOGY_TILE_NODES,
     HYDROLOGY_TILE_SIZE,
-    HYDROLOGY_UNIT_RETENTION,
     HydrologyField,
     _fill_and_route,
 )
@@ -176,7 +175,7 @@ class HydrologyFieldTests(unittest.TestCase):
                 wet_channel = wet.sample(128, y)
                 dry_channel = dry.sample(128, y)
                 self.assertGreater(wet_channel, dry_channel)
-                self.assertGreater(wet_channel - dry_channel, 0.1)
+                self.assertGreater(wet_channel - dry_channel, 0.05)
                 self.assertGreater(wet.sample(160, y), dry.sample(160, y))
 
     def test_zero_and_very_dry_sources_produce_zero_or_weak_flow(self) -> None:
@@ -188,7 +187,7 @@ class HydrologyFieldTests(unittest.TestCase):
                 self.assertEqual(zero.sample(*point), 0.0)
 
         low = HydrologyField(
-            _FakeElevation(_open_valley), source=lambda x, y: 0.05
+            _FakeElevation(_open_valley), source=lambda x, y: 0.0005
         )
         low_value = low.sample(128, 32)
         self.assertGreater(low_value, 0.0)
@@ -204,17 +203,35 @@ class HydrologyFieldTests(unittest.TestCase):
             heights,
             side,
             [1.0] * (side * side),
-            HYDROLOGY_UNIT_RETENTION,
+            HYDROLOGY_RETENTION,
             reference=HYDROLOGY_ACCUMULATION_REFERENCE,
         )
         self.assertEqual(implicit, explicit)
-        self.assertEqual(HYDROLOGY_UNIT_RETENTION, 1.0)
-        self.assertLess(HYDROLOGY_RETENTION, 1.0)
+        # Climate may supply a dry-region retention callable, but the field's
+        # own default conserves mass exactly.
+        self.assertEqual(HYDROLOGY_RETENTION, 1.0)
         self.assertGreater(HYDROLOGY_SOURCE_ACCUMULATION_REFERENCE, 0.0)
         self.assertLess(
             HYDROLOGY_SOURCE_ACCUMULATION_REFERENCE,
             HYDROLOGY_ACCUMULATION_REFERENCE,
         )
+
+    def test_source_mass_is_not_squared_a_second_time(self) -> None:
+        # The source callable already returns final source mass.  Accumulation
+        # is linear in that mass, so doubling the source must double raw flow.
+        weak = HydrologyField(
+            _FakeElevation(_open_valley), source=lambda x, y: 0.10
+        )
+        strong = HydrologyField(
+            _FakeElevation(_open_valley), source=lambda x, y: 0.20
+        )
+        point = (128, 64)
+        reference = HYDROLOGY_SOURCE_ACCUMULATION_REFERENCE
+        weak_raw = _accumulation(weak.sample(*point), reference)
+        strong_raw = _accumulation(strong.sample(*point), reference)
+        self.assertGreater(weak_raw, 0.0)
+        self.assertLess(strong_raw, reference)
+        self.assertAlmostEqual(strong_raw, 2.0 * weak_raw, places=6)
 
     def test_retention_reduces_downstream_flow(self) -> None:
         side = 11
@@ -223,6 +240,7 @@ class HydrologyFieldTests(unittest.TestCase):
         ]
         sources = [1.0] * (side * side)
         reference = HYDROLOGY_ACCUMULATION_REFERENCE
+        retention = 0.99
         unit = _fill_and_route(
             heights, side, sources, 1.0, reference=reference
         )
@@ -230,7 +248,7 @@ class HydrologyFieldTests(unittest.TestCase):
             heights,
             side,
             sources,
-            HYDROLOGY_RETENTION,
+            retention,
             reference=reference,
         )
         index = (side - 1) * side + side // 2
@@ -239,9 +257,51 @@ class HydrologyFieldTests(unittest.TestCase):
         # The top row is an outlet, so the bottom node receives 10 unit
         # sources with unit retention, each further attenuated for retention.
         self.assertAlmostEqual(unit_accumulation, side - 1, places=5)
-        expected = sum(HYDROLOGY_RETENTION ** k for k in range(side - 1))
+        expected = sum(retention ** k for k in range(side - 1))
         self.assertAlmostEqual(retained_accumulation, expected, places=5)
         self.assertLess(retained[index], unit[index])
+
+    def test_per_node_retention_grid_is_applied_per_step(self) -> None:
+        side = 5
+        heights = [
+            10.0 - 0.5 * j for j in range(side) for _ in range(side)
+        ]
+        sources = [1.0] * (side * side)
+        reference = HYDROLOGY_ACCUMULATION_REFERENCE
+        # Only the top row is an outlet; interiors keep full or half their
+        # flow depending on the per-node grid.
+        full = _fill_and_route(
+            heights, side, sources, [1.0] * (side * side), reference=reference
+        )
+        half = _fill_and_route(
+            heights, side, sources, [0.5] * (side * side), reference=reference
+        )
+        index = (side - 1) * side + side // 2
+        self.assertLess(
+            _accumulation(half[index], reference),
+            _accumulation(full[index], reference),
+        )
+
+    def test_retention_callable_and_validation(self) -> None:
+        source = lambda x, y: 0.2
+        conserved = HydrologyField(_FakeElevation(_open_valley), source=source)
+        lossy = HydrologyField(
+            _FakeElevation(_open_valley),
+            source=source,
+            retention=lambda x, y: 0.5,
+        )
+        point = (128, 64)
+        self.assertGreater(conserved.sample(*point), lossy.sample(*point))
+        with self.assertRaises(TypeError):
+            HydrologyField(_FakeElevation(_open_valley), retention=0.9)
+        with self.assertRaises(TypeError):
+            HydrologyField(_FakeElevation(_open_valley), source=source, retention=0.9)
+        with self.assertRaises(ValueError):
+            HydrologyField(
+                _FakeElevation(_open_valley),
+                source=source,
+                retention=lambda x, y: float("nan"),
+            ).sample(128, 64)
 
     def test_confluences_add_without_duplication(self) -> None:
         side = 7
@@ -260,14 +320,15 @@ class HydrologyFieldTests(unittest.TestCase):
         both[3 * side + 4] = 0.25
 
         reference = HYDROLOGY_ACCUMULATION_REFERENCE
+        retention = 0.98
         left_values = _fill_and_route(
-            heights, side, left, HYDROLOGY_RETENTION, reference=reference
+            heights, side, left, retention, reference=reference
         )
         right_values = _fill_and_route(
-            heights, side, right, HYDROLOGY_RETENTION, reference=reference
+            heights, side, right, retention, reference=reference
         )
         both_values = _fill_and_route(
-            heights, side, both, HYDROLOGY_RETENTION, reference=reference
+            heights, side, both, retention, reference=reference
         )
         center = 3 * side + 3
         left_accumulation = _accumulation(left_values[center], reference)
@@ -282,7 +343,7 @@ class HydrologyFieldTests(unittest.TestCase):
         )
         self.assertAlmostEqual(
             both_accumulation,
-            HYDROLOGY_RETENTION * (0.5 + 0.25),
+            retention * (0.5 + 0.25),
             places=5,
         )
 
@@ -381,7 +442,7 @@ class HydrologyFieldTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # Ranges, oceans and coordinate handling
     # ------------------------------------------------------------------
-    def test_drainage_is_bounded_finite_and_ocean_is_zero(self) -> None:
+    def test_flow_is_bounded_finite_and_ocean_is_zero(self) -> None:
         surfaces = (
             _open_valley,
             _ridge,

@@ -11,16 +11,21 @@ coordinates, the elevation source and the source callable.
 
 Source model
 ------------
-``HydrologyField(elevation, source=None)``:
+``HydrologyField(elevation, source=None, retention=None)``:
 
 * With no ``source`` callable, the legacy unit source is used: 1.0 source mass
-  per land node and retention ``HYDROLOGY_UNIT_RETENTION = 1.0``, preserving the
-  earlier accumulation field.
-* With a source callable (``source(x, y) -> strength`` in ``0..1``), a land
-  node's mass is ``strength ** HYDROLOGY_SOURCE_EXPONENT`` (currently square),
-  a monotone function of humidity-like strength, and downstream steps retain
-  ``HYDROLOGY_RETENTION`` of the flow.  Below-sea-level nodes are outlets and
-  always contribute/receive zero output.
+  per land node and full downstream retention, preserving the earlier
+  accumulation field.
+* With a source callable (``source(x, y) -> mass`` in ``0..1``), a land node's
+  mass is used directly.  The source callable is expected to return the final
+  effective-moisture mass; this field does not square it a second time.
+* ``retention`` may be a second callable (``retention(x, y) -> fraction`` in
+  ``0..1``) applied to each node before its flow enters the single downstream
+  receiver.  When omitted, downstream flow is fully conserved.  The climate
+  layer supplies a humidity-dependent retention so wet regions conserve mass
+  while drier regions lose a small fraction per D8 step.
+* Below-sea-level nodes are outlets and always contribute/receive zero output;
+  neither callable is invoked for them.
 
 D8 has exactly one receiver per node, so water is never copied to multiple
 downstream cells.  At a confluence the upstream contributions simply add at the
@@ -113,12 +118,10 @@ HYDROLOGY_ACCUMULATION_REFERENCE = 4096.0
 HYDROLOGY_SOURCE_ACCUMULATION_REFERENCE = 1024.0
 #: Small fill increment that gives filled flats a deterministic descent.
 HYDROLOGY_DEPRESSION_EPSILON = 1e-6
-#: Exponent mapping a humidity-like source strength in 0..1 to source mass.
-HYDROLOGY_SOURCE_EXPONENT = 2.0
-#: Downstream retention per D8 step when a source callable is supplied.
-HYDROLOGY_RETENTION = 0.99
-#: Retention for the legacy unit source, keeping the old unit accumulation.
-HYDROLOGY_UNIT_RETENTION = 1.0
+#: Downstream retention used when no climate retention callable is supplied.
+#: One means mass-conserving accumulation.  A universal loss factor is not
+#: assumed; the climate layer supplies the optional dry-region loss instead.
+HYDROLOGY_RETENTION = 1.0
 
 _NEIGHBORS = (
     (1, 0, 1.0),
@@ -144,7 +147,7 @@ def _fill_and_route(
     heights: list[float],
     side: int,
     source_masses: list[float] | None = None,
-    retention: float = 1.0,
+    retention: float | list[float] | tuple[float, ...] = 1.0,
     *,
     reference: float = HYDROLOGY_ACCUMULATION_REFERENCE,
 ) -> list[float]:
@@ -153,10 +156,12 @@ def _fill_and_route(
     ``heights`` is a row-major ``side x side`` grid of elevation values.
     ``source_masses`` is an optional parallel grid of per-node source strength
     in ``0..1``; when omitted every land node has unit source and every
-    below-sea-level node has zero source.  ``retention`` is the fraction of a
-    node's flow that reaches its single downstream receiver per D8 step.
-    ``reference`` is the flow value mapped to 1 by the log1p normalisation.
-    The return value is a parallel list of flow values in ``0..1``.
+    below-sea-level node has zero source.  ``retention`` is either one scalar
+    fraction applied at every node or a parallel grid of per-node fractions; it
+    is the fraction of a node's flow that reaches its single downstream
+    receiver per D8 step.  ``reference`` is the flow value mapped to 1 by the
+    log1p normalisation.  The return value is a parallel list of flow values in
+    ``0..1``.
     """
     count = side * side
     filled = list(heights)
@@ -252,10 +257,31 @@ def _fill_and_route(
     # node's receiver was popped earlier at a strictly lower filled height.
     # Each node has one receiver, so flow is never duplicated; branches add
     # their own already-attenuated flow at the receiving node.
+    if isinstance(retention, (int, float)) and not isinstance(retention, bool):
+        retention_value = float(retention)
+        if not math.isfinite(retention_value) or not 0.0 <= retention_value <= 1.0:
+            raise ValueError("retention must be finite and between 0 and 1")
+        retention_grid = None
+    else:
+        retention_grid = list(retention)
+        if len(retention_grid) != count:
+            raise ValueError("retention grid must match the height grid")
+        for value in retention_grid:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("retention values must be numbers")
+            if not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
+                raise ValueError("retention must be finite and between 0 and 1")
+        retention_value = 0.0
+
     for index in reversed(flood_order):
         receiver = receivers[index]
         if receiver >= 0:
-            flow[receiver] += retention * flow[index]
+            fraction = (
+                retention_value
+                if retention_grid is None
+                else float(retention_grid[index])
+            )
+            flow[receiver] += fraction * flow[index]
 
     log_reference = math.log1p(reference)
     values = [0.0] * count
@@ -344,23 +370,23 @@ class HydrologyField:
 
     __slots__ = ("_height", "_source", "_retention", "_tiles")
 
-    def __init__(self, elevation, source=None) -> None:
+    def __init__(self, elevation, source=None, retention=None) -> None:
         sample = getattr(elevation, "sample", None)
         if not callable(sample):
             raise TypeError("elevation must provide sample(x, y)")
         if source is not None and not callable(source):
             raise TypeError("source must be callable or None")
+        if retention is not None and not callable(retention):
+            raise TypeError("retention must be callable or None")
+        if retention is not None and source is None:
+            raise ValueError("retention requires a source callable")
         fast_height = getattr(elevation, "elevation", None)
         if callable(fast_height):
             self._height = fast_height
         else:
             self._height = lambda x, y: float(sample(x, y).elevation)
         self._source = source
-        self._retention = (
-            HYDROLOGY_UNIT_RETENTION
-            if source is None
-            else HYDROLOGY_RETENTION
-        )
+        self._retention = retention
         self._tiles: dict[tuple[int, int], tuple[float, ...]] = {}
 
     def _build_tile(self, tile_x: int, tile_y: int) -> tuple[float, ...]:
@@ -382,7 +408,10 @@ class HydrologyField:
             return tuple(_fill_and_route(heights, side))
 
         source_masses = [0.0] * (side * side)
-        exponent = HYDROLOGY_SOURCE_EXPONENT
+        retention_callback = self._retention
+        retention_grid = (
+            [0.0] * (side * side) if retention_callback is not None else None
+        )
         for j in range(side):
             y = first_y + j * spacing
             row = j * side
@@ -395,19 +424,24 @@ class HydrologyField:
                     continue
                 strength = float(source(x, y))
                 if not math.isfinite(strength):
-                    raise ValueError("source must return a finite strength")
+                    raise ValueError("source must return a finite mass")
                 if strength <= 0.0:
                     source_masses[index] = 0.0
                 elif strength >= 1.0:
                     source_masses[index] = 1.0
                 else:
-                    source_masses[index] = strength ** exponent
+                    source_masses[index] = strength
+                if retention_grid is not None:
+                    fraction = float(retention_callback(x, y))
+                    if not math.isfinite(fraction):
+                        raise ValueError("retention must return a finite fraction")
+                    retention_grid[index] = _clamp01(fraction)
         return tuple(
             _fill_and_route(
                 heights,
                 side,
                 source_masses,
-                self._retention,
+                retention_grid if retention_grid is not None else HYDROLOGY_RETENTION,
                 reference=HYDROLOGY_SOURCE_ACCUMULATION_REFERENCE,
             )
         )
@@ -425,7 +459,7 @@ class HydrologyField:
         return values
 
     def sample(self, x: int | float, y: int | float) -> float:
-        """Return drainage in ``0..1`` at one world coordinate."""
+        """Return flow in ``0..1`` at one world coordinate."""
         x = _validate_coordinate(x, "x")
         y = _validate_coordinate(y, "y")
         x_samples = _axis_blend(x)
@@ -450,11 +484,9 @@ __all__ = [
     "HYDROLOGY_NODE_SPACING",
     "HYDROLOGY_RETENTION",
     "HYDROLOGY_SOURCE_ACCUMULATION_REFERENCE",
-    "HYDROLOGY_SOURCE_EXPONENT",
     "HYDROLOGY_TILE_ANCHOR",
     "HYDROLOGY_TILE_CACHE_SIZE",
     "HYDROLOGY_TILE_NODES",
     "HYDROLOGY_TILE_SIZE",
-    "HYDROLOGY_UNIT_RETENTION",
     "HydrologyField",
 ]

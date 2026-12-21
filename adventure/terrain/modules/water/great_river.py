@@ -17,9 +17,9 @@ class GreatRiverTerrain(WaterSystemTerrain):
     integrity = 0.75
     local_integrity = 0.75
     habitat = (
-        FieldBand("elevation", 0.0, 0.30, softness=0.0),
-        FieldBand("slope", 0.0, 0.20, softness=0.0),
-        FieldBand("flow", 0.44, 1.0, softness=0.0),
+        FieldBand("elevation", 0.0, 0.85, softness=0.0),
+        FieldBand("slope", 0.0, 0.70, softness=0.0),
+        FieldBand("flow", 0.55, 1.0, softness=0.0),
     )
     compatibility = {
         "river": COMPATIBILITY_LOW,

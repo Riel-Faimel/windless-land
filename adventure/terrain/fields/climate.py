@@ -100,6 +100,27 @@ HUMIDITY_DRY_FALLBACK = 0.05
 #: Humidity of ocean cells (the moisture source).
 OCEAN_HUMIDITY = 1.0
 
+# ---------------------------------------------------------------------------
+# Hydrology source constants
+# ---------------------------------------------------------------------------
+
+#: Fraction of temperature subtracted from squared humidity when deriving the
+#: effective-moisture source strength.  The report in ``LITERATURE.md`` gives a
+#: physically motivated range of roughly 0.3-0.6; this value was calibrated so
+#: that the source mass stays close to the earlier H**4 distribution once the
+#: hydrology field stops squaring the callable's result.
+SOURCE_TEMPERATURE_LOSS = 0.30
+#: Maximum fractional transmission loss per D8 step in completely dry air.
+#: Wet regions retain all flow (the literature's default), while progressively
+#: drier regions lose a climate-dependent fraction of it downstream.
+FLOW_RETENTION_DRY_LOSS = 0.05
+#: World-aligned lattice used only for the hydrology source/retention inputs.
+#: Humidity itself stays on its finer 8-cell lattice for terrain habitat
+#: sampling; the D8 tiles cover hundreds of cells and only need the smooth
+#: moisture supply, so a 16-cell source lattice cuts cold-tile tracing cost
+#: substantially without changing the broad climate pattern.
+SOURCE_LATTICE_STEP = 16.0
+
 
 class ElevationSample(Protocol):
     """The two elevation-derived values climate needs from one sample."""
@@ -234,7 +255,12 @@ def _lattice_position(
 class ClimateField:
     """Deterministic temperature, wind, and humidity over an elevation field."""
 
-    __slots__ = ("_elevation", "_humidity_lattice", "_wind_lattice")
+    __slots__ = (
+        "_elevation",
+        "_humidity_lattice",
+        "_source_lattice",
+        "_wind_lattice",
+    )
 
     def __init__(self, elevation: ElevationSource) -> None:
         if not callable(getattr(elevation, "sample", None)):
@@ -243,6 +269,7 @@ class ClimateField:
             )
         self._elevation: ElevationSource = elevation
         self._humidity_lattice: dict[tuple[int, int], float] = {}
+        self._source_lattice: dict[tuple[int, int], tuple[float, float]] = {}
         self._wind_lattice: dict[tuple[int, int], tuple[float, float] | None] = {}
 
     def sample(self, x: float, y: float) -> ClimateSample:
@@ -274,6 +301,81 @@ class ClimateField:
         x = _normalize_coordinate(x, "x")
         y = _normalize_coordinate(y, "y")
         return self._humidity(x, y, self._height(x, y))
+
+    def source_strength(self, x: float, y: float) -> float:
+        """Return the effective-moisture source mass for hydrology.
+
+        The value is ``clamp(H**2 - k*T, 0, 1)`` using the humidity and
+        temperature at the same point.  Temperature already includes the
+        elevation lapse, so no extra elevation term is applied.  This is a
+        directional effective-moisture proxy, not a calibrated runoff model.
+        """
+        return self._source_values(x, y)[0]
+
+    def flow_retention(self, x: float, y: float) -> float:
+        """Return climate-dependent transmission per D8 step.
+
+        Wet air (and therefore most humid regions) conserves flow exactly;
+        drier regions lose a small fraction per step.  The report in
+        ``LITERATURE.md`` warns against a universal constant loss, so this
+        deliberately vanishes as humidity approaches one.
+        """
+        return self._source_values(x, y)[1]
+
+    def hydrology_source(self, x: float, y: float) -> float:
+        """Return the source mass on the coarse hydrology input lattice."""
+        return self._source_lattice_value(x, y)[0]
+
+    def hydrology_retention(self, x: float, y: float) -> float:
+        """Return retention on the coarse hydrology input lattice."""
+        return self._source_lattice_value(x, y)[1]
+
+    def _source_values(self, x: float, y: float) -> tuple[float, float]:
+        x = _normalize_coordinate(x, "x")
+        y = _normalize_coordinate(y, "y")
+        elevation = self._height(x, y)
+        humidity = self._humidity(x, y, elevation)
+        temperature = _clamp01(
+            _latitude_temperature(y) - _temperature_lapse(elevation)
+        )
+        source = _clamp01(
+            humidity * humidity - SOURCE_TEMPERATURE_LOSS * temperature
+        )
+        retention = _clamp01(
+            1.0 - FLOW_RETENTION_DRY_LOSS * (1.0 - humidity)
+        )
+        return source, retention
+
+    def _source_node(self, index_x: int, index_y: int) -> tuple[float, float]:
+        """Memoised source/retention pair at one coarse lattice node."""
+        key = (index_x, index_y)
+        cached = self._source_lattice.get(key)
+        if cached is not None:
+            return cached
+        value = self._source_values(
+            index_x * SOURCE_LATTICE_STEP, index_y * SOURCE_LATTICE_STEP
+        )
+        self._source_lattice[key] = value
+        return value
+
+    def _source_lattice_value(self, x: float, y: float) -> tuple[float, float]:
+        index_x, fraction_x = _lattice_position(x, SOURCE_LATTICE_STEP)
+        index_y, fraction_y = _lattice_position(y, SOURCE_LATTICE_STEP)
+        s00, r00 = self._source_node(index_x, index_y)
+        s10, r10 = self._source_node(index_x + 1, index_y)
+        s01, r01 = self._source_node(index_x, index_y + 1)
+        s11, r11 = self._source_node(index_x + 1, index_y + 1)
+        lower_source = s00 + (s10 - s00) * fraction_x
+        upper_source = s01 + (s11 - s01) * fraction_x
+        lower_retention = r00 + (r10 - r00) * fraction_x
+        upper_retention = r01 + (r11 - r01) * fraction_x
+        return (
+            _clamp01(lower_source + (upper_source - lower_source) * fraction_y),
+            _clamp01(
+                lower_retention
+                + (upper_retention - lower_retention) * fraction_y
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Wind
@@ -422,6 +524,7 @@ __all__ = [
     "ClimateSample",
     "ElevationSample",
     "ElevationSource",
+    "FLOW_RETENTION_DRY_LOSS",
     "HUMIDITY_DRY_FALLBACK",
     "HUMIDITY_DISTANCE_DECAY",
     "HUMIDITY_LATTICE_STEP",
@@ -434,6 +537,8 @@ __all__ = [
     "OCEAN_HUMIDITY",
     "POLAR_FLOOR_TEMPERATURE",
     "POLAR_START",
+    "SOURCE_LATTICE_STEP",
+    "SOURCE_TEMPERATURE_LOSS",
     "TROPICAL_HALF_WIDTH",
     "TROPICAL_TEMPERATURE",
     "WIND_BLOCKING_STRENGTH",

@@ -17,9 +17,9 @@ class RiverTerrain(WaterSystemTerrain):
     integrity = 0.75
     local_integrity = 0.75
     habitat = (
-        FieldBand("elevation", 0.02, 0.70, softness=0.0),
-        FieldBand("slope", 0.0, 0.30, softness=0.0),
-        FieldBand("flow", 0.38, 0.70, softness=0.0),
+        FieldBand("elevation", 0.02, 0.85, softness=0.0),
+        FieldBand("slope", 0.0, 0.55, softness=0.0),
+        FieldBand("flow", 0.40, 0.55, softness=0.0),
     )
     compatibility = {
         "wetland": COMPATIBILITY_MEDIUM,

@@ -11,12 +11,14 @@ from dataclasses import FrozenInstanceError, dataclass
 from adventure.terrain.fields.climate import (
     ClimateField,
     ClimateSample,
+    FLOW_RETENTION_DRY_LOSS,
     HUMIDITY_DRY_FALLBACK,
     LAPSE_MAX,
     LAPSE_SCALE,
     OCEAN_HUMIDITY,
     POLAR_FLOOR_TEMPERATURE,
     POLAR_START,
+    SOURCE_TEMPERATURE_LOSS,
     TROPICAL_HALF_WIDTH,
     TROPICAL_TEMPERATURE,
     WIND_BLOCKING_STRENGTH,
@@ -321,6 +323,93 @@ class ClimateFieldTests(unittest.TestCase):
             first.wind_y,
         ):
             self.assertTrue(math.isfinite(value))
+
+    def test_source_strength_uses_humidity_and_temperature(self) -> None:
+        field = ClimateField(_coastal_ramp(0.00025, 0.1))
+        for x, y in ((200, 0), (400, 0), (900, 0), (400, 2500)):
+            with self.subTest(x=x, y=y):
+                sample = field.sample(x, y)
+                expected = sample.humidity ** 2 - (
+                    SOURCE_TEMPERATURE_LOSS * sample.temperature
+                )
+                expected = min(1.0, max(0.0, expected))
+                self.assertAlmostEqual(
+                    field.source_strength(x, y), expected, places=12
+                )
+
+        # At equal humidity, colder (higher-latitude) air leaves more effective
+        # moisture for runoff because evaporative demand is lower.
+        warm = field.sample(400, 0)
+        cold = field.sample(400, 2500)
+        self.assertAlmostEqual(warm.humidity, cold.humidity, places=12)
+        self.assertLess(cold.temperature, warm.temperature)
+        self.assertGreater(
+            field.source_strength(400, 2500), field.source_strength(400, 0)
+        )
+
+    def test_hydrology_source_lattice_interpolates_exact_nodes(self) -> None:
+        field = ClimateField(_coastal_ramp(0.00025, 0.1))
+        # At lattice nodes the hydrology inputs equal the direct climate
+        # fields, so the coarse lattice is only an interpolation shortcut.
+        for x, y in ((0, 0), (16, 16), (-32, 48), (400, 0)):
+            with self.subTest(x=x, y=y):
+                self.assertAlmostEqual(
+                    field.hydrology_source(x, y),
+                    field.source_strength(x, y),
+                    places=12,
+                )
+                self.assertAlmostEqual(
+                    field.hydrology_retention(x, y),
+                    field.flow_retention(x, y),
+                    places=12,
+                )
+
+        # Between nodes it is bounded by the four surrounding node values.
+        x, y = 200, 8
+        value = field.hydrology_source(x, y)
+        corners = [
+            field.source_strength(192, 0),
+            field.source_strength(208, 0),
+            field.source_strength(192, 16),
+            field.source_strength(208, 16),
+        ]
+        self.assertGreaterEqual(value, min(corners) - 1e-12)
+        self.assertLessEqual(value, max(corners) + 1e-12)
+
+        # A fresh field with an unrelated sample order agrees exactly.
+        values = [
+            (field.hydrology_source(px, py), field.hydrology_retention(px, py))
+            for px, py in ((200, 8), (399, 7), (-17, 260), (640, -32))
+        ]
+        fresh = ClimateField(_coastal_ramp(0.00025, 0.1))
+        for px, py in ((900, 400), (-60, -60)):
+            fresh.hydrology_source(px, py)
+        self.assertEqual(
+            values,
+            [
+                (fresh.hydrology_source(px, py), fresh.hydrology_retention(px, py))
+                for px, py in ((200, 8), (399, 7), (-17, 260), (640, -32))
+            ],
+        )
+
+    def test_flow_retention_conserves_wet_regions_and_loses_in_dry_air(self) -> None:
+        field = ClimateField(_coastal_ramp(0.00025, 0.1))
+        wet_humidity = field.sample(100, 0).humidity
+        dry_humidity = field.sample(2200, 0).humidity
+        self.assertGreater(wet_humidity, dry_humidity)
+        wet_retention = field.flow_retention(100, 0)
+        dry_retention = field.flow_retention(2200, 0)
+        self.assertGreater(wet_retention, dry_retention)
+        self.assertAlmostEqual(
+            wet_retention,
+            1.0 - FLOW_RETENTION_DRY_LOSS * (1.0 - wet_humidity),
+            places=12,
+        )
+        self.assertGreaterEqual(wet_retention, 1.0 - FLOW_RETENTION_DRY_LOSS)
+        self.assertLessEqual(wet_retention, 1.0)
+
+        fully_wet = ClimateField(_flat(-1.0, 0.0))
+        self.assertAlmostEqual(fully_wet.flow_retention(0, 0), 1.0, places=12)
 
     def test_climate_has_no_random_or_chunk_dependencies(self) -> None:
         module = importlib.import_module("adventure.terrain.fields.climate")
