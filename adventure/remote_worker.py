@@ -42,6 +42,15 @@ class MoveEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class CommandEvent:
+    """Result of one generic (non-movement) background actor command."""
+
+    request_id: int
+    payload: dict[str, Any] | None
+    error: BaseException | None
+
+
+@dataclass(frozen=True, slots=True)
 class _ViewJob:
     cols: int
     rows: int
@@ -53,6 +62,12 @@ class _MoveJob:
     dx: int
     dy: int
     steps: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandJob:
+    request_id: int
+    command: dict[str, Any]
 
 
 _STOP = object()
@@ -110,6 +125,10 @@ class RemoteConnection:
         # idempotent per move direction/count, and the worker returns the id in
         # its local event so the UI can reconcile its prediction.
         del request_id
+        return self.command({"action": "move", "dx": dx, "dy": dy, "steps": steps})
+
+    def command(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Send any generic actor command (interact, inventory, inventory_move…)."""
         info = self.info
         return _request_json(
             info.base_url,
@@ -118,13 +137,13 @@ class RemoteConnection:
             f"/api/actors/{quote(info.actor_id, safe='')}/commands",
             token=info.controller_token,
             world_id=info.world_id,
-            body={"action": "move", "dx": dx, "dy": dy, "steps": steps},
+            body=dict(command),
             timeout=info.timeout,
         )
 
 
 class RemoteWorker:
-    """Single background thread executing queued view/move jobs in order."""
+    """Single background thread executing queued view, move and generic command jobs in order."""
 
     def __init__(
         self,
@@ -139,7 +158,7 @@ class RemoteWorker:
         self.connection = connection
         self._name = name
         self._jobs: queue.Queue[Any] = queue.Queue()
-        self._events: queue.Queue[ViewEvent | MoveEvent] = queue.Queue()
+        self._events: queue.Queue[ViewEvent | MoveEvent | CommandEvent] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
 
@@ -172,9 +191,17 @@ class RemoteWorker:
     ) -> None:
         self._jobs.put(_MoveJob(int(request_id), int(dx), int(dy), int(steps)))
 
-    def poll(self) -> list[ViewEvent | MoveEvent]:
+    def queue_command(self, request_id: int, command: dict[str, Any]) -> None:
+        """Queue any generic actor command; it stays ordered with views/moves."""
+        if not callable(getattr(self.connection, "command", None)):
+            raise TypeError("connection must provide command(command) for generic commands")
+        if not isinstance(command, dict):
+            raise TypeError("command must be a dict")
+        self._jobs.put(_CommandJob(int(request_id), dict(command)))
+
+    def poll(self) -> list[ViewEvent | MoveEvent | CommandEvent]:
         """Return all completed events without blocking the caller."""
-        events: list[ViewEvent | MoveEvent] = []
+        events: list[ViewEvent | MoveEvent | CommandEvent] = []
         while True:
             try:
                 events.append(self._events.get_nowait())
@@ -212,9 +239,17 @@ class RemoteWorker:
                     self._events.put(ViewEvent(job.cols, job.rows, None, error))
                 else:
                     self._events.put(ViewEvent(job.cols, job.rows, state, None))
+            elif isinstance(job, _CommandJob):
+                try:
+                    payload = self.connection.command(job.command)
+                except BaseException as error:  # noqa: BLE001 - delivered to the UI
+                    self._events.put(CommandEvent(job.request_id, None, error))
+                else:
+                    self._events.put(CommandEvent(job.request_id, payload, None))
 
 
 __all__ = [
+    "CommandEvent",
     "MoveEvent",
     "RemoteConnection",
     "RemoteWorker",

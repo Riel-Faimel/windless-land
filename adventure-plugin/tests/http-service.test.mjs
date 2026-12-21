@@ -15,7 +15,7 @@ function actor(actorId, kind, name, x, y) {
   return { actorId, kind, name, x, y, steps: 0, chunkX: 0, chunkY: 0, speech: null }
 }
 
-function sampleState(self = actor('ai-1', 'ai', 'DeepSeek', 1, 0)) {
+function sampleState(self = actor('ai-1', 'ai', 'DeepSeek', 1, 0), inventory = null) {
   const human = actor('human-1', 'human', 'Human', 0, 0)
   const actors = [human, self]
   return {
@@ -27,6 +27,7 @@ function sampleState(self = actor('ai-1', 'ai', 'DeepSeek', 1, 0)) {
     selfActorId: self.actorId,
     self,
     actors,
+    ...(inventory ? { inventory } : {}),
     radius: 2,
     area: {
       x0: self.x - 2,
@@ -119,8 +120,51 @@ async function writeSession(sessionFile, { port, apiVersion = 3 }) {
   }), 'utf8')
 }
 
+function canonicalInventory(source = {}) {
+  const copy = (slots, size) => (Array.isArray(slots)
+    ? Array.from({ length: size }, (_, index) => (slots[index] ? { ...slots[index] } : null))
+    : Array.from({ length: size }, () => null))
+  return { hotbar: copy(source.hotbar, 9), backpack: copy(source.backpack, 27) }
+}
+
+function addMockItem(inventory, item, count = 1) {
+  const next = canonicalInventory(inventory)
+  for (const key of ['hotbar', 'backpack']) {
+    const index = next[key].findIndex((stack) => stack === null)
+    if (index !== -1) {
+      next[key][index] = { item, count }
+      return next
+    }
+  }
+  return next
+}
+
+function moveMockStack(inventory, { from, fromIndex, to, toIndex }) {
+  const next = canonicalInventory(inventory)
+  const source = next[from]?.[fromIndex]
+  if (!source) return { moved: false, inventory: next }
+  const target = next[to]?.[toIndex]
+  if (!target) {
+    next[to][toIndex] = source
+    next[from][fromIndex] = null
+    return { moved: true, inventory: next }
+  }
+  if (target.item === source.item) {
+    target.count += source.count
+    next[from][fromIndex] = null
+    return { moved: true, inventory: next }
+  }
+  next[to][toIndex] = source
+  next[from][fromIndex] = target
+  return { moved: true, inventory: next }
+}
+
 function makeStatefulHandler() {
-  const state = { controllerValid: true, self: actor('ai-1', 'ai', 'DeepSeek', 1, 0) }
+  const state = {
+    controllerValid: true,
+    self: actor('ai-1', 'ai', 'DeepSeek', 1, 0),
+    inventory: canonicalInventory(),
+  }
   const handler = (request) => {
     const parsed = new URL(request.url, 'http://127.0.0.1')
     if (parsed.pathname === '/api/world') {
@@ -158,10 +202,10 @@ function makeStatefulHandler() {
       if (request.worldHeader && request.worldHeader !== WORLD_ID) {
         return { status: 409, body: { ok: false, error: { code: 'WORLD_MISMATCH', message: 'wrong world' } } }
       }
-      return { body: { ok: true, state: sampleState(state.self) } }
+      return { body: { ok: true, state: sampleState(state.self, state.inventory) } }
     }
     if (parsed.pathname === '/api/world/observe') {
-      return { body: { ok: true, changed: true, observation: sampleState(state.self) } }
+      return { body: { ok: true, changed: true, observation: sampleState(state.self, state.inventory) } }
     }
     if (parsed.pathname.startsWith('/api/actors/') && parsed.pathname.endsWith('/commands')) {
       if (!controller || !state.controllerValid) {
@@ -189,6 +233,50 @@ function makeStatefulHandler() {
       if (request.body.action === 'say') {
         state.self = { ...state.self, speech: request.body.text }
         return { body: { ok: true, actorId: 'ai-1', action: 'say', text: request.body.text } }
+      }
+      if (request.body.action === 'interact') {
+        state.inventory = addMockItem(state.inventory, 'flower_cluster', 1)
+        return {
+          body: {
+            ok: true,
+            actorId: 'ai-1',
+            action: 'interact',
+            result: {
+              collected: {
+                item: 'flower_cluster',
+                count: 1,
+                source: { kind: 'flower', x: state.self.x, y: state.self.y },
+              },
+            },
+            revision: 4,
+            inventory: state.inventory,
+          },
+        }
+      }
+      if (request.body.action === 'inventory') {
+        return {
+          body: {
+            ok: true,
+            actorId: 'ai-1',
+            action: 'inventory',
+            revision: 4,
+            inventory: state.inventory,
+          },
+        }
+      }
+      if (request.body.action === 'inventory_move') {
+        const outcome = moveMockStack(state.inventory, request.body)
+        state.inventory = outcome.inventory
+        return {
+          body: {
+            ok: true,
+            actorId: 'ai-1',
+            action: 'inventory_move',
+            result: { moved: outcome.moved },
+            revision: 5,
+            inventory: state.inventory,
+          },
+        }
       }
     }
     if (parsed.pathname === '/api/controllers/release') {
@@ -398,6 +486,74 @@ test('a closed game produces a connection error', async () => {
     const service = new AdventureHttpService({ sessionFile, timeoutMs: 2000 })
     await assert.rejects(() => service.worldInfo(), /Cannot reach the Adventure game/)
   } finally {
+    await work.cleanup()
+  }
+})
+
+test('adapter sends inventory commands and returns authoritative inventory', async () => {
+  const work = await makeCase()
+  let server
+  try {
+    const { handler, state } = makeStatefulHandler()
+    server = await startServer(handler)
+    const sessionFile = join(work.dir, 'session.json')
+    await writeSession(sessionFile, { port: server.port })
+    const service = new AdventureHttpService({ sessionFile })
+    await service.joinNew({ name: 'TestAI' })
+    const bound = bindAdventureService(service, { worldId: WORLD_ID, actorId: 'ai-1' })
+
+    const before = await bound.inventory()
+    assert.equal(before.inventory.hotbar.length, 9)
+    assert.equal(before.inventory.backpack.length, 27)
+
+    const harvested = await bound.interact()
+    assert.equal(harvested.result.collected.item, 'flower_cluster')
+    assert.equal(harvested.inventory.hotbar[0].item, 'flower_cluster')
+    assert.equal(harvested.state.inventory.hotbar[0].item, 'flower_cluster')
+
+    const moved = await bound.inventoryMove({
+      from: 'hotbar',
+      fromIndex: 0,
+      to: 'backpack',
+      toIndex: 0,
+    })
+    assert.equal(moved.result.moved, true)
+    assert.equal(moved.inventory.hotbar[0], null)
+    assert.equal(moved.inventory.backpack[0].item, 'flower_cluster')
+    assert.equal(state.inventory.backpack[0].item, 'flower_cluster')
+
+    const commandRequests = server.requests.filter(
+      (r) => r.url === '/api/actors/ai-1/commands',
+    )
+    assert.deepEqual(
+      commandRequests.map((r) => r.body.action),
+      ['inventory', 'interact', 'inventory_move'],
+    )
+    assert.deepEqual(commandRequests[2].body, {
+      action: 'inventory_move',
+      from: 'hotbar',
+      fromIndex: 0,
+      to: 'backpack',
+      toIndex: 0,
+    })
+    assert.ok(commandRequests.every((r) => r.authorization === `Bearer ${CONTROLLER_TOKEN}`))
+    assert.ok(commandRequests.every((r) => r.worldHeader === WORLD_ID))
+    const interactRequest = commandRequests[1]
+    assert.deepEqual(interactRequest.body, { action: 'interact' })
+    // interact refreshes the full view so the watcher baseline follows a harvest.
+    const viewRequests = server.requests.filter((r) => r.url.startsWith('/api/world/view?'))
+    assert.ok(viewRequests.length >= 1)
+    assert.match(viewRequests.at(-1).url, /center=ai-1/)
+
+    await assert.rejects(
+      () => service.inventory({ actorId: 'ai-1', expectedWorldId: 'another-world' }),
+      (error) => {
+        assert.equal(error.code, 'WORLD_MISMATCH')
+        return true
+      },
+    )
+  } finally {
+    if (server) await server.close()
     await work.cleanup()
   }
 })

@@ -9,6 +9,7 @@ are addressed by stable IDs; there is no special human or AI code path.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -27,6 +28,12 @@ from .actors import (
     normalize_actor_kind,
 )
 from .errors import SaveError, WorldError
+from .inventory import (
+    FLOWER_ITEM_ID,
+    FLOWER_REGROWTH_SECONDS,
+    ITEM_DEFINITIONS,
+    InventoryStore,
+)
 from .seeds import normalize_seed, random_seed
 from .terrain import (
     CHUNK_SIZE,
@@ -44,6 +51,25 @@ CLIENT_VIEW_MAX_WIDTH = 161
 CLIENT_VIEW_MAX_HEIGHT = 101
 _SAVE_REPLACE_ATTEMPTS = 5
 _SAVE_REPLACE_DELAY_SECONDS = 0.08
+
+#: Flowering grass: terrain grass (id 0) with variant 2. Picking a flower turns
+#: the tile into variant 1 (plain grass) and schedules the variant 2 regrowth.
+FLOWER_TERRAIN_ID = 0
+FLOWER_VARIANT = 2
+FLOWER_PICKED_VARIANT = 1
+#: Deterministic cells checked by ``interact``: the actor's own cell first, then
+#: the 8 neighbours. Within one cell a harvestable entity is tried before a flower.
+INTERACT_OFFSETS = (
+    (0, 0),
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (-1, 1),
+    (1, -1),
+    (-1, -1),
+)
 
 
 def _utc_now() -> str:
@@ -100,6 +126,9 @@ class World:
         generator_id: str | None = None,
         created_at: str | None = None,
         updated_at: str | None = None,
+        inventories: InventoryStore | None = None,
+        flower_regrowth: Mapping[tuple[int, int], float] | None = None,
+        flower_regrowth_seconds: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._revision_condition = threading.Condition(self._lock)
@@ -133,6 +162,44 @@ class World:
         self.updated_at = updated_at or self.created_at
         self.last_saved_at: float | None = None
         self.last_view_generated = 0
+        # Inventories and flower regrowth are optional top-level save keys, so
+        # old format-5 saves and newly spawned actors both start empty.
+        self._inventories = (
+            inventories if inventories is not None else InventoryStore()
+        )
+        seconds = (
+            FLOWER_REGROWTH_SECONDS
+            if flower_regrowth_seconds is None
+            else flower_regrowth_seconds
+        )
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float))
+            or not math.isfinite(float(seconds))
+            or float(seconds) <= 0
+        ):
+            raise ValueError("flower_regrowth_seconds must be a positive finite number")
+        #: Wall-clock seconds until a picked flower cluster grows back.
+        self.flower_regrowth_seconds = float(seconds)
+        self._flower_regrowth: dict[tuple[int, int], float] = {}
+        if flower_regrowth is not None:
+            for cell, when in flower_regrowth.items():
+                if (
+                    not isinstance(cell, tuple)
+                    or len(cell) != 2
+                    or any(
+                        isinstance(part, bool) or not isinstance(part, int)
+                        for part in cell
+                    )
+                ):
+                    raise ValueError(f"invalid flower regrowth cell {cell!r}")
+                if (
+                    isinstance(when, bool)
+                    or not isinstance(when, (int, float))
+                    or not math.isfinite(float(when))
+                ):
+                    raise ValueError(f"invalid flower regrowth time {when!r}")
+                self._flower_regrowth[cell] = float(when)
 
     # -------------------------------------------------------------- managers
 
@@ -257,6 +324,34 @@ class World:
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的角色无效: {error}") from error
 
+        # ``inventories`` and ``flower_regrowth`` are optional top-level keys:
+        # format-5 saves written before inventory support simply omit them.
+        try:
+            inventories = InventoryStore.from_payload(
+                payload.get("inventories"), actor_ids
+            )
+        except (TypeError, ValueError) as error:
+            raise SaveError(f"存档中的物品栏无效: {error}") from error
+        raw_regrowth = payload.get("flower_regrowth")
+        flower_regrowth: dict[tuple[int, int], float] = {}
+        if raw_regrowth is not None:
+            if not isinstance(raw_regrowth, dict):
+                raise SaveError("存档中的 flower_regrowth 必须是一个对象。")
+            for key, when in raw_regrowth.items():
+                try:
+                    cell = parse_chunk_key(key)
+                except (TypeError, ValueError) as error:
+                    raise SaveError(
+                        f"存档中的花丛再生位置 {key!r} 无效: {error}"
+                    ) from error
+                if (
+                    isinstance(when, bool)
+                    or not isinstance(when, (int, float))
+                    or not math.isfinite(float(when))
+                ):
+                    raise SaveError(f"存档中的花丛再生时间 {key!r} 无效: {when!r}")
+                flower_regrowth[cell] = float(when)
+
         updated_at = payload.get("updatedAt")
         world = cls(
             seed=seed,
@@ -268,6 +363,8 @@ class World:
             generator_id=generator.id,
             created_at=created_at,
             updated_at=updated_at if isinstance(updated_at, str) else None,
+            inventories=inventories,
+            flower_regrowth=flower_regrowth,
         )
         return world
 
@@ -357,6 +454,257 @@ class World:
             chunk, _ = self._ensure_chunk(cx, cy, save=True)
             return chunk.tile(x % CHUNK_SIZE, y % CHUNK_SIZE)
 
+    def _replace_tile_code(self, x: int, y: int, code: int) -> tuple[bool, int]:
+        """Replace one tile in its (possibly new) chunk.
+
+        Returns ``(changed, generated)``. The caller owns revision/save so a
+        multi-tile operation can persist once. Callers hold ``self._lock``.
+        """
+        self._generator.registry.validate_code(code)
+        cx, cy = x // CHUNK_SIZE, y // CHUNK_SIZE
+        chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
+        local_x, local_y = x % CHUNK_SIZE, y % CHUNK_SIZE
+        if chunk.tile(local_x, local_y) == code:
+            return False, int(created)
+        rows = [list(row) for row in chunk.tiles]
+        rows[local_y][local_x] = code
+        self._chunk_manager.put_chunk(
+            Chunk(cx, cy, tuple(tuple(row) for row in rows))
+        )
+        return True, int(created)
+
+    def set_tile_code(self, x: int, y: int, code: int) -> bool:
+        """Safely change one tile of a loaded (or lazily generated) chunk.
+
+        Validates the tile code, bumps revision and saves when the tile
+        changes, so later views/observations and the saved world see it.
+        """
+        with self._lock:
+            changed, generated = self._replace_tile_code(x, y, code)
+            if generated:
+                self._bump_revision(generated)
+            if changed:
+                self._bump_revision(1)
+            if changed or generated:
+                self.save()
+            return changed
+
+    # -------------------------------------------------------------- flower regrowth
+
+    def flower_regrowth_pending(self) -> dict[tuple[int, int], float]:
+        """Return ``{(x, y): regrows_at_epoch_seconds}`` for picked flowers."""
+        with self._lock:
+            return dict(self._flower_regrowth)
+
+    def tick_flower_regrowth(self, now: float | None = None) -> list[tuple[int, int]]:
+        """Restore picked flowers whose wall-clock regrowth time is due.
+
+        The shared server tick (merged separately) should call this with
+        ``time.time()``. This method never starts a thread of its own. A flower
+        regrows once ``now >= regrowsAt``; explicit *now* is accepted so tests
+        can check the exact boundary. Returns the cells restored to variant 2.
+        """
+        current = time.time() if now is None else now
+        if (
+            isinstance(current, bool)
+            or not isinstance(current, (int, float))
+            or not math.isfinite(float(current))
+        ):
+            raise ValueError("now must be a finite number")
+        with self._lock:
+            due = sorted(
+                (when, x, y)
+                for (x, y), when in self._flower_regrowth.items()
+                if when <= current
+            )
+            if not due:
+                return []
+            flower_code = self._generator.registry.encode(
+                FLOWER_TERRAIN_ID, FLOWER_VARIANT
+            )
+            picked_code = self._generator.registry.encode(
+                FLOWER_TERRAIN_ID, FLOWER_PICKED_VARIANT
+            )
+            regrown: list[tuple[int, int]] = []
+            generated = 0
+            for _when, x, y in due:
+                code = self.tile_code(x, y)
+                if code == picked_code:
+                    changed, created = self._replace_tile_code(x, y, flower_code)
+                    generated += created
+                    if changed:
+                        regrown.append((x, y))
+                # Any timer for a tile that is no longer picked grass is stale.
+                self._flower_regrowth.pop((x, y), None)
+            if generated:
+                self._bump_revision(generated)
+            if regrown:
+                self._bump_revision(1)
+            self.save()
+            return regrown
+
+    # -------------------------------------------------------------- inventory / harvesting
+
+    def inventory_snapshot(self, actor_id: str) -> dict[str, Any]:
+        """Return the actor's authoritative inventory (hotbar + backpack)."""
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            return self._inventories.snapshot(actor.actor_id)
+
+    def inventory_can_accept(self, actor_id: str, item: str, count: int = 1) -> bool:
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            return self._inventories.can_accept(actor.actor_id, item, count)
+
+    def add_inventory_item(
+        self, actor_id: str, item: str, count: int = 1
+    ) -> dict[str, Any]:
+        """Add items to an actor's inventory from server-side code.
+
+        Returns ``{"added", "leftover", "inventory"}``; revision/save change
+        only when at least one item was added. This is a helper for server
+        systems and tests; normal clients use the ``interact``/``inventory_move``
+        commands.
+        """
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            leftover = self._inventories.add_item(actor.actor_id, item, count)
+            added = count - leftover
+            if added > 0:
+                self._bump_revision(1)
+                self.save()
+            return {
+                "added": added,
+                "leftover": leftover,
+                "inventory": self._inventories.snapshot(actor.actor_id),
+            }
+
+    def harvest_entity_at(
+        self, actor_id: str, x: int, y: int
+    ) -> dict[str, Any] | None:
+        """Server hook: harvest an entity (e.g. a raspberry bush) at one cell.
+
+        Entity-module merge hook. The default implementation returns ``None``
+        because this branch has no world entities yet. The entity branch (or
+        the lead's integration) should implement it so that it:
+
+        * returns ``None`` when no harvestable entity is at ``(x, y)``;
+        * when there is one, checks ``self.inventory_can_accept(actor_id,
+          item)`` *before* removing anything, then removes the entity and
+          returns ``{"item": <item id>, "count": <int>, "source": {...}}``.
+          ``source`` is optional; ``kind`` defaults to ``"entity"`` and ``x``/
+          ``y`` are filled in by the caller.
+
+        ``interact`` calls this for every ``INTERACT_OFFSETS`` cell (the
+        actor's own cell first, then its 8 neighbours), before checking that
+        cell for a flowering grass tile, and adds the returned stack to the
+        actor's inventory. Keep this signature stable: ``interact`` depends on
+        it and it is the single wire point for raspberry bushes.
+        """
+        # TODO(entity merge): replace this stub with the entity implementation
+        # (raspberry bushes). Deliberately no entity behavior on this branch.
+        del actor_id, x, y
+        return None
+
+    def _normalize_entity_harvest(
+        self, payload: Any, x: int, y: int
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("harvest_entity_at must return an object or None")
+        item = payload.get("item")
+        if not isinstance(item, str) or item not in ITEM_DEFINITIONS:
+            raise ValueError(f"harvest_entity_at returned unknown item {item!r}")
+        count = payload.get("count", 1)
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("harvest_entity_at count must be a positive integer")
+        source = payload.get("source")
+        if source is None:
+            source = {}
+        if not isinstance(source, Mapping):
+            raise ValueError("harvest_entity_at source must be an object")
+        normalized_source = dict(source)
+        normalized_source.setdefault("kind", "entity")
+        normalized_source["x"] = int(x)
+        normalized_source["y"] = int(y)
+        return {"item": item, "count": count, "source": normalized_source}
+
+    def _interact_command(self, actor_id: str) -> dict[str, Any]:
+        actor = self._actor_manager.require(actor_id)
+        flower_code = self._generator.registry.encode(
+            FLOWER_TERRAIN_ID, FLOWER_VARIANT
+        )
+        picked_code = self._generator.registry.encode(
+            FLOWER_TERRAIN_ID, FLOWER_PICKED_VARIANT
+        )
+        collected: dict[str, Any] | None = None
+        reason: str | None = None
+        changed = False
+        generated = 0
+        for dx, dy in INTERACT_OFFSETS:
+            x, y = actor.x + dx, actor.y + dy
+            # Entities sit on top of terrain, so their hook is tried first.
+            if self._inventories.has_space(actor.actor_id):
+                entity = self.harvest_entity_at(actor.actor_id, x, y)
+                if entity is not None:
+                    normalized = self._normalize_entity_harvest(entity, x, y)
+                    leftover = self._inventories.add_item(
+                        actor.actor_id, normalized["item"], normalized["count"]
+                    )
+                    added = normalized["count"] - leftover
+                    if added > 0:
+                        collected = {
+                            "item": normalized["item"],
+                            "count": added,
+                            "source": normalized["source"],
+                        }
+                        changed = True
+                        break
+            code = self.tile_code(x, y)
+            if code != flower_code:
+                continue
+            if not self._inventories.can_accept(actor.actor_id, FLOWER_ITEM_ID):
+                reason = "inventory_full"
+                continue
+            now = time.time()
+            regrows_at = now + self.flower_regrowth_seconds
+            tile_changed, created = self._replace_tile_code(x, y, picked_code)
+            generated += created
+            if not tile_changed:
+                continue
+            if self._inventories.add_item(actor.actor_id, FLOWER_ITEM_ID, 1):
+                # Unreachable after the capacity check above; restore the
+                # flower instead of leaving a picked tile without an item.
+                self._replace_tile_code(x, y, flower_code)
+                continue
+            self._flower_regrowth[(x, y)] = regrows_at
+            collected = {
+                "item": FLOWER_ITEM_ID,
+                "count": 1,
+                "source": {
+                    "kind": "flower",
+                    "x": x,
+                    "y": y,
+                    "regrowsAt": regrows_at,
+                },
+            }
+            changed = True
+            break
+        if generated:
+            self._bump_revision(generated)
+        if changed:
+            self._bump_revision(1)
+            self.save()
+        result: dict[str, Any] = {"collected": collected}
+        if collected is None and reason is not None:
+            result["reason"] = reason
+        return {
+            "actorId": actor.actor_id,
+            "action": "interact",
+            "result": result,
+            "revision": self.revision,
+            "inventory": self._inventories.snapshot(actor.actor_id),
+        }
+
     # -------------------------------------------------------------- actor operations
 
     def add_actor(
@@ -393,8 +741,10 @@ class World:
     def apply_command(self, actor_id: str, command: Mapping[str, Any]) -> dict[str, Any]:
         """Apply one generic command to one actor.
 
-        Supported commands are ``move`` (dx/dy, optional steps) and ``say``
-        (text, optional duration). The command envelope is the same for every
+        Supported commands are ``move`` (dx/dy, optional steps), ``say``
+        (text, optional duration), ``interact`` (harvest one nearby target),
+        ``inventory`` (read the actor's inventory) and ``inventory_move``
+        (from/fromIndex/to/toIndex). The command envelope is the same for every
         actor kind and every controller.
         """
         if not isinstance(command, Mapping):
@@ -447,6 +797,56 @@ class World:
                     "action": "say",
                     "text": text,
                     "revision": self.revision,
+                }
+            if action == "interact":
+                unknown = set(command) - {"action"}
+                if unknown:
+                    raise ValueError(f"unknown interact fields: {', '.join(sorted(unknown))}")
+                return self._interact_command(actor_id)
+            if action == "inventory":
+                unknown = set(command) - {"action"}
+                if unknown:
+                    raise ValueError(f"unknown inventory fields: {', '.join(sorted(unknown))}")
+                actor = self._actor_manager.require(actor_id)
+                return {
+                    "actorId": actor.actor_id,
+                    "action": "inventory",
+                    "inventory": self._inventories.snapshot(actor.actor_id),
+                    "revision": self.revision,
+                }
+            if action == "inventory_move":
+                allowed = {"action", "from", "fromIndex", "to", "toIndex"}
+                unknown = set(command) - allowed
+                if unknown:
+                    raise ValueError(
+                        f"unknown inventory_move fields: {', '.join(sorted(unknown))}"
+                    )
+                missing = [
+                    name
+                    for name in ("from", "fromIndex", "to", "toIndex")
+                    if name not in command
+                ]
+                if missing:
+                    raise ValueError(
+                        f"inventory_move missing fields: {', '.join(missing)}"
+                    )
+                actor = self._actor_manager.require(actor_id)
+                changed = self._inventories.move(
+                    actor.actor_id,
+                    command["from"],
+                    command["fromIndex"],
+                    command["to"],
+                    command["toIndex"],
+                )
+                if changed:
+                    self._bump_revision(1)
+                    self.save()
+                return {
+                    "actorId": actor.actor_id,
+                    "action": "inventory_move",
+                    "result": {"moved": changed},
+                    "revision": self.revision,
+                    "inventory": self._inventories.snapshot(actor.actor_id),
                 }
             raise ValueError(f"unknown actor command action {action!r}")
 
@@ -514,6 +914,7 @@ class World:
                 "selfActorId": center.actor_id,
                 "self": self._actor_payload(center),
                 "actors": self._actors_payload(),
+                "inventory": self._inventories.snapshot(center.actor_id),
                 "view": {
                     "x0": x0,
                     "y0": y0,
@@ -569,6 +970,11 @@ class World:
                 "selfActorId": center.actor_id if center is not None else None,
                 "self": self._actor_payload(center) if center is not None else None,
                 "actors": self._actors_payload(),
+                "inventory": (
+                    self._inventories.snapshot(center.actor_id)
+                    if center is not None
+                    else None
+                ),
                 "radius": radius,
                 "area": area,
             }
@@ -578,6 +984,7 @@ class World:
     def save(self) -> None:
         with self._lock:
             self.updated_at = _utc_now()
+            actor_ids = [actor.actor_id for actor in self._actor_manager.actors]
             payload = {
                 "format": SAVE_FORMAT,
                 "worldId": self.world_id,
@@ -587,6 +994,11 @@ class World:
                 "chunkSize": CHUNK_SIZE,
                 "actors": [actor.to_dict() for actor in self._actor_manager.actors],
                 "chunks": self._chunk_manager.save_payload(),
+                "inventories": self._inventories.to_payload(actor_ids),
+                "flower_regrowth": {
+                    f"{x},{y}": when
+                    for (x, y), when in sorted(self._flower_regrowth.items())
+                },
                 "createdAt": self.created_at,
                 "updatedAt": self.updated_at,
             }

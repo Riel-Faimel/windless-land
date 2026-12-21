@@ -136,3 +136,64 @@ export function formatMoveResult(result, dx, dy) {
   }
   return `Could not move: ${blockedReason(blocked)}.`
 }
+
+const ITEM_NAMES = Object.freeze({
+  flower_cluster: '花簇',
+  raspberry: '树莓',
+})
+
+export const INVENTORY_SLOTS = Object.freeze({ hotbar: 9, backpack: 27 })
+
+function itemDisplayName(item) {
+  const name = typeof item === 'string' ? ITEM_NAMES[item] : undefined
+  return name ? `${name} (${item})` : String(item)
+}
+
+function stackSummary(stack) {
+  const count = Number.isInteger(stack?.count) ? stack.count : 1
+  return `${itemDisplayName(stack?.item)} x${count}`
+}
+
+/**
+ * Render the actor's inventory payload (9-slot hotbar + 27-slot backpack).
+ * Only occupied slots are listed, using 1-based slot numbers.
+ */
+export function formatInventory(inventory) {
+  const lines = ['Inventory (hotbar 9 slots, backpack 27 slots):']
+  for (const [container, label] of [['hotbar', 'Hotbar'], ['backpack', 'Backpack']]) {
+    const slots = Array.isArray(inventory?.[container]) ? inventory[container] : []
+    const parts = []
+    for (let index = 0; index < slots.length; index += 1) {
+      const stack = slots[index]
+      if (!stack || typeof stack !== 'object' || typeof stack.item !== 'string') continue
+      parts.push(`${index + 1}. ${stackSummary(stack)}`)
+    }
+    lines.push(`${label}: ${parts.length > 0 ? parts.join(', ') : 'empty'}`)
+  }
+  return lines.join('\n')
+}
+
+function harvestSourcePhrase(source) {
+  if (!source || typeof source !== 'object') return 'the ground'
+  const position = Number.isInteger(source.x) && Number.isInteger(source.y)
+    ? ` at (${source.x}, ${source.y})`
+    : ''
+  if (source.kind === 'flower') return `a flower${position}`
+  if (source.kind === 'entity' && source.type === 'raspberry_bush') {
+    return `a raspberry bush${position}`
+  }
+  if (source.kind === 'entity') return `a harvestable entity${position}`
+  return `the ground${position}`
+}
+
+export function formatInteractResult(result) {
+  const collected = result && typeof result === 'object' ? result.collected : null
+  if (!collected || typeof collected !== 'object' || typeof collected.item !== 'string') {
+    if (result?.reason === 'inventory_full') {
+      return 'Nothing was collected: your inventory is full.'
+    }
+    return 'Nothing was collected: no harvestable flower or berry bush is in reach.'
+  }
+  const count = Number.isInteger(collected.count) ? collected.count : 1
+  return `Collected ${count} ${itemDisplayName(collected.item)} from ${harvestSourcePhrase(collected.source)}.`
+}

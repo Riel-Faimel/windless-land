@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode
 
 from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
+from .inventory import empty_inventory, normalize_inventory
 from .terrain import AppearanceError, get_generator_appearance
 
 #: Default HTTP timeout.  Slow terrain generation can take many seconds, so
@@ -213,6 +214,8 @@ class RemoteWorld:
         self.x = 0
         self.y = 0
         self.steps = 0
+        #: The bound actor's authoritative inventory from the last view/command.
+        self.inventory: dict[str, Any] = empty_inventory()
         self._view: dict[str, Any] | None = None
         self._speech: dict[str, str] = {}
         self._controller_token: str | None = None
@@ -301,6 +304,14 @@ class RemoteWorld:
             self.actors = tuple(parsed)
             self.actor_count = len(parsed)
             self._speech = speech
+            # Older servers omit top-level inventory; keep the last known one.
+            normalized_inventory = None
+            if state.get("inventory") is not None:
+                normalized_inventory = normalize_inventory(state["inventory"])
+                if normalized_inventory is None:
+                    raise ValueError("inventory is invalid")
+            if normalized_inventory is not None:
+                self.inventory = normalized_inventory
             self.self_actor = SimpleNamespace(
                 actor_id=self_id,
                 kind=str(self_actor["kind"]),
@@ -308,6 +319,7 @@ class RemoteWorld:
                 x=int(self_actor["x"]),
                 y=int(self_actor["y"]),
                 steps=int(self_actor.get("steps", 0)),
+                inventory=self.inventory,
             )
             self.x = self.self_actor.x
             self.y = self.self_actor.y
@@ -384,15 +396,37 @@ class RemoteWorld:
         return self.last_view_generated
 
     def command(self, command: dict[str, Any]) -> dict[str, Any]:
-        """Send one generic actor command and return the server response."""
+        """Send one generic actor command and return the server response.
+
+        A response that carries the authoritative ``inventory`` (for example
+        ``interact``/``inventory_move``) or a newer ``revision`` updates this
+        client-side cache immediately, so the synchronous UI path sees the
+        result without waiting for the next view.
+        """
         token = self._require_controller()
-        return self._request(
+        payload = self._request(
             "POST",
             f"/api/actors/{quote(str(self.actor_id), safe='')}/commands",
             command,
             token=token,
             expected_world=True,
         )
+        inventory = payload.get("inventory")
+        if inventory is not None:
+            self.apply_inventory(inventory)
+        revision = payload.get("revision")
+        if isinstance(revision, int) and not isinstance(revision, bool):
+            self.revision = revision
+        return payload
+
+    def apply_inventory(self, inventory: Any) -> None:
+        """Replace the cached self inventory from an authoritative payload."""
+        normalized = normalize_inventory(inventory)
+        if normalized is None:
+            raise RemoteWorldError("服务端返回了无效的物品栏。")
+        self.inventory = normalized
+        if self.self_actor is not None:
+            self.self_actor.inventory = normalized
 
     def tile_code(self, x: int, y: int) -> int:
         view = self._view

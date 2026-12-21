@@ -16,7 +16,7 @@
 
 - **Actor（角色）**：持久化在存档里，具有稳定的 `actorId`、`kind`（`human` / `ai`）、名称、位置和步数。新世界预先带一个人类角色，没有额外的“主角色”槽位。
 - **Controller（控制者）**：服务端在运行时发放的控制器。每个控制器通过随机 token 授权一个角色；人类客户端和 AI 智能体都走同一条控制链。会话文件里的 token 是本地 host token，只用于创建控制器、读取世界和停服。
-- **Command（命令）**：`move` 和 `say`。移动命令统一接受 `dx`、`dy` 和 `steps`（1–64）；移动会在地形或其他角色前停下，并返回结构化的 `blockedBy`。人类和 AI 使用完全相同的命令路由与碰撞规则。
+- **Command（命令）**：`move`、`say`、`interact`、`inventory` 和 `inventory_move`。移动命令统一接受 `dx`、`dy` 和 `steps`（1–64）；移动会在地形或其他角色前停下，并返回结构化的 `blockedBy`。人类和 AI 使用完全相同的命令路由、碰撞规则、物品栏和采集规则。
 - **领取规则**：`POST /api/controllers` 可以用显式 `actorId` 恢复自己的角色，用 `reuse` 领取第一个空闲的同类型角色，或直接新建一个角色。人类客户端使用 `reuse: true`；AI 插件第一次创建自己的角色，之后按绑定的 `actorId` 恢复。
 - **世界隔离**：会话、AI 状态和事件都包含 `worldId` 和 `worldName`。`X-Adventure-World` 不匹配时，服务端在读写前返回 `409 WORLD_MISMATCH`。AI 绑定保存为 `{worldId, actorId}`：同一世界重启自动续接，切换世界必须重新 `adventure_join`。
 - **多 AI**：插件为每个绑定的智能体保存独立绑定、watcher 和事件策略。每个智能体领取自己的 AI 角色；多个 AI 可以同时在同一个世界活动。
@@ -38,16 +38,26 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/world` | 世界元数据和全部角色 |
-| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野和全部角色 |
-| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察和长轮询 |
+| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色和该角色的 `inventory` |
+| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询和该角色的 `inventory` |
 | `POST /api/controllers` | 领取或创建角色，返回 controller token |
 | `POST /api/controllers/release` | 释放 controller |
-| `POST /api/actors/<actorId>/commands` | 对 controller 自己的角色执行 `move` / `say` |
+| `POST /api/actors/<actorId>/commands` | 对 controller 自己的角色执行 `move` / `say` / `interact` / `inventory` / `inventory_move` |
 | `POST /api/shutdown` | 仅 host token 可用的本地停服 |
 
 `POST /api/controllers` 的字段：`kind`（必填）、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`。`actorId` 与 `reuse` 不能同时使用；`rename` 只能和 `actorId` 一起使用。controller 只能读取和命令自己的角色；host token 可以读取任意角色，但不能直接命令角色。
 
-会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。
+会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）。
+
+## 物品栏、采集与花丛再生
+
+- **物品栏**：所有人类和 AI 角色都有相同的 9 格 hotbar 和 27 格 backpack。服务端权威，随存档保存；view / observe 快照顶层返回中心角色的 `inventory`。物品定义在 `adventure/inventory.py`：`flower_cluster`（花簇）和 `raspberry`（树莓），每种最大堆叠 99（`MAX_STACK_SIZE`，每个 `ItemDefinition` 可单独覆盖）。堆叠形状为 `{"item": "<id>", "count": n}`，空格为 `null`。首版没有食用/使用/丢弃。
+- **`interact` 命令**：`{"action": "interact"}`。从角色当前格开始，再按固定顺序检查相邻 8 格：`(1,0), (-1,0), (0,1), (0,-1), (1,1), (-1,1), (1,-1), (-1,-1)`。每格先调用实体 hook `World.harvest_entity_at(actor_id, x, y)`，再检查该格是否为有花草地。采到一个目标即停止；返回 `result.collected = {"item", "count", "source"}` 或 `null`，顶层返回更新后的 `inventory`。如果找到了目标但物品栏放不下，返回 `collected: null` 且 `result.reason = "inventory_full"`，不会改变地块。`inventory` 是只读动作，返回顶层 `inventory`。
+- **`inventory_move` 命令**：`{"action": "inventory_move", "from": "hotbar"|"backpack", "fromIndex": int, "to": "hotbar"|"backpack", "toIndex": int}`，下标从 0 开始。整堆移动；目标为空时直接移动；同物品时合并到堆叠上限，剩余留在来源；目标为不同物品时交换；支持同一容器内移动，也允许来源与目标相同（无变化）。返回 `result.moved` 和顶层 `inventory`；来源为空或字段无效会报错（API 400）。
+- **花簇**：草地（terrain id 0）有花变体是 variant 2（tile code 2），采集后本格变为无花草地 variant 1（code 1），并记录 `regrowsAt = 当前墙钟时间 + 60 秒`。到时后恢复为 variant 2。花簇只改变地块，不涉及实体；`World.tile_code`/view/observation 会立即看到变化，revision 递增并保存。
+- **花丛再生 tick**：`World.tick_flower_regrowth(now=None)` 是纯方法，**不启动线程**。共享服务端 tick 合并后应传入 `time.time()` 调用；当 `now >= regrowsAt` 时恢复花并清除计时器，返回恢复的 `[(x, y), ...]`。注意 `World.set_tile_code(x, y, code)` 是安全修改单个 tile（校验、bump revision、保存）的服务端辅助方法；`World.add_inventory_item` / `World.inventory_can_accept` 供其他服务端系统和测试使用。
+- **树莓 hook（待 lead 合并实体分支）**：`World.harvest_entity_at(actor_id, x, y)` 在本分支始终返回 `None`。实体分支应实现它：没有可采集实体时返回 `None`；有树莓丛时**先**检查 `self.inventory_can_accept(actor_id, "raspberry")`，再移除实体并返回 `{"item": "raspberry", "count": 1, "source": {"kind": "entity", "type": "raspberry_bush", ...}}`。`interact` 会把返回的堆叠放进角色物品栏（source 的 x/y 由调用方填入）；不要在 hook 里直接改物品栏。
+- **客户端操作**：底部常驻 9 格物品栏；Tab 或 I 开关 27 格背包（浮在画面上，不改变视野尺寸）；E 采集；数字键 1-9 选择物品栏格（仅本地 UI 状态）；先点来源格再点目标格执行移动/合并/交换。E/Tab/I/数字键同时注册为窗口级快捷键并关闭自动重复，避免被焦点遍历吞掉或长按刷命令；WASD、方向键、C、F1 保持不变。
 
 ## 存档格式
 
@@ -65,11 +75,18 @@
   "seed": "river-20",
   "generator": "terrain-v2",
   "chunkSize": 16,
-  "chunks": {}
+  "chunks": {},
+  "inventories": {
+    "…": {
+      "hotbar": [{"item": "flower_cluster", "count": 3}, null, null, null, null, null, null, null, null],
+      "backpack": [null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]
+    }
+  },
+  "flower_regrowth": {"0,0": 1797864940.0}
 }
 ```
 
-运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
+运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。`inventories` 和 `flower_regrowth` 是可选顶层键：前者按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`），后者保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）；旧 format 5 存档缺少它们时所有现有角色得到空物品栏，新角色也自动得到空物品栏。格式或物品无效会报 `SaveError`。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 
 ## 运行
 
@@ -108,7 +125,7 @@ python -m adventure.client
 1. 启动世界。
 2. 在 DSH 对话里说“加入游戏”或“来我旁边”。
 3. AI 调用 `adventure_join`；插件向当前世界领取一个新的 AI 角色并绑定 `{agentId → worldId, actorId}`。**每个智能体都有自己的 AI 角色**；多个 DSH 智能体可以同时加入同一个世界。
-4. 之后 AI 可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_event_policy`。
+4. 之后 AI 可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_interact`、`adventure_inventory`、`adventure_event_policy`。
 5. 关闭并重新启动同一个世界时，绑定和角色 ID 不变，AI 不需要再次 join。启动另一个世界时，旧绑定会被拒绝；需要重新 `adventure_join`，这会为智能体创建新世界里的 AI 角色。
 
 | 工具 | 作用 |
@@ -117,6 +134,8 @@ python -m adventure.client
 | `adventure_get_state` | 读取自己的角色、所有其他角色和局部地图。 |
 | `adventure_move` | 移动自己的角色；可重复步数，遇到地形或任何其他角色提前停止。 |
 | `adventure_say` | 让自己的角色在窗口中说话。 |
+| `adventure_interact` | 采集身边一个目标（花簇或树莓丛），返回采集结果和物品栏摘要；与人类按 E 使用同一服务端命令。 |
+| `adventure_inventory` | 查看 9 格物品栏和 27 格背包；传入 `from`/`fromSlot`/`to`/`toSlot`（槽位从 1 开始）可移动整堆、合并或交换。 |
 | `adventure_event_policy` | 读取或修改**当前角色**的事件规则。 |
 
 自动事件在角色周围 5×5 内生成，类型统一为 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；事件带其他角色的名称、`actorId` 和类型。固定 `follow` 动作会追赶触发事件的角色，地形事件则追赶最近的其他角色。事件规则按 `{worldId, actorId}` 保存，不同 AI 的策略互不覆盖。
@@ -124,7 +143,8 @@ python -m adventure.client
 ## 桌面客户端
 
 - 方向键或 WASD 移动自己的人类角色，按住可连续移动，同时按住两个方向可斜向移动；镜头跟随自己的角色。长按时的移动按行走动画节拍调度，不依赖系统的按键自动重复。
-- 正式客户端使用后台网络线程：移动先以最多 3 步的本地预测立即显示，服务端确认后校正；视野每约 0.5 秒同步一次（最多一个在途请求），不再每次移动请求整张视野，也不会在预测窗口满时继续发命令。
+- 底部常驻 9 格物品栏；Tab 或 I 打开/关闭 27 格背包；E 采集身边一个目标；数字键 1-9 选择物品栏格；先点来源格再点目标格移动/合并/交换；悬停显示物品名和数量。
+- 正式客户端使用后台网络线程：移动先以最多 3 步的本地预测立即显示，服务端确认后校正；视野每约 0.5 秒同步一次（最多一个在途请求），不再每次移动请求整张视野，也不会在预测窗口满时继续发命令。`interact` / `inventory_move` / `inventory` 通过同一 worker 队列的通用命令通路异步执行，结果返回后合并服务端权威 `inventory`，不阻塞界面。
 - 暂时等不到服务端时界面仍可操作；请求超时或短暂断连会重试并重新同步当前位置，不会直接关闭客户端。状态显示在顶部状态栏中。
 - 画面会绘制所有其他人类和 AI 角色，并显示名字、说话气泡和屏幕边缘标记。
 - 被其他角色挡住时会显示对方名字；人类和 AI 都不能进入任何其他角色所在格。
@@ -154,5 +174,5 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 - 角色没有删除或管理界面；服务端不会按玩家身份自动登录，额外客户端按“领取空闲人类角色，否则新建”的规则领取。
 - 一个 controller 只控制一个角色；一个角色同时只属于一个 controller。controller 是运行时的；host token 可以 reclaim 角色。
 - 多个客户端同时运行时，关闭所有客户端会停止服务端；如果只想保留服务端，请直接运行 `python -m adventure.server`。
-- 没有战斗、交互物品、通用寻路或可变地形；AI 通过工具移动和说话，固定 `follow` 是一个事件处理动作。
+- 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集与再生。固定 `follow` 是一个事件处理动作。
 - 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版绑定/策略文件和 `empty-v1` 地形 generator 不在运行时兼容；`terrain-v1` 存档不会自动迁移，需要运行迁移工具。

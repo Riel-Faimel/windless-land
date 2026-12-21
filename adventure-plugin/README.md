@@ -5,7 +5,7 @@
 插件当前提供：
 
 - **多智能体绑定**：每个智能体绑定到 `{worldId, actorId}`。同一世界重启后自动 reclaim 自己的角色；切换世界后其他工具会被拒绝，直到 `adventure_join` 加入当前世界。
-- **通用角色操作**：读取状态、移动、说话都通过服务端统一的 actor 命令路由；不再有“AI 专用移动”和“人类专用移动”两套角色规则。
+- **通用角色操作**：读取状态、移动、说话、采集和整理物品栏都通过服务端统一的 actor 命令路由；不再有“AI 专用移动”和“人类专用移动”两套角色规则。AI 和人类角色一样拥有 9 格物品栏和 27 格背包。
 - **事件分级与固定处理**：按角色 5×5 附近的其他角色和地形变化生成事件；每个绑定有独立事件策略，可执行固定 `say` / `follow` 而不唤醒模型。
 - **紧凑事件通知**：事件带世界名、`worldId`、revision、其他角色的 `actorId`/名称/类型，不附完整地图；地图仍由 `adventure_get_state` 按需提供。
 - **API v3 长轮询**：`/api/world/observe` 返回紧凑观察；watcher 用 host token 读取，用于发现世界切换。
@@ -35,6 +35,8 @@
 | `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离和局部地图。地图里 `A` 是自己的角色，`H` 是其他人类，`C` 是其他 AI，`.` 可走，`#` 阻挡。 |
 | `adventure_move` | 移动自己的角色。`dx`、`dy` 为 -1/0/1，`steps` 为 1–30；遇到地形或任何其他角色提前停下。 |
 | `adventure_say` | 让自己的角色在窗口里显示一条对话气泡。最多 160 个字符。 |
+| `adventure_interact` | 采集身边一个目标：与人类按 E 相同，从当前格开始按固定顺序检查相邻 8 格，采到第一个可用的花簇或树莓丛。返回采集结果（`item`/`count`/`source`）和物品栏摘要。 |
+| `adventure_inventory` | 查看自己的 9 格物品栏和 27 格背包；传入 `from`、`fromSlot`、`to`、`toSlot`（槽位从 1 开始，hotbar 1–9、backpack 1–27）可移动整堆：同物品合并到堆叠上限，不同物品交换，剩余留在来源。不带参数时只查看。 |
 | `adventure_event_policy` | 读取或修改**当前绑定角色**的事件等级、唤醒阈值、固定 `say`/`follow` 动作和冷却时间。每个角色独立保存。 |
 
 人类和 AI 的移动使用同一套命令语义；区别只在人类只从方向键发出单步四向命令，AI 可以通过 `steps` 尝试多格。所有角色都不能进入其他角色所在格。
@@ -107,7 +109,7 @@
 - `GET /api/world/view?center=<actorId>&width=&height=`：完整视野，需对应 controller token 或 host token。
 - `GET /api/world/observe?center=<actorId>&radius=<n>&since=<revision>&waitMs=<ms>`：紧凑观察与长轮询；watcher 用 host token，故意不发送世界头以发现切换。
 - `POST /api/controllers`：host token 创建 controller；`adventure_join` 用它显式恢复或创建自己的 AI 角色。
-- `POST /api/actors/<actorId>/commands`：controller token 执行 `move` / `say`。
+- `POST /api/actors/<actorId>/commands`：controller token 执行 `move` / `say` / `interact` / `inventory` / `inventory_move`。
 - `POST /api/controllers/release`、`POST /api/shutdown`。
 
 `X-Adventure-World` 不匹配时，工具调用在读写前返回 `409 WORLD_MISMATCH`。插件只对当前 world 的绑定产生自动事件；切换世界后不会自动接管新世界。

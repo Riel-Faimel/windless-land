@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .client import RemoteWorld
-from .remote_worker import MoveEvent, ViewEvent
+from .remote_worker import CommandEvent, MoveEvent, ViewEvent
 
 #: Maximum number of locally predicted steps not yet acknowledged by the server.
 MAX_PREDICTED_STEPS = 3
@@ -76,6 +76,15 @@ class ClientSession:
 
         self._pending: deque[_PendingStep] = deque()
         self._next_request_id = 1
+        # Generic commands (interact, inventory_move, inventory…) are not
+        # predicted; their authoritative results are applied as they arrive.
+        self._pending_commands: dict[int, str] = {}
+        self._next_command_id = 1
+        #: Called on the UI thread when a generic command completes:
+        #: ``(action, payload, error)``.
+        self.on_command_result: Callable[
+            [str, dict[str, Any] | None, BaseException | None], None
+        ] | None = None
         self._server_x = int(world.x)
         self._server_y = int(world.y)
         self._server_steps = int(world.steps)
@@ -112,6 +121,11 @@ class ClientSession:
         return self._view_in_flight
 
     @property
+    def pending_commands(self) -> int:
+        """Number of generic commands queued but not yet acknowledged."""
+        return len(self._pending_commands)
+
+    @property
     def authoritative_self(self) -> tuple[int, int, int]:
         return self._server_x, self._server_y, self._server_steps
 
@@ -142,6 +156,30 @@ class ClientSession:
         self._last_view_requested = now
         self.worker.queue_view(*self._view_size)
         return True
+
+    # -------------------------------------------------------------- generic commands
+
+    def queue_command(self, command: dict[str, Any]) -> int:
+        """Queue a non-movement actor command without blocking the UI thread.
+
+        Commands run on the worker thread in the same ordered queue as views
+        and predicted moves, so an ``interact`` queued after a move observes
+        the server state after that move. Returns the local request id; the
+        matching :class:`CommandEvent` is applied by :meth:`pump`.
+        """
+        queue_command = getattr(self.worker, "queue_command", None)
+        if not callable(queue_command):
+            raise RuntimeError("this transport does not support generic commands")
+        if not isinstance(command, dict) or not isinstance(command.get("action"), str) or command.get("action") == "":
+            raise ValueError("command must be an object with a non-empty action")
+        request_id = self._next_command_id
+        self._next_command_id += 1
+        action = str(command["action"])
+        # Queue first: if the transport rejects the command, no pending entry
+        # is left behind waiting for an event that will never arrive.
+        queue_command(request_id, dict(command))
+        self._pending_commands[request_id] = action
+        return request_id
 
     # -------------------------------------------------------------- movement
 
@@ -187,6 +225,8 @@ class ClientSession:
                 changed = self._apply_view(event) or changed
             elif isinstance(event, MoveEvent):
                 changed = self._apply_move(event) or changed
+            elif isinstance(event, CommandEvent):
+                changed = self._apply_command(event) or changed
         return changed
 
     # -------------------------------------------------------------- event handlers
@@ -270,6 +310,42 @@ class ClientSession:
                 self.on_blocked(message)
         self._publish_prediction()
         return True
+
+    def _apply_command(self, event: CommandEvent) -> bool:
+        """Apply one finished generic command (interact/inventory/…)."""
+        action = self._pending_commands.pop(event.request_id, None)
+        if event.error is not None:
+            self._notify_command(action or "command", None, event.error)
+            return True
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        if isinstance(payload.get("action"), str) and payload["action"] != "":
+            action = payload["action"]
+        action = action or "command"
+        try:
+            revision = payload.get("revision")
+            if isinstance(revision, int) and not isinstance(revision, bool):
+                self.world.revision = revision
+            inventory = payload.get("inventory")
+            if inventory is not None:
+                self.world.apply_inventory(inventory)
+        except Exception as error:  # noqa: BLE001 - protocol failures must not kill the UI
+            self._notify_command(action, None, error)
+            return True
+        self._notify_command(action, payload, None)
+        # Let the next view pick up tile/actor changes (for example a picked
+        # flower) promptly instead of waiting for the periodic view poll.
+        self.request_view(force=True)
+        return True
+
+    def _notify_command(
+        self,
+        action: str,
+        payload: dict[str, Any] | None,
+        error: BaseException | None,
+    ) -> None:
+        callback = self.on_command_result
+        if callback is not None:
+            callback(action, payload, error)
 
     def _handle_command_error(self, message: str) -> None:
         # The command may or may not have reached the server.  Do not retry it

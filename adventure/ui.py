@@ -40,6 +40,15 @@ from PySide6.QtWidgets import (
 
 from .errors import WorldError
 from .client_session import ClientSession
+from .inventory import (
+    BACKPACK_SIZE,
+    FLOWER_ITEM_ID,
+    HOTBAR_SIZE,
+    RASPBERRY_ITEM_ID,
+    empty_inventory,
+    item_name,
+    normalize_inventory,
+)
 from .terrain import CHUNK_SIZE, VARIANTS_PER_TERRAIN, get_generator_appearance
 
 if TYPE_CHECKING:
@@ -47,7 +56,15 @@ if TYPE_CHECKING:
 
 CELL_SIZE = 30
 WINDOW_TITLE = "冒险世界"
-HINT_TEXT = "方向键 / WASD 移动   ·   C 区块边界   ·   F1 帮助"
+HINT_TEXT = (
+    "方向键 / WASD 移动   ·   E 采集   ·   Tab / I 背包   ·   "
+    "1-9 选择物品栏   ·   C 区块边界   ·   F1 帮助"
+)
+INVENTORY_SLOT_SIZE = 42
+INVENTORY_SLOT_GAP = 5
+INVENTORY_SLOT_MARGIN = 8
+INVENTORY_COLUMNS = 9
+INVENTORY_NAME_FONT_PIXELS = 8
 WALK_ANIM_BASE_SECONDS = 0.12
 WALK_ANIM_SECONDS_PER_CELL = 0.035
 WALK_ANIM_MAX_SECONDS = 0.55
@@ -189,6 +206,230 @@ class LogoWidget(QWidget):
         painter.end()
 
 
+class InventoryWidget(QWidget):
+    """Painted hotbar/backpack slots.
+
+    The widget never edits the inventory itself. It shows the authoritative
+    client-side copy and emits :attr:`slotClicked` when a slot is pressed; the
+    window turns two clicks into an ``inventory_move`` command. It takes no
+    keyboard focus, so clicking a slot never steals WASD/arrow movement.
+    """
+
+    slotClicked = Signal(str, int)
+
+    def __init__(self, container: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        if container not in ("hotbar", "backpack"):
+            raise ValueError(f"unknown inventory container {container!r}")
+        self.container = container
+        self._slot_count = HOTBAR_SIZE if container == "hotbar" else BACKPACK_SIZE
+        self._rows = 1 if container == "hotbar" else 3
+        self._inventory: dict = empty_inventory()
+        self.selected_index: int | None = None
+        self.source_index: int | None = None
+        self._hover_index: int | None = None
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        width = (
+            INVENTORY_SLOT_MARGIN * 2
+            + INVENTORY_COLUMNS * INVENTORY_SLOT_SIZE
+            + (INVENTORY_COLUMNS - 1) * INVENTORY_SLOT_GAP
+        )
+        height = (
+            INVENTORY_SLOT_MARGIN * 2
+            + self._rows * INVENTORY_SLOT_SIZE
+            + (self._rows - 1) * INVENTORY_SLOT_GAP
+        )
+        self.setFixedSize(width, height)
+        self._name_font = QFont("Microsoft YaHei UI", 7)
+        self._name_font.setPixelSize(INVENTORY_NAME_FONT_PIXELS)
+        self._count_font = QFont("Microsoft YaHei UI", 8)
+        self._count_font.setBold(True)
+        self._count_font.setPixelSize(9)
+        self._number_font = QFont("Segoe UI", 7)
+        self._number_font.setPixelSize(8)
+
+    # -------------------------------------------------------------- state
+
+    @property
+    def inventory(self) -> dict:
+        normalized = normalize_inventory(self._inventory)
+        return normalized if normalized is not None else empty_inventory()
+
+    def set_inventory(self, inventory) -> None:
+        normalized = normalize_inventory(inventory)
+        self._inventory = normalized if normalized is not None else empty_inventory()
+        self.update()
+
+    def set_selected_index(self, index: int | None) -> None:
+        if index is not None and not 0 <= index < self._slot_count:
+            index = None
+        self.selected_index = index
+        self.update()
+
+    def set_source_index(self, index: int | None) -> None:
+        if index is not None and not 0 <= index < self._slot_count:
+            index = None
+        self.source_index = index
+        self.update()
+
+    def slot_rect(self, index: int) -> QRect:
+        row, col = divmod(int(index), INVENTORY_COLUMNS)
+        x = INVENTORY_SLOT_MARGIN + col * (INVENTORY_SLOT_SIZE + INVENTORY_SLOT_GAP)
+        y = INVENTORY_SLOT_MARGIN + row * (INVENTORY_SLOT_SIZE + INVENTORY_SLOT_GAP)
+        return QRect(x, y, INVENTORY_SLOT_SIZE, INVENTORY_SLOT_SIZE)
+
+    def slot_at(self, position) -> int | None:
+        for index in range(self._slot_count):
+            if self.slot_rect(index).contains(position):
+                return index
+        return None
+
+    def _stack(self, index: int):
+        slots = self._inventory.get(self.container)
+        if not isinstance(slots, list) or not 0 <= index < len(slots):
+            return None
+        stack = slots[index]
+        return stack if isinstance(stack, dict) else None
+
+    def slot_tooltip(self, index: int) -> str:
+        label = "物品栏" if self.container == "hotbar" else "背包"
+        stack = self._stack(index)
+        if stack is None:
+            return f"{label}第 {index + 1} 格：空"
+        return (
+            f"{item_name(stack.get('item'))} ×{stack.get('count', 0)}"
+            f"（{label}第 {index + 1} 格）"
+        )
+
+    # -------------------------------------------------------------- input
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.LeftButton:
+            index = self.slot_at(event.position().toPoint())
+            if index is not None:
+                event.accept()
+                self.slotClicked.emit(self.container, index)
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        index = self.slot_at(event.position().toPoint())
+        if index != self._hover_index:
+            self._hover_index = index
+            self.setToolTip("" if index is None else self.slot_tooltip(index))
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._hover_index = None
+        self.setToolTip("")
+        self.update()
+        super().leaveEvent(event)
+
+    # -------------------------------------------------------------- painting
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for index in range(self._slot_count):
+            rect = self.slot_rect(index)
+            stack = self._stack(index)
+            if index == self.source_index:
+                background, border, width = QColor("#243328"), QColor("#f1c96a"), 2.0
+            elif index == self.selected_index:
+                background, border, width = QColor("#182a20"), QColor("#63c491"), 2.0
+            elif index == self._hover_index:
+                background, border, width = QColor("#16241b"), QColor("#3c5444"), 1.0
+            else:
+                background, border, width = QColor("#111c15"), QColor("#2a3b30"), 1.0
+            painter.setPen(QPen(border, width))
+            painter.setBrush(background)
+            painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
+            painter.setFont(self._number_font)
+            painter.setPen(QColor("#5a6f60"))
+            painter.drawText(
+                rect.adjusted(5, 2, -4, -4),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                str(index + 1),
+            )
+            if stack is None:
+                continue
+            item = str(stack.get("item", ""))
+            self._paint_item(painter, item, QRectF(rect))
+            painter.setFont(self._count_font)
+            painter.setPen(QColor("#f4fff8"))
+            painter.drawText(
+                rect.adjusted(2, 3, -4, 0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+                str(stack.get("count", 0)),
+            )
+            painter.setFont(self._name_font)
+            painter.setPen(QColor("#cfe3d5"))
+            painter.drawText(
+                rect.adjusted(2, 0, -2, -3),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom,
+                item_name(item),
+            )
+        painter.end()
+
+    def _paint_item(self, painter: QPainter, item: str, slot: QRectF) -> None:
+        center_x = slot.center().x()
+        top = slot.top()
+        if item == FLOWER_ITEM_ID:
+            # Pale petals around a golden center on a green stem.
+            painter.setPen(
+                QPen(
+                    QColor("#5f9c62"),
+                    1.6,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            painter.drawLine(QPointF(center_x, top + 27), QPointF(center_x, top + 16))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#5f9c62"))
+            painter.drawEllipse(QPointF(center_x - 3.2, top + 22), 2.6, 1.3)
+            painter.drawEllipse(QPointF(center_x + 3.2, top + 24), 2.4, 1.2)
+            painter.setBrush(QColor("#f6f2dc"))
+            for angle in range(0, 360, 72):
+                radians = math.radians(angle)
+                painter.drawEllipse(
+                    QPointF(
+                        center_x + math.cos(radians) * 4.1,
+                        top + 15.5 + math.sin(radians) * 4.1,
+                    ),
+                    2.5,
+                    2.5,
+                )
+            painter.setBrush(QColor("#f0c24f"))
+            painter.drawEllipse(QPointF(center_x, top + 15.5), 2.1, 2.1)
+        elif item == RASPBERRY_ITEM_ID:
+            # A red cluster of drupelets under two green leaves.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#4c8f5d"))
+            painter.drawEllipse(QPointF(center_x - 3.5, top + 9.5), 3.6, 1.7)
+            painter.drawEllipse(QPointF(center_x + 3.2, top + 9.5), 3.3, 1.6)
+            for dx, dy in (
+                (-3.6, 13.5),
+                (3.6, 13.5),
+                (-5.3, 17.5),
+                (0.0, 17.5),
+                (5.3, 17.5),
+                (-2.6, 21.5),
+                (2.6, 21.5),
+                (0.0, 24.8),
+            ):
+                painter.setBrush(QColor("#c93d62"))
+                painter.drawEllipse(QPointF(center_x + dx, top + dy), 2.4, 2.4)
+                painter.setBrush(QColor("#f07a98"))
+                painter.drawEllipse(QPointF(center_x + dx - 0.7, top + dy - 0.8), 0.9, 0.8)
+        else:
+            painter.setPen(QPen(QColor("#9fb0a3"), 1.0))
+            painter.setBrush(QColor("#2b3b31"))
+            painter.drawEllipse(QPointF(center_x, top + 18), 6, 6)
+
+
 class _ActorMotion:
     """Visual-only position and walk timeline for one actor.
 
@@ -318,6 +559,10 @@ class GameCanvas(QWidget):
     worldError = Signal(str)
     chunkBordersChanged = Signal(bool)
     movementBlocked = Signal(str)
+    #: Local inventory controls: the window owns the inventory UI state.
+    interactRequested = Signal()
+    inventoryPanelToggled = Signal()
+    hotbarSelectionChanged = Signal(int)
 
     def __init__(
         self,
@@ -566,6 +811,25 @@ class GameCanvas(QWidget):
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         key = event.key()
         modifiers = event.modifiers()
+        if modifiers == Qt.KeyboardModifier.NoModifier:
+            # Inventory controls use keys that were not bound before; movement
+            # keys, C and F1 keep their existing handling below.
+            if key == Qt.Key.Key_E:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.interactRequested.emit()
+                return
+            if key in (Qt.Key.Key_Tab, Qt.Key.Key_I):
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.inventoryPanelToggled.emit()
+                return
+            key_value = int(key)
+            if int(Qt.Key.Key_1) <= key_value <= int(Qt.Key.Key_9):
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.hotbarSelectionChanged.emit(key_value - int(Qt.Key.Key_1))
+                return
         if key == Qt.Key.Key_C and modifiers == Qt.KeyboardModifier.NoModifier:
             if not event.isAutoRepeat():
                 self.toggle_chunk_borders()
@@ -1605,6 +1869,9 @@ class MainWindow(QMainWindow):
         self._help_action: QAction | None = None
         self._known_revision = world.revision
         self._speech_signature_value = self._speech_signature()
+        self._inventory_source: tuple[str, int] | None = None
+        self.selected_hotbar_index = 0
+        self._backpack_open = False
 
         central = QWidget(self)
         central.setObjectName("appRoot")
@@ -1613,16 +1880,18 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         self.canvas = GameCanvas(world, central, session=session)
-        self.canvas.worldChanged.connect(self._refresh_hud)
-        self.canvas.worldError.connect(self._on_world_error)
-        self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
 
         root.addWidget(self._build_topbar(central))
         root.addWidget(self.canvas, 1)
+        self._build_inventory_widgets(central, root)
         root.addWidget(self._build_bottombar(central))
+        self.canvas.worldChanged.connect(self._refresh_hud)
+        self.canvas.worldError.connect(self._on_world_error)
+        self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
         self.canvas.movementBlocked.connect(self._on_movement_blocked)
         if session is not None:
             session.on_blocked = self._on_movement_blocked
+            session.on_command_result = self._on_session_command_result
             session.start()
             self._last_session_status = session.status
         self._hint_timer = QTimer(self)
@@ -1732,6 +2001,21 @@ class MainWindow(QMainWindow):
             border: none;
             border-top: 1px solid #17231c;
         }
+        QFrame#hotbarBar {
+            background-color: #0a110d;
+            border: none;
+            border-top: 1px solid #17231c;
+        }
+        QFrame#backpackPanel {
+            background-color: #0c1510;
+            border: 1px solid #2c3e32;
+            border-radius: 12px;
+        }
+        QLabel#inventoryTitle {
+            color: #a9c2b0;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+        }
         QLabel#hint {
             color: #819586;
             font-family: 'Segoe UI', 'Microsoft YaHei UI';
@@ -1801,6 +2085,60 @@ class MainWindow(QMainWindow):
         layout.addWidget(help_button)
         return topbar
 
+    def _build_inventory_widgets(self, parent: QWidget, root: QVBoxLayout) -> None:
+        """Create the persistent hotbar row and the floating backpack panel."""
+        bar = QFrame(parent)
+        bar.setObjectName("hotbarBar")
+        bar.setFrameShape(QFrame.Shape.NoFrame)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(0, 5, 0, 5)
+        layout.setSpacing(0)
+        self.hotbar = InventoryWidget("hotbar", bar)
+        layout.addStretch(1)
+        layout.addWidget(self.hotbar)
+        layout.addStretch(1)
+        root.addWidget(bar)
+
+        # The backpack floats over the lower part of the map, so opening it
+        # neither resizes the canvas nor triggers extra view requests.
+        self.backpack_panel = QFrame(self.canvas)
+        self.backpack_panel.setObjectName("backpackPanel")
+        self.backpack_panel.setFrameShape(QFrame.Shape.NoFrame)
+        panel_layout = QVBoxLayout(self.backpack_panel)
+        panel_layout.setContentsMargins(10, 8, 10, 10)
+        panel_layout.setSpacing(4)
+        title = QLabel(
+            "背包  ·  Tab / I 开关  ·  先点物品格，再点目标格：移动 / 合并 / 交换",
+            self.backpack_panel,
+        )
+        title.setObjectName("inventoryTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        panel_layout.addWidget(title)
+        self.backpack = InventoryWidget("backpack", self.backpack_panel)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addStretch(1)
+        row.addWidget(self.backpack)
+        row.addStretch(1)
+        panel_layout.addLayout(row)
+        self.backpack_panel.hide()
+        self.backpack_panel.adjustSize()
+
+        self.hotbar.slotClicked.connect(self._on_inventory_slot_clicked)
+        self.backpack.slotClicked.connect(self._on_inventory_slot_clicked)
+        self.canvas.interactRequested.connect(self._interact)
+        self.canvas.inventoryPanelToggled.connect(self._toggle_backpack)
+        self.canvas.hotbarSelectionChanged.connect(self._select_hotbar_slot)
+
+    def _position_backpack_panel(self) -> None:
+        panel = self.backpack_panel
+        panel.adjustSize()
+        x = max(6, (self.canvas.width() - panel.width()) // 2)
+        y = max(6, self.canvas.height() - panel.height() - 14)
+        panel.move(x, y)
+        panel.raise_()
+
     def _build_bottombar(self, parent: QWidget) -> QFrame:
         bottombar = QFrame(parent)
         bottombar.setObjectName("bottombar")
@@ -1831,6 +2169,29 @@ class MainWindow(QMainWindow):
         self._help_action.triggered.connect(self._show_help)
         self.addAction(self._help_action)
 
+        # Window-level shortcuts keep the inventory keys working even while a
+        # focusable button owns the focus. Tab in particular is otherwise eaten
+        # by Qt's focus traversal before the canvas sees the key. Auto-repeat is
+        # disabled so holding E/1-9/Tab/I does not spam commands or toggles.
+        self._inventory_actions: list[QAction] = []
+
+        def add_inventory_action(shortcut: str, callback) -> None:
+            action = QAction(self)
+            action.setShortcut(QKeySequence(shortcut))
+            action.setAutoRepeat(False)
+            action.triggered.connect(callback)
+            self.addAction(action)
+            self._inventory_actions.append(action)
+
+        add_inventory_action("Tab", self._toggle_backpack)
+        add_inventory_action("I", self._toggle_backpack)
+        add_inventory_action("E", self._interact)
+        for index in range(HOTBAR_SIZE):
+            add_inventory_action(
+                str(index + 1),
+                lambda _checked=False, value=index: self._select_hotbar_slot(value),
+            )
+
     # -------------------------------------------------------------- state
 
     def _display_save_path(self) -> str:
@@ -1839,6 +2200,188 @@ class MainWindow(QMainWindow):
             return str(path.resolve().relative_to(Path.cwd().resolve()))
         except ValueError:
             return str(path)
+
+    # -------------------------------------------------------------- inventory UI
+
+    def _world_inventory(self) -> dict:
+        normalized = normalize_inventory(getattr(self.world, "inventory", None))
+        return normalized if normalized is not None else empty_inventory()
+
+    def _refresh_inventory_views(self) -> None:
+        if not hasattr(self, "hotbar"):
+            return
+        inventory = self._world_inventory()
+        self.hotbar.set_inventory(inventory)
+        self.backpack.set_inventory(inventory)
+        self.hotbar.set_selected_index(self.selected_hotbar_index)
+        source = self._inventory_source
+        self.hotbar.set_source_index(
+            source[1] if source is not None and source[0] == "hotbar" else None
+        )
+        self.backpack.set_source_index(
+            source[1] if source is not None and source[0] == "backpack" else None
+        )
+
+    def _show_hint(self, message: str, *, color: str = "#ffd68a") -> None:
+        self.hint_label.setText(message)
+        self.hint_label.setStyleSheet(f"color: {color};")
+        self._hint_timer.start()
+
+    @staticmethod
+    def _container_label(container: str) -> str:
+        return "物品栏" if container == "hotbar" else "背包"
+
+    def _show_command_result(self, action: str, payload: dict | None) -> None:
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict):
+            result = {}
+        if action == "interact":
+            collected = result.get("collected")
+            if isinstance(collected, dict):
+                item = str(collected.get("item", ""))
+                count = collected.get("count", 1)
+                hint = f"采集到 {item_name(item)} ×{count}"
+                source = collected.get("source")
+                if isinstance(source, dict) and source.get("kind") == "flower":
+                    regrows_at = source.get("regrowsAt")
+                    if isinstance(regrows_at, (int, float)) and not isinstance(regrows_at, bool):
+                        remaining = max(0, int(round(regrows_at - time.time())))
+                        hint += f"，约 {remaining} 秒后再生"
+                self._show_hint(hint, color="#a9e6bf")
+            elif result.get("reason") == "inventory_full":
+                self._show_hint("物品栏已满，无法采集")
+            else:
+                self._show_hint("附近没有可采集的目标")
+            return
+        if action == "inventory_move":
+            if result.get("moved"):
+                self._show_hint("已移动物品", color="#a9e6bf")
+            else:
+                self._show_hint("物品栏没有变化")
+            return
+
+    def _on_session_command_result(self, action, payload, error) -> None:
+        if error is not None:
+            self._show_hint(f"操作失败：{error}")
+        else:
+            self._show_command_result(action, payload)
+        self._refresh_inventory_views()
+        self.canvas.update()
+
+    def _interact(self) -> None:
+        command = {"action": "interact"}
+        if self.session is not None:
+            try:
+                self.session.queue_command(command)
+            except (RuntimeError, ValueError) as error:
+                self._show_hint(f"无法采集：{error}")
+            else:
+                self._show_hint("正在采集…", color="#cfe3d5")
+            self.canvas.setFocus()
+            return
+        try:
+            response = self.world.command(command)
+        except (WorldError, OSError) as error:
+            self._show_hint(f"无法采集：{error}")
+            self.canvas.setFocus()
+            return
+        self._show_command_result("interact", response)
+        try:
+            self.world.refresh_view(*self.canvas.view_size())
+        except (WorldError, OSError) as error:
+            self._on_world_error(str(error))
+        self._refresh_hud()
+        self.canvas.update()
+        self.canvas.setFocus()
+
+    def _request_inventory_move(
+        self,
+        from_container: str,
+        from_index: int,
+        to_container: str,
+        to_index: int,
+    ) -> None:
+        command = {
+            "action": "inventory_move",
+            "from": from_container,
+            "fromIndex": from_index,
+            "to": to_container,
+            "toIndex": to_index,
+        }
+        if self.session is not None:
+            try:
+                self.session.queue_command(command)
+            except (RuntimeError, ValueError) as error:
+                self._show_hint(f"无法移动物品：{error}")
+            else:
+                self._show_hint("正在整理物品…", color="#cfe3d5")
+            return
+        try:
+            response = self.world.command(command)
+        except (WorldError, OSError) as error:
+            self._show_hint(f"无法移动物品：{error}")
+            self._refresh_inventory_views()
+            return
+        self._show_command_result("inventory_move", response)
+        try:
+            self.world.refresh_view(*self.canvas.view_size())
+        except (WorldError, OSError) as error:
+            self._on_world_error(str(error))
+        self._refresh_hud()
+        self.canvas.update()
+
+    def _on_inventory_slot_clicked(self, container: str, index: int) -> None:
+        inventory = self._world_inventory()
+        slots = inventory.get(container) or []
+        stack = slots[index] if 0 <= index < len(slots) else None
+        if self._inventory_source is None:
+            if stack is None:
+                self._show_hint("空格子：先点击一个有物品的格子")
+            else:
+                self._inventory_source = (container, index)
+                self._show_hint(
+                    f"已选择{self._container_label(container)}第 {index + 1} 格："
+                    f"{item_name(stack.get('item'))} ×{stack.get('count', 0)}；"
+                    "点击目标格移动/合并/交换"
+                )
+                self._refresh_inventory_views()
+            self.canvas.setFocus()
+            return
+        from_container, from_index = self._inventory_source
+        self._inventory_source = None
+        if (from_container, from_index) == (container, index):
+            self._show_hint("已取消选择")
+            self._refresh_inventory_views()
+            self.canvas.setFocus()
+            return
+        self._refresh_inventory_views()
+        self._request_inventory_move(from_container, from_index, container, index)
+        self.canvas.setFocus()
+
+    def _select_hotbar_slot(self, index: int) -> None:
+        if not 0 <= index < HOTBAR_SIZE:
+            return
+        self.selected_hotbar_index = index
+        self._refresh_inventory_views()
+        stack = self._world_inventory()["hotbar"][index]
+        label = (
+            "空"
+            if stack is None
+            else f"{item_name(stack.get('item'))} ×{stack.get('count', 0)}"
+        )
+        self._show_hint(f"已选择物品栏第 {index + 1} 格：{label}")
+        self.canvas.setFocus()
+
+    def _toggle_backpack(self) -> None:
+        self._set_backpack_open(not self._backpack_open)
+
+    def _set_backpack_open(self, open_: bool) -> None:
+        self._backpack_open = bool(open_)
+        self.backpack_panel.setVisible(self._backpack_open)
+        if self._backpack_open:
+            self._position_backpack_panel()
+            self.backpack_panel.raise_()
+        self.canvas.setFocus()
 
     def _refresh_hud(self) -> None:
         world = self.world
@@ -1870,6 +2413,7 @@ class MainWindow(QMainWindow):
         actor_name = actor.name if actor is not None else world.name
         self.setWindowTitle(f"{WINDOW_TITLE} · {world.name} · {actor_name}")
         self._known_revision = world.revision
+        self._refresh_inventory_views()
 
     def _poll_world(self) -> None:
         try:
@@ -1917,9 +2461,7 @@ class MainWindow(QMainWindow):
         return tuple(entries)
 
     def _on_movement_blocked(self, message: str) -> None:
-        self.hint_label.setText(message)
-        self.hint_label.setStyleSheet("color: #ffd68a;")
-        self._hint_timer.start()
+        self._show_hint(message)
 
     def _restore_hint(self) -> None:
         self._hint_timer.stop()
@@ -1940,19 +2482,29 @@ class MainWindow(QMainWindow):
             self,
             "操作说明",
             "方向键或 WASD：移动一格；按住可连续移动，同时按住两个方向可斜向移动\n"
+            "E：采集身边一个目标（花簇，或合并后的树莓丛）；从当前格开始再检查相邻 8 格\n"
+            "Tab 或 I：打开/关闭 27 格背包；数字键 1-9：选择物品栏格\n"
+            "点击物品格：先点来源格再点目标格，整堆移动；同物品合并到堆叠上限，不同物品交换\n"
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "F1 或“?”：操作说明\n\n"
             "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"
-            "AI 角色：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动和说话。\n"
+            "AI 角色：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动、采集和整理物品栏。\n"
             "所有角色都不能站在同一格；被其他角色挡住时底部会短暂提示。\n"
-            "每次移动、AI 行动或新生成区块后，服务端都会自动保存。\n"
+            "每次移动、采集、整理物品栏、AI 行动或新生成区块后，服务端都会自动保存。\n"
             "关闭所有客户端后，管理界面会停止本地服务端。",
         )
         self.canvas.setFocus()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().showEvent(event)
+        self._position_backpack_panel()
         QTimer.singleShot(0, self.canvas.setFocus)
+        QTimer.singleShot(0, self._position_backpack_panel)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        if hasattr(self, "backpack_panel"):
+            self._position_backpack_panel()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         for timer in (

@@ -22,6 +22,7 @@ World (manager)
 │         └── TerrainModule: grass, river, wetland, stream, great_river, ocean
 └── ActorManager ── owns ── Actor (human / ai)
      └── composes ── TerrainProbe (ChunkManager)
+└── InventoryStore ── owns ── Inventory (hotbar 9 + backpack 27, per actorId)
 
 ControllerManager ── runtime actor claims + tokens
 GameApiServer
@@ -46,7 +47,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
 - `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。
 - `World` 组合地形和角色管理者，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
-- `World.apply_command(actor_id, command)` 是唯一写角色状态的入口，当前支持 `move` 和 `say`。命令返回结构化的结果、生成区块数和 revision；保存与 revision 更新在锁内完成。
+- `World.apply_command(actor_id, command)` 是唯一写角色状态的入口，当前支持 `move`、`say`、`interact`、`inventory`（只读）和 `inventory_move`。命令返回结构化的结果、生成区块数和 revision；保存与 revision 更新在锁内完成。
+- `inventory.py` 的 `Inventory` 是固定 9+27 格、可堆叠（默认上限 99）的纯数据对象；`InventoryStore` 按 `actorId` 懒创建空物品栏，并负责校验/序列化可选存档键 `inventories`。`interact` 在当前格和 8 个邻格（固定顺序）中先调用 `World.harvest_entity_at(actor_id, x, y)` 实体 hook，再检查有花草地（grass variant 2 → variant 1）；`World.tick_flower_regrowth(now=None)` 按持久化墙钟时间恢复花簇，不自己启动线程。
 - `ControllerManager` 持有运行时 controller：`controllerId`、随机 token、`actorId`、kind、创建时间和最近活动时间。`claim` 支持显式 actor 恢复、`reuse` 领取第一个空闲同类型角色、创建新角色、强制 reclaim 和改名，并用 TTL 判断过期 controller。
 - controller token 只可读取/命令自己的角色；host token 可以读取任意世界视图和创建 controller，但不能直接命令角色。
 
@@ -73,8 +75,9 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 桌面客户端的正式入口在首次同步加入、取得初始视野后，把后续网络操作交给后台线程：
 
-- `remote_worker.py` 的 `RemoteWorker` 只有一个守护线程，按顺序执行队列中的视野请求和移动命令；所有 HTTP 请求都通过 `_request_json` 发出。UI 线程通过 `poll()` 取回 `ViewEvent` / `MoveEvent`，不会等待服务端。
+- `remote_worker.py` 的 `RemoteWorker` 只有一个守护线程，按顺序执行队列中的视野请求、移动命令和通用命令（`queue_command`）；所有 HTTP 请求都通过 `_request_json` 发出。UI 线程通过 `poll()` 取回 `ViewEvent` / `MoveEvent` / `CommandEvent`，不会等待服务端。
 - `client_session.py` 的 `ClientSession` 在 UI 线程维护权威自身位置和最多 3 个未确认预测步。每次移动先更新本地预测并排队发送一个单步命令；命令确认后按权威位置重新计算剩余预测，被地形或角色挡住时回滚并记录对应方向的重试冷却。确认顺序由 worker 的单线程队列保证。
+- `ClientSession.queue_command(command)` 走同一顺序队列发送 `interact` / `inventory_move` / `inventory` 等非移动命令，不阻塞 UI、不影响移动预测。`CommandEvent` 返回后，`_apply_command` 用响应里的权威 `inventory` / `revision` 更新 `RemoteWorld`，通过 `on_command_result` 通知窗口显示提示，并请求一次新视野以尽快拿到花丛/地块变化。`RemoteWorld._apply_state` 也解析 view 顶层的 `inventory`；缺少该键时保留最近一次已知物品栏。
 - 视野请求由 `ClientSession` 限频：默认最多约 0.5 秒一次，且始终最多一个在途；后台视野请求比可见视口多取 8 格边距，用来覆盖未确认预测和两次同步之间的移动。每次移动不再顺手请求整张视野，也不会因为按键自动重复发请求。
 - 预测窗口满、处于障碍冷却或正在重同步时只做本地重试计时，不发网络请求。窗口内未确认命令最多为 3 个，worker 一次只发送一个请求。
 - 网络错误不会让客户端退出：视野请求失败后下次限频重试并显示同步状态；移动命令失败（可能服务端已执行，也可能没有）时清空预测并请求一次新视野作为权威纠正，不盲目重发命令。默认单次 HTTP 超时为 30 秒，避免把慢区块生成误判成断线。
@@ -95,15 +98,15 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 ## 快照和事件
 
-- `World.view_snapshot(center, width, height)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius)` 返回同样的世界/角色信息、`generator` 和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在。
+- `World.view_snapshot(center, width, height)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色的 `inventory` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius)` 返回同样的世界/角色信息、`generator`、`inventory`（角色不存在时为 `null`）和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在。
 - 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
 - AI watcher 以自己 actor 的位置为中心比较 5×5 地形和所有其他 actor。事件类型是 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；角色事件携带 name/kind/actorId。
 - 每个 AI 绑定有自己的 watcher、dispatcher 和策略。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。`follow` 追赶事件涉及的 actor，地形事件追赶最近的 actor。
 
 ## 存档
 
-- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳。
-- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。
+- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选的新增键 `inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。
+- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。旧 format 5 存档缺少 `inventories` / `flower_regrowth` 时按所有角色空物品栏、无待再生花丛读取；存在的键若结构、物品或时间无效则报 `SaveError`。
 - 运行时不为旧格式（`player`/`companion`）提供读取或迁移分支，也不扫描 `saves/adventure.json`；旧数据需要先单独转换。
 - 当前只注册 `terrain-v2`；未知 generator、`empty-v1`、`terrain-v1`（需先用迁移工具转换）和超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容。
 
@@ -112,7 +115,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `AdventureHttpService` 实现共享服务：世界/控制器 claim、host 读取、controller 命令和 token 刷新。`bindAdventureService(service, {worldId, actorId})` 把服务收窄到一个角色。
 - 绑定文件 v3 是 `{version, bindings: { agentId: { worldId, actorId } }}`，支持多个 AI 智能体。读取时要求 version 3 和 map 结构；其他结构按无效文件处理。
 - 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库 v2 以 `worldId/actorId` 为键保存。
-- 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的仍是五个 `adventure_*` 工具。
+- 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的是七个 `adventure_*` 工具；新增 `adventure_interact`（采集）和 `adventure_inventory`（查看/移动物品，槽位从 1 开始）。
 - 每智能体的系统提示词会显示当前绑定和该角色策略；未绑定的智能体不会收到提示词或自动事件。
 - 绑定文件、策略库、watcher 和 controller token 都不写入游戏存档；host token 和 controller token 只在本地。
 
@@ -121,16 +124,17 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | 文件 | 内容 |
 |---|---|
 | [`actors.py`](actors.py) | `Actor`、`ActorManager`、`BlockedBy`、`MoveOutcome`、`SpawnOutcome` |
+| [`inventory.py`](inventory.py) | 物品定义、堆叠上限、`Inventory`/`InventoryStore`、物品栏校验与序列化 |
 | [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
 | [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、六种地形模块、逐格选择/仲裁、外观元数据、预览与迁移工具 |
-| [`world.py`](world.py) | `World`、format 5、通用命令、view/observe 快照 |
+| [`world.py`](world.py) | `World`、format 5、通用命令、采集/花丛再生 hook 与 tick、view/observe 快照 |
 | [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |
 | [`remote_worker.py`](remote_worker.py) | 后台 HTTP 传输：顺序命令队列、限频视野请求、连接凭据 |
 | [`client_session.py`](client_session.py) | UI 线程预测/纠正状态机：最多 3 个预测步、视野合并、错误重同步 |
 | [`processes.py`](processes.py) | 服务端和多客户端进程管理、冻结构建、进程树关闭 |
 | [`launcher.py`](launcher.py) | 世界列表、启动/停止、添加本机玩家 |
-| [`ui.py`](ui.py) | PySide6 多角色画面、输入、动画和 HUD |
+| [`ui.py`](ui.py) | PySide6 多角色画面、输入、动画、HUD、9 格物品栏和背包面板 |
 | [`paths.py`](paths.py) | 源码/冻结版本数据路径 |
 | [`world_store.py`](world_store.py) | 世界目录和摘要 |
 | [`entrypoint.py`](entrypoint.py) | 单文件 exe 的 manager/server/client 分发 |

@@ -1,5 +1,11 @@
 import { describePolicy, EVENT_TYPES, MAX_COOLDOWN_MS } from './adventure-policy.js'
-import { formatMoveResult, formatState } from './adventure-format.js'
+import {
+  formatInteractResult,
+  formatInventory,
+  formatMoveResult,
+  formatState,
+  INVENTORY_SLOTS,
+} from './adventure-format.js'
 
 const DEFAULT_AI_NAME = 'DeepSeek'
 const MAX_NAME_LENGTH = 24
@@ -29,6 +35,8 @@ export const ADVENTURE_TOOL_NAMES = Object.freeze([
   'adventure_get_state',
   'adventure_move',
   'adventure_say',
+  'adventure_interact',
+  'adventure_inventory',
   'adventure_event_policy',
 ])
 
@@ -117,6 +125,36 @@ function speechArg(args) {
     throw new Error(`message must be at most ${MAX_SPEECH_LENGTH} characters.`)
   }
   return trimmed
+}
+
+function inventoryContainerArg(value, key) {
+  if (value === 'hotbar' || value === 'backpack') return value
+  throw new Error(`${key} must be "hotbar" or "backpack".`)
+}
+
+/**
+ * Parse the optional 1-based move arguments of adventure_inventory.
+ * Returns null when no move was requested.
+ */
+function inventoryMoveArgs(args) {
+  const input = argObject(args)
+  const keys = ['from', 'fromSlot', 'to', 'toSlot']
+  for (const key of Object.keys(input)) {
+    if (!keys.includes(key)) throw new Error(`unknown parameter "${key}".`)
+  }
+  const provided = keys.filter((key) => input[key] !== undefined && input[key] !== null)
+  if (provided.length === 0) return null
+  if (provided.length !== keys.length) {
+    throw new Error(
+      'To move an item, provide all of from, fromSlot, to and toSlot (1-based slot numbers). '
+      + 'Call adventure_inventory with no arguments to view the inventory.',
+    )
+  }
+  const from = inventoryContainerArg(input.from, 'from')
+  const to = inventoryContainerArg(input.to, 'to')
+  const fromSlot = integerArg(args, 'fromSlot', 1, INVENTORY_SLOTS[from])
+  const toSlot = integerArg(args, 'toSlot', 1, INVENTORY_SLOTS[to])
+  return { from, to, fromSlot, toSlot, fromIndex: fromSlot - 1, toIndex: toSlot - 1 }
 }
 
 function agentIdOf(exec) {
@@ -289,6 +327,93 @@ export function defineAdventureTools({
         signal: exec?.signal,
       })
       return { text: `Your actor spoke in the game window: "${result.text}"` }
+    },
+  })
+
+  tools.push({
+    name: 'adventure_interact',
+    description: 'Harvest one nearby resource with the same server command as pressing E in the game window: a flower cluster from flowering grass, or a raspberry bush when the running world provides one. The server checks your actor\'s current cell first, then the 8 adjacent cells in a fixed order, and collects the first available target. Your actor does not move. Returns what was collected (or that nothing was in reach) and your current inventory summary. You must be bound with adventure_join.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(_args, exec) {
+      const agentId = requireAgent(exec)
+      requireBinding(agentId, getBinding)
+      const bound = getServiceFor(agentId)
+      if (typeof bound.interact !== 'function') {
+        throw new Error('This game adapter does not support harvesting.')
+      }
+      const outcome = await bound.interact({ signal: exec?.signal })
+      observeIfPossible(agentId, outcome.state, observeState)
+      const inventory = outcome.inventory ?? outcome.state?.inventory
+      const lines = [formatInteractResult(outcome.result)]
+      if (inventory) lines.push('', formatInventory(inventory))
+      return { text: lines.join('\n') }
+    },
+  })
+
+  tools.push({
+    name: 'adventure_inventory',
+    description: 'View or rearrange YOUR OWN inventory: a 9-slot hotbar and a 27-slot backpack. Slot numbers are 1-based (hotbar 1-9, backpack 1-27). Call with no arguments to view; to move one whole stack, pass all four of from, fromSlot, to and toSlot (for example {"from":"hotbar","fromSlot":1,"to":"backpack","toSlot":1}). Moving onto an empty slot transfers the stack; the same item merges up to the stack limit and any remainder stays at the source; a different item in the target slot is swapped. You cannot split a stack. Requires being bound with adventure_join.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: {
+          type: 'string',
+          enum: ['hotbar', 'backpack'],
+          description: 'Container to move from (hotbar has 9 slots, backpack has 27).',
+        },
+        fromSlot: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 27,
+          description: '1-based source slot number (hotbar 1-9, backpack 1-27).',
+        },
+        to: {
+          type: 'string',
+          enum: ['hotbar', 'backpack'],
+          description: 'Destination container.',
+        },
+        toSlot: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 27,
+          description: '1-based destination slot number (hotbar 1-9, backpack 1-27).',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const move = inventoryMoveArgs(args)
+      const agentId = requireAgent(exec)
+      requireBinding(agentId, getBinding)
+      const bound = getServiceFor(agentId)
+      if (!move) {
+        if (typeof bound.inventory !== 'function') {
+          throw new Error('This game adapter does not support reading the inventory.')
+        }
+        const outcome = await bound.inventory({ signal: exec?.signal })
+        return { text: formatInventory(outcome.inventory) }
+      }
+      if (typeof bound.inventoryMove !== 'function') {
+        throw new Error('This game adapter does not support moving items.')
+      }
+      const outcome = await bound.inventoryMove({
+        from: move.from,
+        fromIndex: move.fromIndex,
+        to: move.to,
+        toIndex: move.toIndex,
+        signal: exec?.signal,
+      })
+      const changed = outcome.result?.moved === true
+      const firstLine = changed
+        ? `Moved the stack from ${move.from} slot ${move.fromSlot} to ${move.to} slot ${move.toSlot}.`
+        : `No change: the contents of ${move.from} slot ${move.fromSlot} and ${move.to} slot ${move.toSlot} stayed as they were.`
+      return { text: `${firstLine}\n\n${formatInventory(outcome.inventory)}` }
     },
   })
 

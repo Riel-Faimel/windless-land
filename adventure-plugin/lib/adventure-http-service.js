@@ -363,6 +363,80 @@ export class AdventureHttpService {
     return { text: typeof response.text === 'string' ? response.text : text }
   }
 
+  async interact({ actorId, signal, expectedWorldId } = {}) {
+    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
+      'POST',
+      `/api/actors/${encodeURIComponent(actorId)}/commands`,
+      {
+        body: { action: 'interact' },
+        signal,
+        token,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      },
+    ), signal)
+    const result = response.result && typeof response.result === 'object'
+      ? response.result
+      : { collected: null }
+    const inventory = response.inventory && typeof response.inventory === 'object'
+      ? response.inventory
+      : undefined
+    const state = await this.getState({ actorId, expectedWorldId, signal })
+    return { result, inventory: inventory ?? state.inventory, state }
+  }
+
+  async inventory({ actorId, signal, expectedWorldId } = {}) {
+    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
+      'POST',
+      `/api/actors/${encodeURIComponent(actorId)}/commands`,
+      {
+        body: { action: 'inventory' },
+        signal,
+        token,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      },
+    ), signal)
+    if (!response.inventory || typeof response.inventory !== 'object') {
+      throw new Error('The Adventure game API returned an invalid inventory response.')
+    }
+    return { inventory: response.inventory }
+  }
+
+  async inventoryMove({
+    actorId,
+    from,
+    fromIndex,
+    to,
+    toIndex,
+    signal,
+    expectedWorldId,
+  } = {}) {
+    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
+      'POST',
+      `/api/actors/${encodeURIComponent(actorId)}/commands`,
+      {
+        body: { action: 'inventory_move', from, fromIndex, to, toIndex },
+        signal,
+        token,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      },
+    ), signal)
+    if (!response.inventory || typeof response.inventory !== 'object') {
+      throw new Error('The Adventure game API returned an invalid inventory response.')
+    }
+    return {
+      result: response.result && typeof response.result === 'object'
+        ? response.result
+        : { moved: false },
+      inventory: response.inventory,
+    }
+  }
+
   async releaseController({ actorId, signal } = {}) {
     const session = await this._session()
     const key = controllerKey(session.worldId, actorId)
@@ -404,6 +478,21 @@ export function bindAdventureService(service, binding) {
       expectedWorldId: binding.worldId,
     }),
     say: (options = {}) => service.say({
+      ...options,
+      actorId: binding.actorId,
+      expectedWorldId: binding.worldId,
+    }),
+    interact: (options = {}) => service.interact({
+      ...options,
+      actorId: binding.actorId,
+      expectedWorldId: binding.worldId,
+    }),
+    inventory: (options = {}) => service.inventory({
+      ...options,
+      actorId: binding.actorId,
+      expectedWorldId: binding.worldId,
+    }),
+    inventoryMove: (options = {}) => service.inventoryMove({
       ...options,
       actorId: binding.actorId,
       expectedWorldId: binding.worldId,

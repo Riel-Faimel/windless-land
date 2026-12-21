@@ -22,6 +22,8 @@ export function buildControlPrompt(policy, binding = null) {
     '- adventure_get_state: read your actor and all other actors, positions, distances, and a local map. Call it only when you need fresh details or a map; an event already carries the relevant positions.',
     '- adventure_move: dx and dy are -1, 0, or +1; x increases east and y increases south. steps is 1-30. Diagonal movement is allowed. Movement stops before terrain or any other actor and never shares a cell.',
     '- adventure_say: show a short in-game speech bubble from your actor. Other actors can see it.',
+    '- adventure_interact: harvest one nearby target (a flower cluster on flowering grass, or a raspberry bush when the world provides one). The server checks your current cell first, then the 8 adjacent cells in a fixed order; the first available target is collected into your inventory. It is the same server command as pressing E in the human client.',
+    '- adventure_inventory: view your 9-slot hotbar and 27-slot backpack, or move a whole stack between/within them. Slots are 1-based (hotbar 1-9, backpack 1-27). To move, pass from, fromSlot, to and toSlot; the same item merges up to the stack limit and a different item in the target slot swaps. Call it with no arguments to view.',
     '- adventure_event_policy: read or change this actor\'s standing event rules.',
     '',
     'World and controller binding:',
