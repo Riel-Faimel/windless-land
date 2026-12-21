@@ -21,7 +21,9 @@ World (manager)
 │         ├── GeneratorSpec + TerrainRegistry
 │         └── TerrainModule: grass, river, wetland, stream, great_river, ocean
 ├── EntityManager ── owns ── trees / raspberry bushes, lazy per-chunk placement, harvest/regrow
-├── CreatureManager ── owns ── rabbits / birds / foxes, deterministic wandering
+├── EcologyManager ── owns ── regional ecology (local 256 / macro 1024), forage fields,
+│    │                          carrying-capacity populations, active-interest TTL/cap
+│    └── per-region CreatureAgentPool ── owns ── rabbits / birds / foxes (pre-P5 movement proxy)
 ├── ActorManager ── owns ── Actor (human / ai)
 │    └── composes ── terrain probe (ChunkManager + tree blocking from EntityManager)
 └── InventoryStore ── owns ── Inventory (hotbar 9 + backpack 27, per actorId)
@@ -50,11 +52,13 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
 - `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。`World` 传入的探测函数同时检查地形和树，所以新角色也不会生成在树格上。
 - `Entity` 有 `id`、`kind`（`tree`/`raspberry_bush`）、`x`、`y`、`variant`；树莓丛另有 `mature` 和 `regrowAt`。`EntityManager` 按区块从 `SeedTree` 惰性生成，树阻止移动，树莓丛可走；`harvest_near` 从角色格起按顺序找成熟树莓丛并写入再生时间，`regrow(now)` 恢复成熟。
-- `Creature` 有 `id`、`kind`（`rabbit`/`bird`/`fox`）、`x`、`y`、`variant`、`facing`、`nextMoveAt`、`sequence`。`CreatureManager.advance(now, probe)` 用 seed tree + 稳定 ID + `sequence` 做确定性游荡；地面生物通过探测避开树和不可走地形，鸟忽略地形；生物不阻挡角色。
-- `World` 组合地形、实体、生物、角色和物品栏，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
+- P2 的 `EcologyManager`（`ecology/manager.py`）为 local（256×256）和 macro（1024×1024）区域保存确定性区域状态：forage 场（`ForageField`，有限 `G_max`、P0 公式再生、`consume` 接口）、区域人口单位（兔/狐个体数、鸟对数）和区域拥有的个体 `CreatureAgentPool`。草场用 `ForageTraits`/`PopulationTraits` 数据驱动，默认物种/行为来自 `DEFAULT_ECOLOGY_REGISTRY`；P4 可替换/扩展区域物种池与承载量输入，P5 可通过 `consume_forage` 接入逐个体取食。区域资源估计只用稀疏确定性高程采样，不生成整区区块也不逐格扫描；`updatedAt` 不写入存档（活跃兴趣是运行时 TTL 状态，重启后由 view/observe 重新登记）。
+- `Creature` 有 `id`、`kind`（`rabbit`/`bird`/`fox`）、`x`、`y`、`variant`、`facing`、`nextMoveAt`、`sequence`。`CreatureAgentPool.advance(now, probe)` 用 seed tree + 稳定 ID + `sequence` 做确定性游荡，移动参数来自 `MovementTraits`（数据驱动）；地面代理在已生成区块使用真实地形/树检查，在未生成区块只用纯高程陆地代理，tick 不会生成新区块；鸟忽略地形；生物不阻挡角色。
+- 活跃兴趣：`InterestTracker` 记录 view/observe 矩形覆盖的 local 区域，TTL 默认 60 秒、默认上限 16 个活跃区；多个请求取并集，过期删除，超限按 `(last_at, sequence, x, y)` 淘汰最旧项。`World.view_snapshot` / `observation_snapshot` 在锁定状态下登记兴趣；显式 `now` 或注入 `ecology_clock` 可完全控制 TTL 测试。
+- `World` 组合地形、实体、区域生态、角色和物品栏，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
 - `World.apply_command(actor_id, command)` 是唯一写角色状态的入口，当前支持 `move`、`say`、`interact`、`inventory`（只读）和 `inventory_move`。命令返回结构化的结果、生成区块数和 revision；保存与 revision 更新在锁内完成。
 - `inventory.py` 的 `Inventory` 是固定 9+27 格、可堆叠（默认上限 99）的纯数据对象；`InventoryStore` 按 `actorId` 懒创建空物品栏，并负责校验/序列化可选存档键 `inventories`。`interact` 在当前格和 8 个邻格（固定顺序）中每格先调用 `World.harvest_entity_at(actor_id, x, y)`（物品栏放不下树莓时不摘取），再检查有花草地（grass variant 2 → variant 1）；`World.tick_flower_regrowth(now=None)` 按持久化墙钟时间恢复花簇，不自己启动线程。
-- `World.tick(now)` 显式推进树莓再生、生物游荡和已注册的 tick 监听器，并更新 revision 和未保存标记；花丛再生已经通过 `World.add_tick_listener(callback)` 注册为监听器，与实体/生物共用这同一个循环。真实服务端的 `WorldSimulation`（`simulation.py`）在后台线程按间隔调用 `World.tick` 并按保存间隔统一写盘，停服时最终保存；`World` 和 `GameApiServer` 本身不启动该线程。花丛恢复时它现有的保存路径会立即写盘，其他 tick 变化由模拟线程按间隔保存。
+- `World.tick(now)` 显式推进树莓再生、**活跃** local 区域的 forage/生物游荡和已注册的 tick 监听器，并更新 revision 和未保存标记；非活跃区冻结。花丛再生已经通过 `World.add_tick_listener(callback)` 注册为监听器，与实体/生物共用这同一个循环。真实服务端的 `WorldSimulation`（`simulation.py`）在后台线程按间隔调用 `World.tick` 并按保存间隔统一写盘，停服时最终保存；`World` 和 `GameApiServer` 本身不启动该线程。花丛恢复时它现有的保存路径会立即写盘，其他 tick 变化由模拟线程按间隔保存。纯 forage 变化不会 bump revision（它不在生物投影中），但会标记未保存变化。
 - `ControllerManager` 持有运行时 controller：`controllerId`、随机 token、`actorId`、kind、创建时间和最近活动时间。`claim` 支持显式 actor 恢复、`reuse` 领取第一个空闲同类型角色、创建新角色、强制 reclaim 和改名，并用 TTL 判断过期 controller。
 - controller token 只可读取/命令自己的角色；host token 可以读取任意世界视图和创建 controller，但不能直接命令角色。
 
@@ -104,15 +108,15 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 ## 快照和事件
 
-- `World.view_snapshot(center, width, height)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色的 `inventory`、该视野内可见的 `entities`/`creatures` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius)` 返回同样的世界/角色信息、`generator`、中心角色的 `inventory`（角色不存在时为 `null`）、可见的 `entities`/`creatures` 和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在；此时 `inventory` 为 `null`，两个新列表为空。`view.walkable` 仍只描述地形，树的阻挡单独通过 `entities` 和 `World.blocking_entity_at` 查询。
+- `World.view_snapshot(center, width, height, *, now=None)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色的 `inventory`、该视野内可见的 `entities`/`creatures` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius, *, now=None)` 返回同样的世界/角色信息、`generator`、中心角色的 `inventory`（角色不存在时为 `null`）、可见的 `entities`/`creatures` 和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在；此时 `inventory` 为 `null`，两个新列表为空。两个方法都会登记对应矩形的活跃区域兴趣（使用 `now` 或 ecology 时钟）；`creatures` 由区域 ecology 个体投影得到。`view.walkable` 仍只描述地形，树的阻挡单独通过 `entities` 和 `World.blocking_entity_at` 查询。
 - 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`inventory`、`entities`、`creatures`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
 - AI watcher 以自己 actor 的位置为中心比较 5×5 地形和所有其他 actor。事件类型是 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；角色事件携带 name/kind/actorId。
 - 每个 AI 绑定有自己的 watcher、dispatcher 和策略。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。`follow` 追赶事件涉及的 actor，地形事件追赶最近的 actor。
 
 ## 存档
 
-- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选顶层键 `entities`/`creatures`（`{"populatedChunks": [...], "list": [...]}`，payload 形状见 README）、`inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。
-- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。缺少 `entities`/`creatures` 的旧 format 5 存档仍能加载，缺的层按空状态处理并在之后按区块惰性生成；旧存档缺少 `inventories`/`flower_regrowth` 时按所有角色空物品栏、无待再生花读取。已存在的键若结构、物品、时间或实体/生物数据无效则报 `SaveError`。
+- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选顶层键 `entities`（`{"populatedChunks": [...], "list": [...]}`，payload 形状见 README）、`ecology`（`version`, `local`/`macro` 区域 forage/人口/个体列表，见 README）、`inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。新存档不写顶层 `creatures`。
+- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。缺少 `entities`/`ecology` 的旧 format 5 存档仍能加载，缺的层按空状态处理并在之后按区块/兴趣惰性生成；旧顶层 `creatures` 会被识别并忽略（不迁移旧动物数量）；旧存档缺少 `inventories`/`flower_regrowth` 时按所有角色空物品栏、无待再生花读取。已存在的键若结构、物品、时间、实体或生态数据无效则报 `SaveError`（未知 `ecology.version` 也报错）。
 - 运行时不为旧格式（`player`/`companion`）提供读取或迁移分支，也不扫描 `saves/adventure.json`；旧数据需要先单独转换。
 - 当前只注册 `terrain-v2`；未知 generator、`empty-v1`、`terrain-v1`（需先用迁移工具转换）和超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容。
 
@@ -135,7 +139,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、六种地形模块、逐格选择/仲裁、外观元数据、预览与迁移工具 |
 | [`world.py`](world.py) | `World`、format 5、通用命令、物品栏/采集、实体/生物接入、共享 `tick`、view/observe 快照 |
 | [`entities.py`](entities.py) | 树/树莓丛的惰性生成、阻挡查询、采集与再生 |
-| [`creatures.py`](creatures.py) | 兔子/鸟/狐狸的惰性生成和确定性游荡 |
+| [`creatures.py`](creatures.py) | `Creature` 数据形状、`MovementTraits` 和区域个体池 `CreatureAgentPool`（确定性游荡代理） |
+| [`ecology/`](ecology/) | P1 核心（物种/行为/注册表/区域随机）与 P2 区域生态（`manager.py`、`interest.py`、`forage.py`、`traits.py`、`defaults.py`、`resources.py`） |
 | [`simulation.py`](simulation.py) | 服务端共享 `WorldSimulation` 后台 tick 与保存节奏 |
 | [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |

@@ -262,47 +262,57 @@ class EntityCanvasIntegrationTests(unittest.TestCase):
                 },
             ],
         }
-        creatures = {
-            "populatedChunks": ["0,0"],
-            "list": [
+        ecology = {
+            "version": 1,
+            "local": [
                 {
-                    "id": "rabbit:ui",
-                    "kind": "rabbit",
-                    "x": 9,
-                    "y": 9,
-                    "variant": 0,
-                    "facing": "west",
-                    "nextMoveAt": 40.0,
-                    "sequence": 2,
-                },
-                {
-                    "id": "bird:ui",
-                    "kind": "bird",
-                    "x": 9,
-                    "y": 7,
-                    "variant": 1,
-                    "facing": "east",
-                    "nextMoveAt": 40.0,
-                    "sequence": 0,
-                },
-                {
-                    "id": "fox:ui",
-                    "kind": "fox",
-                    "x": 7,
-                    "y": 8,
-                    "variant": 0,
-                    "facing": "east",
-                    "nextMoveAt": 40.0,
-                    "sequence": 0,
-                },
+                    "x": 0,
+                    "y": 0,
+                    "updatedAt": 0.0,
+                    "forage": {},
+                    "populations": {"rabbit": 1},
+                    "agents": [
+                        {
+                            "id": "rabbit:ui",
+                            "kind": "rabbit",
+                            "x": 9,
+                            "y": 9,
+                            "variant": 0,
+                            "facing": "west",
+                            "nextMoveAt": 40.0,
+                            "sequence": 2,
+                        },
+                        {
+                            "id": "bird:ui",
+                            "kind": "bird",
+                            "x": 9,
+                            "y": 7,
+                            "variant": 1,
+                            "facing": "east",
+                            "nextMoveAt": 40.0,
+                            "sequence": 0,
+                        },
+                        {
+                            "id": "fox:ui",
+                            "kind": "fox",
+                            "x": 7,
+                            "y": 8,
+                            "variant": 0,
+                            "facing": "east",
+                            "nextMoveAt": 40.0,
+                            "sequence": 0,
+                        },
+                    ],
+                }
             ],
+            "macro": [],
         }
         self.world = World(
             seed="performance",
             save_path=self.save_path,
             actors=[Actor("actor-1", "human", "Human", 8, 8, 0)],
             entities=entities,
-            creatures=creatures,
+            ecology=ecology,
         )
         self.server = GameApiServer(self.world, self.session_file)
         self.server.start()

@@ -1,4 +1,4 @@
-"""Grassland ecology layer (P1 core interfaces and performance baseline)."""
+"""Grassland ecology layer (P1 core interfaces plus P2 regional ecology)."""
 
 from .core import (
     GENE_INHERITANCE_BLEND,
@@ -32,8 +32,48 @@ from .core import (
     SpeciesSpec,
     region_key_for_cell,
 )
+from .defaults import (
+    DEFAULT_BEHAVIOR_MODULES,
+    DEFAULT_ECOLOGY_REGISTRY,
+    DEFAULT_SPECIES_MODULES,
+    default_ecology_registry,
+)
+from .forage import ForageField
+from .interest import (
+    DEFAULT_INTEREST_TTL_SECONDS,
+    DEFAULT_MAX_ACTIVE_LOCAL_REGIONS,
+    InterestRecord,
+    InterestTracker,
+)
+from .manager import (
+    ECOLOGY_VERSION,
+    EcologyConfig,
+    EcologyManager,
+    EcologyTickOutcome,
+    RegionState,
+)
+from .resources import LandEstimate, RegionLandEstimator
+from .traits import ForageTraits, PopulationTraits
 
 __all__ = [
+    "DEFAULT_BEHAVIOR_MODULES",
+    "DEFAULT_ECOLOGY_REGISTRY",
+    "DEFAULT_INTEREST_TTL_SECONDS",
+    "DEFAULT_MAX_ACTIVE_LOCAL_REGIONS",
+    "DEFAULT_SPECIES_MODULES",
+    "ECOLOGY_VERSION",
+    "EcologyConfig",
+    "EcologyManager",
+    "EcologyTickOutcome",
+    "ForageField",
+    "ForageTraits",
+    "InterestRecord",
+    "InterestTracker",
+    "LandEstimate",
+    "PopulationTraits",
+    "RegionLandEstimator",
+    "RegionState",
+    "default_ecology_registry",
     "GENE_INHERITANCE_BLEND",
     "GENE_INHERITANCE_PICK",
     "INHERITANCE_MODES",

@@ -33,15 +33,17 @@
 
 ## 世界实体与生物
 
-世界里有服务端权威的静态实体 **树（`tree`）** 和 **树莓丛（`raspberry_bush`）**，以及自主游荡的生物 **兔子（`rabbit`）**、**鸟（`bird`）** 和 **狐狸（`fox`）**。它们都由世界种子经 `SeedTree` 按区块惰性生成，使用稳定的实体/生物 ID，同一 seed 的结果可复现。新世界会立即生成出生区块的种群，其余区块在视野/观察查询或角色移动探测时填充。
+世界里有服务端权威的静态实体 **树（`tree`）** 和 **树莓丛（`raspberry_bush`）**，以及由区域生态（local 256×256 / macro 1024×1024）决定的生物 **兔子（`rabbit`）**、**鸟（`bird`）** 和 **狐狸（`fox`）**。静态实体由世界种子经 `SeedTree` 按区块惰性生成；生物由 `SeedTree` + 区域坐标确定性初始化，使用稳定的实体/生物 ID，同一 seed 的结果可复现。新世界会立即生成出生区块的静态实体，生物区域在 view/observe 登记兴趣时按需生成。
 
 - 树阻挡角色移动且不可采集；树莓丛可以穿过，只有成熟（`mature: true`）的树莓丛可以采集。
 - 树莓丛被采集后变为摘净状态并记录墙钟再生时间 `regrowAt`，默认 **60 秒**后由 `World.tick(now)` 恢复成熟；再生秒数可通过 `RASPBERRY_REGROW_SECONDS` 或 `World(raspberry_regrow_seconds=...)` / `World.raspberry_regrow_seconds` 配置。
 - 采集的实体入口是 `World.harvest_for_actor(actor_id, now=None)`（从角色当前格起按顺序找）和逐格的 `World.harvest_entity_at(actor_id, x, y, now=None)`；两者都会在摘取前检查角色物品栏是否能容纳树莓，返回 `{"item": "raspberry", "count": 1, "source": {...}}` 或 `None`。`source` 是采摘后的树莓丛 payload。按 E 的 `interact` 命令逐格调用树莓 hook，并在命令结果里把来源整理为 `{"kind": "entity", "type": "raspberry_bush", ...}`，同时把树莓放进角色物品栏。
-- 兔子在可走的陆地格上跳着游荡，狐狸在陆地上巡游，鸟可以飞越任意地形；生物不阻挡角色，也没有捕食、生态或物品交互。地面生物不会进入树格，也不会在游荡时为新到达的区块生成新生物（这些区块的生物仍由角色经过/观察查询时填充）。
-- `World.tick(now)` 是唯一的周期模拟入口：推进生物游荡、树莓再生、花丛再生（通过已注册的 tick 监听器）和其他监听器，状态变化会 bump world revision。真实服务端进程运行一个 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程，单元测试可以完全显式地 tick。核心 tick 变化由模拟线程按间隔保存；花丛恢复时沿用物品栏层已有的保存路径，会立即写盘一次。
+- 生物属于区域种群：P2 默认校准下，资源足够的 local 区域约承载 **4–10 只兔、1–3 对鸟**，macro 区域 **0–1 只狐**；资源不足（如全海区）时种群为 0。**不再按区块随机刷 0–2 只生物**。草和种子/昆虫 forage 区域场有有限 `G_max`、P0 版 logistic 再生和消耗接口；P2 暂不实现 P5 的个体能量/繁殖/遗传，也不做 P4 食物网抽样。
+- 兔/狐在陆地代理格上跳行/巡游，鸟可飞越任意地形；旧游荡仅作为 P5 之前的移动代理，基于区域人口而不是每区块刷新。生物不阻挡角色；地面代理不会在 tick 中生成新区块（已生成区块使用真实地形/树检查，未生成区块使用纯高程陆地代理）。
+- `World.tick(now)` 是唯一的周期模拟入口，但只推进**活跃 local 区域**：view/observe 请求矩形登记兴趣，多个请求取并集，TTL 默认 **60 秒**（可配置），默认最多 **16 个**活跃 local 区域（可配置），超出按最近兴趣确定性淘汰；非活跃区冻结。活跃区推进 forage 再生、区域内的生物个体、树莓再生、花丛再生（通过已注册的 tick 监听器）和其他监听器。真实服务端进程运行一个 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程，单元测试可以完全显式地 tick。核心 tick 变化由模拟线程按间隔保存；树莓/花丛恢复沿用各自已有的立即保存路径。
+- 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=...)` 配置）：`region_state(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`registry`、`to_payload()`。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场，不为了估计资源生成整区区块或逐格模拟。
 - 花丛再生通过 `World.add_tick_listener(callback)` 接入同一个 tick 循环（`World` 初始化时已注册）；回调签名是 `callback(world, now) -> int | bool`，返回状态变化数量。其他周期系统也应使用这个机制，不要另起线程。
-- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项。`world` 快照保持原来的字段。
+- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。`world` 快照保持原来的字段。
 
 ## 服务端 API v3
 
@@ -95,10 +97,30 @@
       {"id": "raspberry_bush:0:0:0", "kind": "raspberry_bush", "x": 5, "y": 6, "variant": 1, "mature": false, "regrowAt": 1760000000.0}
     ]
   },
-  "creatures": {
-    "populatedChunks": ["0,0"],
-    "list": [
-      {"id": "rabbit:0:0:0", "kind": "rabbit", "x": 7, "y": 8, "variant": 0, "facing": "east", "nextMoveAt": 1760000000.5, "sequence": 3}
+  "ecology": {
+    "version": 1,
+    "local": [
+      {
+        "x": 0,
+        "y": 0,
+        "forage": {
+          "grass": {"gMax": 26624.0, "biomass": 13312.0, "regenerationRate": 0.05},
+          "seeds_insects": {"gMax": 29696.0, "biomass": 14848.0, "regenerationRate": 0.08}
+        },
+        "populations": {"bird": 2, "rabbit": 7},
+        "agents": [
+          {"id": "rabbit:0:0:0:0", "kind": "rabbit", "x": 7, "y": 8, "variant": 0, "facing": "east", "nextMoveAt": 1760000000.5, "sequence": 3}
+        ]
+      }
+    ],
+    "macro": [
+      {
+        "x": 0,
+        "y": 0,
+        "forage": {"grass": {"gMax": 471040.0, "biomass": 235520.0, "regenerationRate": 0.05}},
+        "populations": {"fox": 1},
+        "homeLocal": {"fox": "0,0"}
+      }
     ]
   },
   "inventories": {
@@ -111,7 +133,7 @@
 }
 ```
 
-`entities`、`creatures`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体/生物层在之后按区块惰性补全，所有现有角色得到空物品栏；新存档总是写出它们。`entities` / `creatures` 的 `populatedChunks` 记录已经生成过种群的区块，`list` 保存当前实体/生物（payload 与快照中的同名对象一致）；`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间或实体/生物数据无效会报 `SaveError`。
+`entities`、`ecology`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体；`ecology` 带 `version`（当前为 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体或生态数据无效会报 `SaveError`。
 
 运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 

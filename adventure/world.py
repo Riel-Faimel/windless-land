@@ -27,7 +27,12 @@ from .actors import (
     SpawnOutcome,
     normalize_actor_kind,
 )
-from .creatures import Creature, CreatureManager
+from .creatures import Creature
+from .ecology import (
+    EcologyConfig,
+    EcologyManager,
+    EcologyRegistry,
+)
 from .entities import (
     HARVEST_ITEM_ID,
     Entity,
@@ -170,6 +175,12 @@ class World:
         flower_regrowth_seconds: float | None = None,
         entities: Mapping[str, Any] | None = None,
         creatures: Mapping[str, Any] | None = None,
+        ecology: Mapping[str, Any] | None = None,
+        ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
+        ecology_clock: Callable[[], float] | None = None,
+        ecology_registry: EcologyRegistry | None = None,
+        interest_ttl_seconds: float | None = None,
+        max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -198,14 +209,30 @@ class World:
             state=entities,
             regrow_seconds=raspberry_regrow_seconds,
         )
-        self._creature_manager = CreatureManager(
-            self._seed_tree,
-            self._chunk_manager,
-            tree_at=lambda x, y: self._entity_manager.blocking_at(x, y) is not None,
-            state=creatures,
-        )
+        # ``creatures`` is the legacy top-level save key.  P2 ignores it on
+        # purpose; old animal counts are replaced by regional ecology state.
+        del creatures
         self._actor_manager = ActorManager(
             default_actors, terrain=_WorldTerrainProbe(self)
+        )
+        if ecology_config is None:
+            resolved_config = EcologyConfig()
+        elif isinstance(ecology_config, EcologyConfig):
+            resolved_config = ecology_config
+        elif isinstance(ecology_config, Mapping):
+            resolved_config = EcologyConfig(**dict(ecology_config))
+        else:
+            raise TypeError("ecology_config must be an EcologyConfig, mapping or None")
+        if interest_ttl_seconds is not None:
+            resolved_config.interest_ttl_seconds = interest_ttl_seconds
+        if max_active_local_regions is not None:
+            resolved_config.max_active_local_regions = max_active_local_regions
+        self._ecology = EcologyManager(
+            self,
+            registry=ecology_registry,
+            config=resolved_config,
+            clock=ecology_clock,
+            state=ecology,
         )
         self._dirty = False
         self._tick_listeners: list[Callable[[Any, float], Any]] = []
@@ -260,7 +287,7 @@ class World:
                     raise ValueError(f"invalid flower regrowth time {when!r}")
                 self._flower_regrowth[cell] = float(when)
         # Flower regrowth participates in the same explicit tick as the
-        # entity/creature simulation.
+        # entity/regional ecology simulation.
         self._tick_listeners.append(self._on_tick_flower_regrowth)
 
     # -------------------------------------------------------------- managers
@@ -281,9 +308,14 @@ class World:
         return self._entity_manager
 
     @property
-    def creature_manager(self) -> CreatureManager:
-        """The composed creature manager (read-only facade)."""
-        return self._creature_manager
+    def creature_manager(self) -> EcologyManager:
+        """Compatibility facade: region ecology now owns individual creatures."""
+        return self._ecology
+
+    @property
+    def ecology(self) -> EcologyManager:
+        """The composed regional ecology manager (P2)."""
+        return self._ecology
 
     @property
     def chunks(self) -> Mapping[tuple[int, int], Chunk]:
@@ -301,6 +333,11 @@ class World:
         name: str | None = None,
         world_id: str | None = None,
         generator_id: str | None = None,
+        ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
+        ecology_clock: Callable[[], float] | None = None,
+        ecology_registry: EcologyRegistry | None = None,
+        interest_ttl_seconds: float | None = None,
+        max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
     ) -> "World":
         seed_text = random_seed() if seed is None else normalize_seed(seed)
@@ -310,11 +347,16 @@ class World:
             name=name,
             world_id=world_id,
             generator_id=generator_id,
+            ecology_config=ecology_config,
+            ecology_clock=ecology_clock,
+            ecology_registry=ecology_registry,
+            interest_ttl_seconds=interest_ttl_seconds,
+            max_active_local_regions=max_active_local_regions,
             raspberry_regrow_seconds=raspberry_regrow_seconds,
         )
-        # The spawn chunk is the first "visible" region; its entities and
-        # creatures are materialized immediately so a new world already owns
-        # their authoritative state.  Other chunks stay lazy.
+        # The spawn chunk is the first "visible" region; its entities are
+        # materialized immediately.  Regional creature populations are created
+        # lazily when the region becomes an active view/observe interest.
         with world._lock:
             spawn_actor = world.actors[0]
             world._populate_chunk(
@@ -331,6 +373,11 @@ class World:
         *,
         seed: str | None = None,
         force_new: bool = False,
+        ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
+        ecology_clock: Callable[[], float] | None = None,
+        ecology_registry: EcologyRegistry | None = None,
+        interest_ttl_seconds: float | None = None,
+        max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
     ) -> "World":
         path = Path(save_path)
@@ -338,10 +385,21 @@ class World:
             return cls.create(
                 seed=seed,
                 save_path=path,
+                ecology_config=ecology_config,
+                ecology_clock=ecology_clock,
+                ecology_registry=ecology_registry,
+                interest_ttl_seconds=interest_ttl_seconds,
+                max_active_local_regions=max_active_local_regions,
                 raspberry_regrow_seconds=raspberry_regrow_seconds,
             )
         return cls.load(
-            path, raspberry_regrow_seconds=raspberry_regrow_seconds
+            path,
+            ecology_config=ecology_config,
+            ecology_clock=ecology_clock,
+            ecology_registry=ecology_registry,
+            interest_ttl_seconds=interest_ttl_seconds,
+            max_active_local_regions=max_active_local_regions,
+            raspberry_regrow_seconds=raspberry_regrow_seconds,
         )
 
     @classmethod
@@ -349,6 +407,11 @@ class World:
         cls,
         save_path: str | Path,
         *,
+        ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
+        ecology_clock: Callable[[], float] | None = None,
+        ecology_registry: EcologyRegistry | None = None,
+        interest_ttl_seconds: float | None = None,
+        max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
     ) -> "World":
         path = Path(save_path)
@@ -462,11 +525,16 @@ class World:
                 inventories=inventories,
                 flower_regrowth=flower_regrowth,
                 entities=payload.get("entities"),
-                creatures=payload.get("creatures"),
+                ecology=payload.get("ecology"),
+                ecology_config=ecology_config,
+                ecology_clock=ecology_clock,
+                ecology_registry=ecology_registry,
+                interest_ttl_seconds=interest_ttl_seconds,
+                max_active_local_regions=max_active_local_regions,
                 raspberry_regrow_seconds=raspberry_regrow_seconds,
             )
         except (TypeError, ValueError) as error:
-            raise SaveError(f"存档中的实体或生物数据无效: {error}") from error
+            raise SaveError(f"存档中的实体或生态数据无效: {error}") from error
         return world
 
     # -------------------------------------------------------------- geometry
@@ -509,7 +577,7 @@ class World:
     @property
     def creatures(self) -> tuple[Creature, ...]:
         with self._lock:
-            return self._creature_manager.creatures
+            return self._ecology.creatures
 
     def entity(self, entity_id: str) -> Entity | None:
         with self._lock:
@@ -517,7 +585,7 @@ class World:
 
     def creature(self, creature_id: str) -> Creature | None:
         with self._lock:
-            return self._creature_manager.get(creature_id)
+            return self._ecology.get(creature_id)
 
     @property
     def raspberry_regrow_seconds(self) -> float:
@@ -564,7 +632,7 @@ class World:
             return chunk, created
 
     def ensure_rect(self, x0: int, y0: int, width: int, height: int, *, save: bool = True) -> int:
-        """Generate missing chunks and lazily populate their entities/creatures."""
+        """Generate missing chunks and lazily populate their static entities."""
         with self._lock:
             created = self._chunk_manager.ensure_rect(x0, y0, width, height)
             populated = self._populate_rect(x0, y0, width, height)
@@ -586,9 +654,12 @@ class World:
         cy: int,
         *,
         populate_entities: bool = True,
-        populate_creatures: bool = True,
     ) -> bool:
-        """Lazily materialize one chunk's population; return whether it changed."""
+        """Lazily materialize one chunk's static entities; return whether it changed.
+
+        Creatures are regional-ecology state in P2 and are not spawned per
+        chunk; chunk generation only materializes terrain and static entities.
+        """
         with self._lock:
             chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
             if created:
@@ -597,8 +668,6 @@ class World:
             occupied = self._actor_positions()
             changed = False
             if populate_entities and self._entity_manager.populate_chunk(chunk, occupied):
-                changed = True
-            if populate_creatures and self._creature_manager.populate_chunk(chunk, occupied):
                 changed = True
             if changed:
                 self._bump_revision(1)
@@ -627,18 +696,30 @@ class World:
             return walkable, created
 
     def _probe_creature_surface(self, x: int, y: int) -> tuple[bool, bool]:
-        """Ground-creature probe: never spawns more creatures while wandering."""
+        """Cheap ground-agent probe that never materializes terrain chunks.
+
+        Already-generated chunks keep exact terrain/tree checks.  Outside them
+        the elevation-only land proxy is used, so a tick cannot trigger
+        expensive chunk generation for agents scattered across a region.
+        """
         with self._lock:
-            walkable, created = self._chunk_manager.probe_walkable(x, y)
-            if walkable:
-                self._populate_chunk(
-                    x // CHUNK_SIZE,
-                    y // CHUNK_SIZE,
-                    populate_creatures=False,
+            cx, cy = x // CHUNK_SIZE, y // CHUNK_SIZE
+            chunk = self._chunk_manager.chunks.get((cx, cy))
+            if chunk is not None:
+                walkable = self._chunk_manager.is_walkable(
+                    chunk.tile(x % CHUNK_SIZE, y % CHUNK_SIZE)
                 )
-                if self._entity_manager.blocking_at(x, y) is not None:
-                    walkable = False
-            return walkable, created
+                if walkable:
+                    if not self._entity_manager.is_populated(cx, cy):
+                        self._populate_chunk(cx, cy)
+                    if self._entity_manager.blocking_at(x, y) is not None:
+                        walkable = False
+                return walkable, False
+            try:
+                elevation = self._chunk_manager.field_model.elevation.elevation(x, y)
+            except Exception:  # noqa: BLE001 - fall back to blocked if proxy fails
+                return False, False
+            return float(elevation) > 0.0, False
 
     def tile_code(self, x: int, y: int) -> int:
         with self._lock:
@@ -895,7 +976,7 @@ class World:
     def creatures_at(self, x: int, y: int) -> tuple[Creature, ...]:
         """Return creatures currently standing on one cell."""
         with self._lock:
-            return self._creature_manager.at(x, y)
+            return self._ecology.at(x, y)
 
     def harvest_for_actor(
         self,
@@ -979,6 +1060,45 @@ class World:
                 "source": harvested.to_dict(),
             }
 
+    # -------------------------------------------------------------- regional ecology (P2)
+
+    def active_local_regions(self, *, now: float | None = None) -> tuple[Any, ...]:
+        """Return currently active local regions after TTL pruning."""
+        with self._lock:
+            return self._ecology.active_local_regions(now)
+
+    def register_interest_rect(
+        self,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        *,
+        now: float | None = None,
+    ) -> tuple[Any, ...]:
+        """Register a cell rectangle as active interest (view/observe use this)."""
+        with self._lock:
+            return self._ecology.register_interest_rect(
+                x0, y0, x1, y1, now=now
+            )
+
+    def consume_forage(
+        self,
+        region: Any,
+        forage_key: str,
+        amount: float,
+        *,
+        now: float | None = None,
+    ) -> float:
+        """Consume regional forage biomass (P5 feeding hook); return taken."""
+        with self._lock:
+            consumed = self._ecology.consume_forage(
+                region, forage_key, amount, now=now
+            )
+            if consumed > 0.0:
+                self._dirty = True
+            return consumed
+
     # -------------------------------------------------------------- shared simulation
 
     @property
@@ -1004,25 +1124,37 @@ class World:
             self._tick_listeners.remove(listener)
 
     def tick(self, now: float | None = None) -> dict[str, Any]:
-        """Advance server-authoritative entities and creatures to wall-clock *now*.
+        """Advance entities and active regional ecology to wall-clock *now*.
 
-        The tick is explicit and never starts a background thread; the server
-        process owns the shared :class:`WorldSimulation` loop.  Core entity and
-        creature changes are saved by the simulation loop's cadence; a tick
-        listener may persist its own changes (flower regrowth does).
+        Only local regions with unexpired view/observe interest are advanced;
+        inactive regions stay frozen.  The tick is explicit and never starts a
+        background thread; the server process owns the shared
+        :class:`WorldSimulation` loop.  Core entity/creature changes are saved
+        by the simulation loop's cadence; a tick listener may persist its own
+        changes (flower regrowth does).  Regional forage can also change
+        without a revision bump because it is not part of the creature
+        projection; it still marks the world dirty for the save cadence.
         """
-        current = time.time() if now is None else _coerce_timestamp(now)
+        current = self._ecology.now() if now is None else _coerce_timestamp(now)
         with self._lock:
             revision_before = self.revision
             regrown = self._entity_manager.regrow(current)
-            outcome = self._creature_manager.advance(
+            outcome = self._ecology.advance(
                 current, self._probe_creature_surface
             )
             if regrown:
                 self._bump_revision(regrown)
-            if outcome.changed or outcome.generated:
-                self._bump_revision(outcome.changed + outcome.generated)
-            if regrown or outcome.changed or outcome.generated:
+            if outcome.creatures_changed or outcome.generated_chunks:
+                self._bump_revision(
+                    outcome.creatures_changed + outcome.generated_chunks
+                )
+            if (
+                regrown
+                or outcome.creatures_changed
+                or outcome.generated_chunks
+                or outcome.forage_changed
+                or outcome.state_changed
+            ):
                 self._dirty = True
             listener_changes = 0
             for listener in tuple(self._tick_listeners):
@@ -1034,10 +1166,13 @@ class World:
                 "changed": self.revision != revision_before,
                 "revision": self.revision,
                 "bushesRegrown": regrown,
-                "creaturesChanged": outcome.changed,
-                "creaturesMoved": outcome.moved,
-                "generatedChunks": outcome.generated,
+                "creaturesChanged": outcome.creatures_changed,
+                "creaturesMoved": outcome.creatures_moved,
+                "generatedChunks": outcome.generated_chunks,
                 "listenerChanges": listener_changes,
+                "activeRegions": outcome.active_regions,
+                "ecologyRegionsAdvanced": outcome.regions_advanced,
+                "forageChanged": outcome.forage_changed,
             }
 
     # -------------------------------------------------------------- actor operations
@@ -1222,8 +1357,14 @@ class World:
         center_actor_id: str,
         view_width: int = 21,
         view_height: int = 11,
+        *,
+        now: float | None = None,
     ) -> dict[str, Any]:
-        """Return a full viewport centered on one actor."""
+        """Return a full viewport centered on one actor.
+
+        The viewport rectangle registers local-region interest (with the
+        ecology clock, or explicit *now*) so only viewed regions stay active.
+        """
         for label, value in (("view_width", view_width), ("view_height", view_height)):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{label} must be an integer")
@@ -1231,15 +1372,24 @@ class World:
             raise ValueError("view dimensions must be positive")
         if view_width > CLIENT_VIEW_MAX_WIDTH or view_height > CLIENT_VIEW_MAX_HEIGHT:
             raise ValueError("view dimensions are too large")
+        registration_now = (
+            self._ecology.now() if now is None else _coerce_timestamp(now)
+        )
 
         with self._lock:
             center = self.require_actor(center_actor_id)
             x0 = center.x - view_width // 2
             y0 = center.y - view_height // 2
             generated = self.ensure_rect(x0, y0, view_width, view_height)
-            tiles, walkable = self._rect_tiles(x0, y0, view_width, view_height)
             x1 = x0 + view_width - 1
             y1 = y0 + view_height - 1
+            if self._ecology.note_interest_rect(
+                x0, y0, x1, y1, now=registration_now
+            ):
+                self._bump_revision(1)
+                self._dirty = True
+                self.save()
+            tiles, walkable = self._rect_tiles(x0, y0, view_width, view_height)
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -1258,7 +1408,9 @@ class World:
                 ],
                 "creatures": [
                     creature.to_dict()
-                    for creature in self._creature_manager.in_rect(x0, y0, x1, y1)
+                    for creature in self._ecology.creatures_in_rect(
+                        x0, y0, x1, y1
+                    )
                 ],
                 "view": {
                     "x0": x0,
@@ -1276,17 +1428,23 @@ class World:
         self,
         center_actor_id: str,
         radius: int = 2,
+        *,
+        now: float | None = None,
     ) -> dict[str, Any]:
         """Return the compact observation around one actor.
 
         The world metadata and full actor list are still returned, so a
         controller can detect a world switch even if its actor ID no longer
-        exists in the new world.
+        exists in the new world.  A present actor registers observation-area
+        interest for the active-region TTL.
         """
         if isinstance(radius, bool) or not isinstance(radius, int):
             raise ValueError("radius must be an integer")
         if radius < 1 or radius > 8:
             raise ValueError("radius must be between 1 and 8")
+        registration_now = (
+            self._ecology.now() if now is None else _coerce_timestamp(now)
+        )
 
         with self._lock:
             center = self.actor(center_actor_id)
@@ -1298,6 +1456,14 @@ class World:
                 x0 = center.x - radius
                 y0 = center.y - radius
                 self.ensure_rect(x0, y0, width, width)
+                x1 = x0 + width - 1
+                y1 = y0 + width - 1
+                if self._ecology.note_interest_rect(
+                    x0, y0, x1, y1, now=registration_now
+                ):
+                    self._bump_revision(1)
+                    self._dirty = True
+                    self.save()
                 tiles, walkable = self._rect_tiles(x0, y0, width, width)
                 area = {
                     "x0": x0,
@@ -1307,15 +1473,15 @@ class World:
                     "tiles": tiles,
                     "walkable": walkable,
                 }
-                x1 = x0 + width - 1
-                y1 = y0 + width - 1
                 entities_payload = [
                     entity.to_dict()
                     for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
                 ]
                 creatures_payload = [
                     creature.to_dict()
-                    for creature in self._creature_manager.in_rect(x0, y0, x1, y1)
+                    for creature in self._ecology.creatures_in_rect(
+                        x0, y0, x1, y1
+                    )
                 ]
             return {
                 "worldId": self.world_id,
@@ -1353,7 +1519,7 @@ class World:
                 "chunkSize": CHUNK_SIZE,
                 "actors": [actor.to_dict() for actor in self._actor_manager.actors],
                 "entities": self._entity_manager.to_payload(),
-                "creatures": self._creature_manager.to_payload(),
+                "ecology": self._ecology.to_payload(),
                 "chunks": self._chunk_manager.save_payload(),
                 "inventories": self._inventories.to_payload(actor_ids),
                 "flower_regrowth": {

@@ -1,9 +1,11 @@
-"""Server-authoritative wandering creatures: rabbits, birds and foxes.
+"""Individual wandering creatures and their deterministic movement pool.
 
-Creatures are generated lazily per chunk from the world's :class:`SeedTree`
-and then wander autonomously when the server drives ``World.tick(now)``.
-Rabbits hop, birds fly (ignoring terrain) and foxes patrol.  There is no
-predation, ecology or item interaction.  Creatures never block actors.
+P2 owns *where* creatures come from: the regional ecology manager decides a
+local region's population targets from forage/carrying capacity and creates
+the individual :class:`Creature` records.  This module no longer spawns
+creatures per chunk; it only owns a small pool of already-created individuals
+and the deterministic wandering proxy used until the P5 agent behaviour
+system replaces it.
 
 All random choices are pure functions of the world seed tree, the creature's
 stable id and its movement sequence, so the same seed and tick timestamps
@@ -18,7 +20,6 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .seeds import seed_value
-from .terrain import CHUNK_SIZE, Chunk, chunk_key, parse_chunk_key
 from .terrain.root.derive import SeedTree, unit_from_seed
 from .validation import require_int
 
@@ -35,42 +36,84 @@ FACING_DELTAS = {
     "south": (0, 1),
     "west": (-1, 0),
 }
-FLYING_KINDS = frozenset({BIRD_KIND})
 MAX_CREATURE_ID_LENGTH = 128
 #: Maximum movement actions one creature may take in a single tick (catch-up cap).
 MAX_ACTIONS_PER_TICK = 4
 
-#: Per-chunk count thresholds per kind: u<t0 -> 0, u<t1 -> 1, otherwise 2.
-CREATURE_COUNT_THRESHOLDS = {
-    RABBIT_KIND: (0.30, 0.85),
-    BIRD_KIND: (0.35, 0.90),
-    FOX_KIND: (0.70, 0.95),
-}
-#: Seconds between movement actions: base + span * roll.
-CREATURE_CADENCE = {
-    RABBIT_KIND: (0.75, 0.55),
-    BIRD_KIND: (0.55, 0.50),
-    FOX_KIND: (1.00, 0.70),
-}
-#: Chance to pick a new facing for an action (otherwise keep the current one).
-CREATURE_TURN_CHANCE = {
-    RABBIT_KIND: 0.50,
-    BIRD_KIND: 0.40,
-    FOX_KIND: 0.30,
-}
-CREATURE_STRIDE_TWO_CHANCE = {
-    RABBIT_KIND: 0.35,
-    FOX_KIND: 0.45,
-}
-
-CREATURE_COUNT_LABEL = "creatures/v1/count"
-CREATURE_PICK_LABEL = "creatures/v1/pick"
-CREATURE_VARIANT_LABEL = "creatures/v1/variant"
-CREATURE_FACING_LABEL = "creatures/v1/initial-facing"
 CREATURE_TURN_LABEL = "creatures/v1/turn"
 CREATURE_DIRECTION_LABEL = "creatures/v1/direction"
 CREATURE_STRIDE_LABEL = "creatures/v1/stride"
 CREATURE_CADENCE_LABEL = "creatures/v1/cadence"
+
+
+@dataclass(frozen=True, slots=True)
+class MovementTraits:
+    """Data-driven wandering proxy parameters for one species' render kind.
+
+    ``stride_options``/``stride_weights`` describe the stride distribution; the
+    P2 defaults reproduce the previous rabbit/bird/fox wandering cadence.  P5
+    can replace this proxy with the real behaviour system without changing
+    where populations come from.
+    """
+
+    flies: bool = False
+    cadence_base: float = 1.0
+    cadence_span: float = 0.5
+    turn_chance: float = 0.4
+    stride_options: tuple[int, ...] = (1, 2)
+    stride_weights: tuple[float, ...] = (0.65, 0.35)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.flies, bool):
+            raise ValueError("movement flies must be a boolean")
+        for label, value in (
+            ("cadence_base", self.cadence_base),
+            ("cadence_span", self.cadence_span),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"movement {label} must be a number")
+            if not math.isfinite(float(value)) or float(value) < 0.0:
+                raise ValueError(f"movement {label} must be finite and non-negative")
+        if float(self.cadence_base) <= 0.0:
+            raise ValueError("movement cadence_base must be positive")
+        if (
+            isinstance(self.turn_chance, bool)
+            or not isinstance(self.turn_chance, (int, float))
+            or not math.isfinite(float(self.turn_chance))
+            or not 0.0 <= float(self.turn_chance) <= 1.0
+        ):
+            raise ValueError("movement turn_chance must be between 0 and 1")
+        options = tuple(self.stride_options)
+        weights = tuple(self.stride_weights)
+        if not options or len(options) != len(weights):
+            raise ValueError(
+                "movement stride_options and stride_weights must have equal non-zero length"
+            )
+        for option in options:
+            if isinstance(option, bool) or not isinstance(option, int) or option < 1:
+                raise ValueError("movement stride options must be positive integers")
+        for weight in weights:
+            if (
+                isinstance(weight, bool)
+                or not isinstance(weight, (int, float))
+                or not math.isfinite(float(weight))
+                or float(weight) < 0.0
+            ):
+                raise ValueError("movement stride weights must be finite and non-negative")
+        if sum(float(weight) for weight in weights) <= 0.0:
+            raise ValueError("movement stride weights must have a positive sum")
+        object.__setattr__(self, "stride_options", options)
+        object.__setattr__(self, "stride_weights", weights)
+
+    def choose_stride(self, roll: float) -> int:
+        total = sum(float(weight) for weight in self.stride_weights)
+        target = max(0.0, min(1.0, float(roll))) * total
+        cumulative = 0.0
+        for option, weight in zip(self.stride_options, self.stride_weights):
+            cumulative += float(weight)
+            if target < cumulative:
+                return option
+        return self.stride_options[-1]
 
 
 def _normalize_creature_id(value: Any) -> str:
@@ -108,7 +151,7 @@ def _normalize_next_move_at(value: Any) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Creature:
-    """One wandering creature."""
+    """One wandering creature (individual projected into snapshots)."""
 
     creature_id: str
     creature_kind: str
@@ -180,44 +223,42 @@ class Creature:
 
 @dataclass(frozen=True, slots=True)
 class CreatureTickOutcome:
-    """Summary of one creature simulation step."""
+    """Summary of one agent-pool simulation step."""
 
     changed: int = 0
     moved: int = 0
     generated: int = 0
 
 
-class CreatureManager:
-    """Owns creatures, lazy per-chunk population and deterministic wandering."""
+class CreatureAgentPool:
+    """Owns a region's individual creatures and advances only that pool.
+
+    Population membership is decided upstream by ``EcologyManager``.  This
+    class has no chunk-population code: creating agents is explicit through
+    :meth:`add`, and movement uses the supplied movement profile per kind.
+    """
 
     def __init__(
         self,
         seed_tree: SeedTree,
-        terrain: Any,
-        *,
-        tree_at: Callable[[int, int], bool] | None = None,
-        state: Mapping[str, Any] | None = None,
+        movement: Mapping[str, MovementTraits],
+        creatures: Iterable[Creature] = (),
     ) -> None:
+        if not isinstance(seed_tree, SeedTree):
+            raise TypeError("seed_tree must be a SeedTree")
         self._seed_tree = seed_tree
-        self._terrain = terrain
-        self._tree_at = tree_at if tree_at is not None else lambda _x, _y: False
+        self._movement = dict(movement)
         self._creatures: dict[str, Creature] = {}
-        self._populated: set[tuple[int, int]] = set()
-        if state is not None:
-            self._load(state)
+        for creature in creatures:
+            if not isinstance(creature, Creature):
+                raise TypeError("creatures must contain Creature instances")
+            self.add(creature)
 
     # -------------------------------------------------------------- access
 
     @property
     def creatures(self) -> tuple[Creature, ...]:
         return tuple(self._creatures[key] for key in sorted(self._creatures))
-
-    @property
-    def populated_chunks(self) -> tuple[tuple[int, int], ...]:
-        return tuple(sorted(self._populated))
-
-    def is_populated(self, cx: int, cy: int) -> bool:
-        return (cx, cy) in self._populated
 
     def get(self, creature_id: str) -> Creature | None:
         return self._creatures.get(creature_id)
@@ -236,120 +277,32 @@ class CreatureManager:
             if x0 <= creature.x <= x1 and y0 <= creature.y <= y1
         ]
 
-    # -------------------------------------------------------------- lazy population
+    def add(self, creature: Creature) -> None:
+        if not isinstance(creature, Creature):
+            raise TypeError("creature must be a Creature")
+        if creature.creature_id in self._creatures:
+            raise ValueError(f"duplicate creature id {creature.creature_id!r}")
+        if creature.creature_kind not in self._movement:
+            raise ValueError(
+                f"creature kind {creature.creature_kind!r} has no movement traits"
+            )
+        self._creatures[creature.creature_id] = creature
+
+    def remove(self, creature_id: str) -> Creature | None:
+        return self._creatures.pop(creature_id, None)
+
+    # -------------------------------------------------------------- movement
 
     def _roll(self, label: str, creature_id: str, sequence: int) -> float:
         return unit_from_seed(
             self._seed_tree.derive(label, seed_value(creature_id), sequence)
         )
 
-    def _chunk_count(self, cx: int, cy: int, kind_index: int) -> int:
-        kind = CREATURE_KINDS[kind_index]
-        low, high = CREATURE_COUNT_THRESHOLDS[kind]
-        roll = self._seed_tree.unit(CREATURE_COUNT_LABEL, cx, cy, kind_index)
-        if roll < low:
-            return 0
-        if roll < high:
-            return 1
-        return 2
-
-    def _candidates(
-        self,
-        kind: str,
-        chunk: Chunk,
-        occupied: set[tuple[int, int]],
-    ) -> list[tuple[int, int]]:
-        registry = self._terrain.registry
-        cells: list[tuple[int, int]] = []
-        flying = kind in FLYING_KINDS
-        for local_y in range(CHUNK_SIZE):
-            y = chunk.cy * CHUNK_SIZE + local_y
-            for local_x in range(CHUNK_SIZE):
-                x = chunk.cx * CHUNK_SIZE + local_x
-                if (x, y) in occupied:
-                    continue
-                if not flying:
-                    code = chunk.tile(local_x, local_y)
-                    if not registry.is_walkable(code):
-                        continue
-                    if self._tree_at(x, y):
-                        continue
-                cells.append((x, y))
-        return cells
-
-    def populate_chunk(
-        self,
-        chunk: Chunk,
-        occupied: Iterable[tuple[int, int]] = (),
-    ) -> bool:
-        """Place this chunk's creatures once; return whether it was new."""
-        key = (chunk.cx, chunk.cy)
-        if key in self._populated:
-            return False
-        blocked = set(occupied)
-        used_cells: set[tuple[int, int]] = set()
-        for kind_index, kind in enumerate(CREATURE_KINDS):
-            count = self._chunk_count(chunk.cx, chunk.cy, kind_index)
-            if count <= 0:
-                continue
-            candidates = self._candidates(kind, chunk, blocked | used_cells)
-            if not candidates:
-                continue
-            for index in range(count):
-                start = int(
-                    self._seed_tree.unit(
-                        CREATURE_PICK_LABEL, chunk.cx, chunk.cy, kind_index, index
-                    )
-                    * len(candidates)
-                )
-                chosen: tuple[int, int] | None = None
-                for offset in range(len(candidates)):
-                    cell = candidates[(start + offset) % len(candidates)]
-                    if cell not in used_cells:
-                        chosen = cell
-                        break
-                if chosen is None:
-                    break
-                used_cells.add(chosen)
-                x, y = chosen
-                variant = int(
-                    self._seed_tree.unit(
-                        CREATURE_VARIANT_LABEL,
-                        chunk.cx,
-                        chunk.cy,
-                        kind_index,
-                        index,
-                    )
-                    * CREATURE_VARIANTS[kind]
-                )
-                facing_roll = self._seed_tree.unit(
-                    CREATURE_FACING_LABEL, chunk.cx, chunk.cy, kind_index, index
-                )
-                facing = FACINGS[int(facing_roll * len(FACINGS)) % len(FACINGS)]
-                creature = Creature(
-                    f"{kind}:{chunk.cx}:{chunk.cy}:{index}",
-                    kind,
-                    x,
-                    y,
-                    variant,
-                    facing,
-                    next_move_at=0.0,
-                    sequence=0,
-                )
-                self._add(creature)
-        self._populated.add(key)
-        return True
-
-    def _add(self, creature: Creature) -> None:
-        if creature.creature_id in self._creatures:
-            raise ValueError(f"duplicate creature id {creature.creature_id!r}")
-        self._creatures[creature.creature_id] = creature
-
-    # -------------------------------------------------------------- wandering
-
     def _cadence(self, kind: str, creature_id: str, sequence: int) -> float:
-        base, span = CREATURE_CADENCE[kind]
-        return base + span * self._roll(CREATURE_CADENCE_LABEL, creature_id, sequence)
+        traits = self._movement[kind]
+        return float(traits.cadence_base) + float(traits.cadence_span) * self._roll(
+            CREATURE_CADENCE_LABEL, creature_id, sequence
+        )
 
     def _action(
         self,
@@ -357,32 +310,24 @@ class CreatureManager:
         probe: Callable[[int, int], tuple[bool, bool]],
     ) -> tuple[Creature, int, bool]:
         kind = creature.creature_kind
+        traits = self._movement[kind]
         sequence = creature.sequence
         facing = creature.facing
         if self._roll(CREATURE_TURN_LABEL, creature.creature_id, sequence) < (
-            CREATURE_TURN_CHANCE[kind]
+            float(traits.turn_chance)
         ):
             roll = self._roll(CREATURE_DIRECTION_LABEL, creature.creature_id, sequence)
             facing = FACINGS[int(roll * len(FACINGS)) % len(FACINGS)]
-        if kind in FLYING_KINDS:
-            stride_roll = self._roll(
-                CREATURE_STRIDE_LABEL, creature.creature_id, sequence
-            )
-            stride = 1 + int(stride_roll * 3) % 3
-        else:
-            stride = 1 + (
-                1
-                if self._roll(CREATURE_STRIDE_LABEL, creature.creature_id, sequence)
-                < CREATURE_STRIDE_TWO_CHANCE[kind]
-                else 0
-            )
+        stride = traits.choose_stride(
+            self._roll(CREATURE_STRIDE_LABEL, creature.creature_id, sequence)
+        )
         dx, dy = FACING_DELTAS[facing]
         x, y = creature.x, creature.y
         moved = 0
         generated = 0
         for _ in range(stride):
             target_x, target_y = x + dx, y + dy
-            if kind in FLYING_KINDS:
+            if traits.flies:
                 allowed = True
             else:
                 allowed, created = probe(target_x, target_y)
@@ -402,12 +347,24 @@ class CreatureManager:
         )
         return updated, generated, moved > 0
 
+    def reduce_backlog(self, now: float) -> int:
+        """Keep frozen-time catch-up bounded when a region becomes active again."""
+        changed = 0
+        for creature_id in sorted(self._creatures):
+            creature = self._creatures[creature_id]
+            if 0.0 < creature.next_move_at < now:
+                self._creatures[creature_id] = replace(
+                    creature, next_move_at=now
+                )
+                changed += 1
+        return changed
+
     def advance(
         self,
         now: float,
         probe: Callable[[int, int], tuple[bool, bool]],
     ) -> CreatureTickOutcome:
-        """Advance every creature to *now* deterministically."""
+        """Advance every creature in this pool to *now* deterministically."""
         changed = 0
         moved = 0
         generated = 0
@@ -415,7 +372,7 @@ class CreatureManager:
             before = self._creatures[creature_id]
             creature = before
             if creature.next_move_at <= 0.0:
-                # Freshly populated (or legacy) creatures start on the next tick.
+                # Freshly spawned creatures start on the first active tick.
                 creature = replace(creature, next_move_at=now)
             actions = 0
             while now >= creature.next_move_at and actions < MAX_ACTIONS_PER_TICK:
@@ -425,8 +382,8 @@ class CreatureManager:
                 if did_move:
                     moved += 1
             if now >= creature.next_move_at:
-                # The server was asleep for longer than the catch-up window;
-                # drop the backlog instead of simulating every missed step.
+                # The region/agent was idle for longer than the catch-up
+                # window; drop the backlog instead of simulating every step.
                 cadence = self._cadence(
                     creature.creature_kind, creature.creature_id, creature.sequence
                 )
@@ -438,54 +395,31 @@ class CreatureManager:
 
     # -------------------------------------------------------------- persistence
 
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "populatedChunks": [
-                chunk_key(cx, cy) for cx, cy in sorted(self._populated)
-            ],
-            "list": [creature.to_dict() for creature in self.creatures],
-        }
+    def to_list(self) -> list[dict[str, Any]]:
+        return [creature.to_dict() for creature in self.creatures]
 
-    def _load(self, state: Mapping[str, Any]) -> None:
-        if not isinstance(state, Mapping):
-            raise ValueError("creatures state must be an object")
-        raw_chunks = state.get("populatedChunks", [])
-        if not isinstance(raw_chunks, list):
-            raise ValueError("creatures.populatedChunks must be a list")
-        populated: set[tuple[int, int]] = set()
-        for key in raw_chunks:
-            try:
-                cx, cy = parse_chunk_key(key)
-            except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"invalid creatures populated chunk {key!r}"
-                ) from error
-            populated.add((cx, cy))
-        raw_items = state.get("list", [])
-        if not isinstance(raw_items, list):
-            raise ValueError("creatures.list must be a list")
-        for item in raw_items:
-            creature = Creature.from_dict(item)
-            self._add(creature)
-            populated.add(
-                (creature.x // CHUNK_SIZE, creature.y // CHUNK_SIZE)
-            )
-        self._populated = populated
+    @classmethod
+    def from_list(
+        cls,
+        seed_tree: SeedTree,
+        movement: Mapping[str, MovementTraits],
+        items: Iterable[Any],
+    ) -> "CreatureAgentPool":
+        creatures = [Creature.from_dict(item) for item in items]
+        return cls(seed_tree, movement, creatures)
 
 
 __all__ = [
     "BIRD_KIND",
-    "CREATURE_CADENCE",
-    "CREATURE_COUNT_THRESHOLDS",
     "CREATURE_KINDS",
     "CREATURE_VARIANTS",
     "Creature",
-    "CreatureManager",
+    "CreatureAgentPool",
     "CreatureTickOutcome",
     "FACINGS",
     "FACING_DELTAS",
-    "FLYING_KINDS",
     "FOX_KIND",
     "MAX_ACTIONS_PER_TICK",
+    "MovementTraits",
     "RABBIT_KIND",
 ]
