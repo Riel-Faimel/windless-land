@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .api import DEFAULT_SESSION_FILE, GameApiServer
 from .errors import WorldError
+from .simulation import WorldSimulation
 from .world import World
 
 
@@ -59,6 +60,10 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         shutdown_callback=request_stop,
     )
+    # Creature wandering and plant regrowth run on the server-owned shared
+    # simulation loop.  Unit tests construct World/GameApiServer directly and
+    # stay fully explicit; only this real server process enables the thread.
+    simulation = WorldSimulation(world)
     previous_handlers: dict[int, object] = {}
     for signal_name in ("SIGINT", "SIGTERM"):
         number = getattr(signal, signal_name, None)
@@ -77,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     try:
         api.start()
+        simulation.start()
         print(
             f"冒险世界服务端已启动：{world.name} · 种子 {world.seed} · "
             f"http://{api.host}:{api.port}",
@@ -91,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"无法启动服务端：{error}", file=sys.stderr)
         exit_code = 2
     finally:
+        simulation.stop()
         api.stop()
         for number, handler in previous_handlers.items():
             try:

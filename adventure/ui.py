@@ -73,6 +73,7 @@ WALK_ANIM_FADE_IN_SECONDS = 0.03
 WALK_ANIM_FADE_OUT_SECONDS = 0.06
 WALK_ANIM_CYCLE_RADIANS_PER_SECOND = 2.0 * math.pi * 4.2
 WALK_ANIM_FRAME_MS = 16
+AMBIENT_ANIM_FRAME_MS = 60
 
 CANVAS_BACKGROUND = QColor("#07100b")
 CHUNK_LINE_COLOR = QColor(170, 220, 190, 55)
@@ -134,6 +135,39 @@ def _path_cells(
         )
         for step in range(distance + 1)
     )
+
+
+def _entity_identity(entity: object) -> str:
+    value = getattr(entity, "entity_id", None)
+    if value is None:
+        value = getattr(entity, "id", "")
+    return str(value)
+
+
+def _creature_identity(creature: object) -> str:
+    value = getattr(creature, "creature_id", None)
+    if value is None:
+        value = getattr(creature, "id", "")
+    return str(value)
+
+
+def _stable_phase(value: str) -> float:
+    """A deterministic animation phase (radians) from an id string."""
+    acc = 2166136261
+    for ch in value:
+        acc ^= ord(ch)
+        acc = (acc * 16777619) & 0xFFFFFFFF
+    return (acc % 6283) / 1000.0
+
+
+def _motion_progress(motion: object | None, now: float) -> float:
+    if motion is None:
+        return 0.0
+    duration = float(getattr(motion, "duration", 0.0))
+    if duration <= 0.0:
+        return 0.0
+    started_at = float(getattr(motion, "started_at", now))
+    return max(0.0, min(1.0, (now - started_at) / duration))
 
 
 def apply_dark_theme(app: QApplication) -> None:
@@ -597,6 +631,9 @@ class GameCanvas(QWidget):
         self._move_repeat_timer = QTimer(self)
         self._move_repeat_timer.setSingleShot(True)
         self._move_repeat_timer.timeout.connect(self._repeat_held_move)
+        self._ambient_timer = QTimer(self)
+        self._ambient_timer.setInterval(AMBIENT_ANIM_FRAME_MS)
+        self._ambient_timer.timeout.connect(self._on_ambient_tick)
         self._reset_motions()
 
     def sizeHint(self) -> QSize:
@@ -641,8 +678,36 @@ class GameCanvas(QWidget):
             for actor in getattr(self.world, "actors", ())
         }
         self._motion_timer.stop()
+        ambient = getattr(self, "_ambient_timer", None)
+        if ambient is not None:
+            ambient.stop()
+        self._creature_motions: dict[str, _ActorMotion] = {}
         self._held_move_keys.clear()
         self._move_repeat_timer.stop()
+
+    def _sync_creature_motions(self, now: float) -> None:
+        creatures = getattr(self.world, "creatures", ()) or ()
+        present: set[str] = set()
+        for creature in creatures:
+            creature_id = _creature_identity(creature)
+            if creature_id == "":
+                continue
+            present.add(creature_id)
+            motion = self._creature_motions.get(creature_id)
+            if motion is None:
+                self._creature_motions[creature_id] = _ActorMotion(
+                    creature.x, creature.y, now
+                )
+                continue
+            old_target = (round(motion.target_x), round(motion.target_y))
+            if old_target != (int(creature.x), int(creature.y)):
+                motion.retarget(creature.x, creature.y, now)
+        for creature_id in list(self._creature_motions):
+            if creature_id not in present:
+                del self._creature_motions[creature_id]
+
+    def _on_ambient_tick(self) -> None:
+        self.update()
 
     def _walk_scale_for_path(
         self,
@@ -1722,15 +1787,670 @@ class GameCanvas(QWidget):
                 painter.setPen(CHUNK_LABEL_TEXT)
                 painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
+    # -------------------------------------------------------------- world entities / creatures
+
+    def _draw_scenery(
+        self,
+        painter: QPainter,
+        now: float,
+        camera_x: float,
+        camera_y: float,
+        offset_x: int,
+        offset_y: int,
+        cols: int,
+        rows: int,
+    ) -> None:
+        entities = getattr(self.world, "entities", ()) or ()
+        min_x = math.floor(camera_x) - 1
+        max_x = math.floor(camera_x) + cols + 1
+        min_y = math.floor(camera_y) - 1
+        max_y = math.floor(camera_y) + rows + 1
+        bushes: list[object] = []
+        trees: list[object] = []
+        for entity in entities:
+            x = int(getattr(entity, "x", 0))
+            y = int(getattr(entity, "y", 0))
+            if not (min_x <= x <= max_x and min_y <= y <= max_y):
+                continue
+            kind = str(getattr(entity, "kind", ""))
+            if kind == "raspberry_bush":
+                bushes.append(entity)
+            elif kind == "tree":
+                trees.append(entity)
+        bushes.sort(
+            key=lambda e: (
+                int(getattr(e, "y", 0)),
+                int(getattr(e, "x", 0)),
+                _entity_identity(e),
+            )
+        )
+        trees.sort(
+            key=lambda e: (
+                int(getattr(e, "y", 0)),
+                int(getattr(e, "x", 0)),
+                _entity_identity(e),
+            )
+        )
+        for entity in bushes:
+            entity_x = offset_x + (entity.x - camera_x + 0.5) * CELL_SIZE
+            entity_y = offset_y + (entity.y - camera_y + 0.5) * CELL_SIZE
+            self._draw_raspberry_bush(painter, entity_x, entity_y, entity, now)
+        for entity in trees:
+            entity_x = offset_x + (entity.x - camera_x + 0.5) * CELL_SIZE
+            entity_y = offset_y + (entity.y - camera_y + 0.5) * CELL_SIZE
+            self._draw_tree(painter, entity_x, entity_y, entity, now)
+
+    def _visible_creature_draws(
+        self,
+        kinds: tuple[str, ...],
+        now: float,
+        camera_x: float,
+        camera_y: float,
+        offset_x: int,
+        offset_y: int,
+        cols: int,
+        rows: int,
+    ) -> list[tuple[str, object, _ActorMotion, float, float, float, float]]:
+        items: list[tuple[str, object, _ActorMotion, float, float, float, float]] = []
+        for creature in getattr(self.world, "creatures", ()) or ():
+            kind = str(getattr(creature, "kind", ""))
+            if kind not in kinds:
+                continue
+            motion = self._creature_motions.get(_creature_identity(creature))
+            if motion is None:
+                continue
+            position_x, position_y = motion.position(now)
+            if not (
+                -1.0 <= position_x - camera_x <= cols + 1
+                and -1.0 <= position_y - camera_y <= rows + 1
+            ):
+                continue
+            center_x = offset_x + (position_x - camera_x + 0.5) * CELL_SIZE
+            center_y = offset_y + (position_y - camera_y + 0.5) * CELL_SIZE
+            items.append(
+                (
+                    kind,
+                    creature,
+                    motion,
+                    center_x,
+                    center_y,
+                    position_y,
+                    position_x,
+                )
+            )
+        items.sort(key=lambda item: (item[5], item[6], _creature_identity(item[1])))
+        return items
+
+    def _draw_ground_creatures(
+        self,
+        painter: QPainter,
+        now: float,
+        camera_x: float,
+        camera_y: float,
+        offset_x: int,
+        offset_y: int,
+        cols: int,
+        rows: int,
+    ) -> None:
+        for kind, creature, motion, center_x, center_y, _py, _px in (
+            self._visible_creature_draws(
+                ("rabbit", "fox"),
+                now,
+                camera_x,
+                camera_y,
+                offset_x,
+                offset_y,
+                cols,
+                rows,
+            )
+        ):
+            if kind == "rabbit":
+                self._draw_rabbit(painter, center_x, center_y, creature, now, motion)
+            else:
+                self._draw_fox(painter, center_x, center_y, creature, now, motion)
+
+    def _draw_birds(
+        self,
+        painter: QPainter,
+        now: float,
+        camera_x: float,
+        camera_y: float,
+        offset_x: int,
+        offset_y: int,
+        cols: int,
+        rows: int,
+    ) -> None:
+        for _kind, creature, motion, center_x, center_y, _py, _px in (
+            self._visible_creature_draws(
+                ("bird",),
+                now,
+                camera_x,
+                camera_y,
+                offset_x,
+                offset_y,
+                cols,
+                rows,
+            )
+        ):
+            self._draw_bird(painter, center_x, center_y, creature, now, motion)
+
+    def _draw_tree(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        entity: object,
+        now: float,
+    ) -> None:
+        variant = int(getattr(entity, "variant", 0)) % 4
+        phase = _stable_phase(_entity_identity(entity))
+        sway = math.sin(now * 0.9 + phase) * 1.25 + math.sin(
+            now * 1.7 + phase * 1.7
+        ) * 0.4
+        palettes = (
+            ("#3b2a1c", "#1f4a31", "#2d6841", "#4f8c55", "#8abd6c"),
+            ("#39281b", "#1c4436", "#295d47", "#3f7d5b", "#82b58a"),
+            ("#44301f", "#5a4a1f", "#8a6a28", "#b08a3c", "#ddbd6c"),
+            ("#3a2a1e", "#493a22", "#7d4b2a", "#a96a3b", "#d99c5c"),
+        )
+        trunk_color, dark, base, mid, light = palettes[variant]
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 88))
+        painter.drawEllipse(QPointF(cx, cy + 11.0), 11.0, 3.3)
+
+        painter.setBrush(QColor(trunk_color))
+        trunk = QPainterPath()
+        trunk.moveTo(cx - 2.7, cy + 10.6)
+        trunk.lineTo(cx - 1.7, cy - 1.0)
+        trunk.lineTo(cx + 1.7, cy - 1.0)
+        trunk.lineTo(cx + 2.7, cy + 10.6)
+        trunk.closeSubpath()
+        painter.drawPath(trunk)
+        painter.setBrush(QColor(trunk_color).darker(118))
+        painter.drawEllipse(QPointF(cx - 2.3, cy + 10.0), 2.2, 0.95)
+        painter.drawEllipse(QPointF(cx + 2.3, cy + 10.0), 2.2, 0.95)
+
+        if variant in (1, 3):
+            # Layered conifer canopy; higher tiers sway a little more.
+            tiers = (
+                (9.5, -18.0, 9.5, dark),
+                (11.5, -12.0, 11.0, base),
+                (13.0, -5.0, 11.5, mid),
+            )
+            for index, (half_width, top, height, color) in enumerate(tiers):
+                offset = sway * (0.35 + 0.22 * index)
+                path = QPainterPath()
+                path.moveTo(cx + offset, cy + top)
+                path.lineTo(cx - half_width + offset * 0.6, cy + top + height)
+                path.lineTo(cx + half_width + offset * 0.6, cy + top + height)
+                path.closeSubpath()
+                painter.setBrush(QColor(color))
+                painter.drawPath(path)
+            painter.setBrush(QColor(light))
+            painter.drawEllipse(
+                QPointF(cx - 3.0 + sway * 0.5, cy - 10.5), 3.0, 1.8
+            )
+            painter.setBrush(QColor(light).darker(112))
+            painter.drawEllipse(
+                QPointF(cx + 3.6 + sway * 0.4, cy - 4.0), 3.4, 1.6
+            )
+        else:
+            blobs = (
+                (-5.2, -8.0, 7.2, 5.8, dark),
+                (5.2, -8.0, 7.2, 5.8, dark),
+                (0.0, -12.8, 8.4, 6.8, base),
+                (-4.2, -13.6, 5.8, 4.6, mid),
+                (4.4, -13.2, 5.4, 4.2, mid),
+                (0.4, -17.0, 4.6, 3.4, light),
+            )
+            for dx, dy, rx, ry, color in blobs:
+                painter.setBrush(QColor(color))
+                painter.drawEllipse(
+                    QPointF(cx + dx + sway * (0.35 - dy * 0.035), cy + dy), rx, ry
+                )
+            painter.setBrush(QColor(light))
+            painter.drawEllipse(
+                QPointF(cx - 3.0 + sway * 0.8, cy - 15.2), 2.2, 1.4
+            )
+            painter.setBrush(QColor(light).darker(110))
+            painter.drawEllipse(
+                QPointF(cx + 4.2 + sway * 0.6, cy - 8.4), 2.0, 1.2
+            )
+        painter.restore()
+
+    def _draw_raspberry_bush(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        entity: object,
+        now: float,
+    ) -> None:
+        variant = int(getattr(entity, "variant", 0)) % 3
+        mature = bool(getattr(entity, "mature", True))
+        phase = _stable_phase(_entity_identity(entity))
+        sway = math.sin(now * 1.6 + phase) * 0.9
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 74))
+        painter.drawEllipse(QPointF(cx, cy + 9.4), 9.4, 2.8)
+        painter.setBrush(QColor("#5a432b"))
+        painter.drawRoundedRect(QRectF(cx - 1.0, cy + 3.0, 2.0, 6.2), 0.9, 0.9)
+        palette = (
+            ("#2e5d35", "#3f7a42", "#5b9856"),
+            ("#2c5b3b", "#3c7648", "#5a9160"),
+            ("#356031", "#487d3d", "#679a55"),
+        )
+        if not mature:
+            palette = (
+                ("#40564a", "#516a58", "#697e6e"),
+                ("#3e544b", "#4d6558", "#687c71"),
+                ("#47584a", "#586b58", "#6e7f6e"),
+            )
+        colors = palette[variant]
+        blobs = (
+            (-5.0, 0.0, 5.4, 4.1),
+            (4.8, 0.2, 5.4, 4.0),
+            (0.0, -4.0, 6.0, 4.6),
+            (-2.8, 2.2, 4.4, 3.0),
+            (3.2, 2.4, 4.4, 3.0),
+        )
+        for index, (dx, dy, rx, ry) in enumerate(blobs):
+            bob = math.sin(now * 1.4 + phase + index * 0.8) * 0.4
+            painter.setBrush(QColor(colors[index % len(colors)]))
+            painter.drawEllipse(
+                QPointF(cx + dx + sway * (0.55 + index * 0.12), cy + dy + bob),
+                rx,
+                ry,
+            )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(
+            QPen(
+                QColor("#4d3823"),
+                0.9,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        for index, (dx, dy, tx, ty) in enumerate(
+            ((-5.5, 3.2, -6.6, -1.4), (5.2, 3.4, 6.6, -1.0), (0.0, 2.8, 0.4, -5.0))
+        ):
+            painter.drawLine(
+                QPointF(cx + dx, cy + dy),
+                QPointF(
+                    cx + tx + sway * 0.6,
+                    cy + ty + math.sin(now * 1.4 + phase + index) * 0.3,
+                ),
+            )
+        berry_offsets = (
+            (-6.0, -1.0),
+            (4.8, -2.2),
+            (-2.2, -5.0),
+            (1.6, -6.0),
+            (-4.0, 2.6),
+            (4.0, 2.8),
+            (0.4, -0.4),
+            (6.2, 0.8),
+            (-7.0, 2.0),
+        )
+        if mature:
+            painter.setPen(Qt.PenStyle.NoPen)
+            for index, (dx, dy) in enumerate(berry_offsets):
+                if (index + variant) % 9 == 8:
+                    continue
+                bob = math.sin(now * 2.0 + phase + index * 0.7) * 0.32
+                berry_x = cx + dx + sway * 0.7
+                berry_y = cy + dy + bob
+                painter.setBrush(QColor("#8f1d2c"))
+                painter.drawEllipse(QPointF(berry_x, berry_y), 2.0, 2.0)
+                painter.setBrush(QColor("#d43b4a"))
+                painter.drawEllipse(QPointF(berry_x, berry_y), 1.55, 1.55)
+                painter.setBrush(QColor(255, 220, 214, 190))
+                painter.drawEllipse(
+                    QPointF(berry_x - 0.55, berry_y - 0.6), 0.45, 0.4
+                )
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            for index, (dx, dy) in enumerate(berry_offsets[:3]):
+                painter.setBrush(QColor("#7d9872"))
+                painter.drawEllipse(
+                    QPointF(cx + dx + sway * 0.5, cy + dy), 1.0, 1.0
+                )
+            painter.setBrush(QColor("#8a6a4a"))
+            for index in range(3):
+                painter.drawEllipse(
+                    QPointF(
+                        cx + (-3.5 + index * 3.4) + sway * 0.5,
+                        cy + (-2.6 - index * 0.8),
+                    ),
+                    0.75,
+                    0.75,
+                )
+        painter.restore()
+
+    def _draw_rabbit(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        creature: object,
+        now: float,
+        motion: _ActorMotion | None,
+    ) -> None:
+        variant = int(getattr(creature, "variant", 0)) % 3
+        facing = str(getattr(creature, "facing", "south"))
+        flip = -1.0 if facing == "west" else 1.0
+        phase = _stable_phase(_creature_identity(creature))
+        progress = _motion_progress(motion, now)
+        moving = 0.0 < progress < 1.0
+        hop = math.sin(math.pi * progress) * 8.0 if moving else 0.0
+        body_palette = (
+            ("#f3f0e7", "#cfc7b7"),
+            ("#c8b69b", "#a38e73"),
+            ("#d9ba8c", "#b59464"),
+        )
+        body_color, shade = body_palette[variant]
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, max(40, 92 - int(hop * 5))))
+        painter.drawEllipse(
+            QPointF(cx, cy + 9.8), max(3.6, 7.4 - hop * 0.2), 2.5
+        )
+        painter.translate(cx, cy - hop)
+        painter.scale(flip, 1.0)
+
+        foot_swing = math.sin(now * 9.0 + phase) * 1.5 if moving else 0.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(shade))
+        painter.drawEllipse(QPointF(-4.5 + foot_swing, 7.2), 3.0, 1.4)
+        painter.drawEllipse(QPointF(4.6 - foot_swing, 7.2), 3.0, 1.4)
+
+        painter.setBrush(QColor("#fbf8f1"))
+        painter.drawEllipse(QPointF(-7.8, 1.0), 2.4, 2.4)
+
+        body_gradient = QLinearGradient(QPointF(0, -5), QPointF(0, 8))
+        body_gradient.setColorAt(0.0, QColor(body_color).lighter(106))
+        body_gradient.setColorAt(1.0, QColor(shade))
+        painter.setBrush(QBrush(body_gradient))
+        painter.setPen(QPen(QColor("#6f5d4a"), 0.9))
+        painter.drawEllipse(QPointF(0.0, 1.8), 7.0, 5.4)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#fffaf0"))
+        painter.drawEllipse(QPointF(1.2, 4.0), 4.2, 2.8)
+
+        ear_angle = math.sin(now * 5.0 + phase) * 4.0 if moving else math.sin(
+            now * 1.3 + phase
+        ) * 1.4
+        for ear_x, ear_y, ear_rotation, inner_alpha in (
+            (4.4, -7.4, -16.0 - ear_angle, 235),
+            (7.0, -7.2, 4.0 - ear_angle * 0.65, 210),
+        ):
+            painter.save()
+            painter.translate(ear_x, ear_y)
+            painter.rotate(ear_rotation)
+            painter.setPen(QPen(QColor("#6f5d4a"), 0.7))
+            painter.setBrush(QColor(body_color))
+            painter.drawEllipse(QPointF(0.0, -3.6), 1.75, 4.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(241, 167, 160, inner_alpha))
+            painter.drawEllipse(QPointF(0.0, -3.5), 0.85, 3.1)
+            painter.restore()
+
+        painter.setPen(QPen(QColor("#6f5d4a"), 0.8))
+        painter.setBrush(QColor(body_color))
+        painter.drawEllipse(QPointF(5.8, -4.4), 4.3, 4.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#2b2118"))
+        painter.drawEllipse(QPointF(7.4, -4.6), 0.95, 1.1)
+        painter.setBrush(QColor(255, 255, 255, 205))
+        painter.drawEllipse(QPointF(7.7, -4.95), 0.28, 0.35)
+        painter.setBrush(QColor("#e08f8a"))
+        painter.drawEllipse(QPointF(9.6, -3.3), 0.75, 0.65)
+        painter.setPen(
+            QPen(
+                QColor(120, 104, 88, 150),
+                0.55,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(QPointF(9.6, -3.0), QPointF(12.4, -3.4))
+        painter.drawLine(QPointF(9.5, -2.7), QPointF(12.0, -1.9))
+        painter.restore()
+
+    def _draw_fox(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        creature: object,
+        now: float,
+        motion: _ActorMotion | None,
+    ) -> None:
+        variant = int(getattr(creature, "variant", 0)) % 2
+        facing = str(getattr(creature, "facing", "south"))
+        flip = -1.0 if facing == "west" else 1.0
+        phase = _stable_phase(_creature_identity(creature))
+        progress = _motion_progress(motion, now)
+        moving = 0.0 < progress < 1.0
+        palettes = (
+            ("#d97932", "#a8541f", "#f6dcc0", "#f7f1e6"),
+            ("#9a857a", "#6f5d55", "#ead9c8", "#f5f0e8"),
+        )
+        body_color, dark, belly, tail_tip = palettes[variant]
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 86))
+        painter.drawEllipse(QPointF(cx, cy + 10.2), 10.4, 3.0)
+        bob = math.sin(now * 10.0 + phase) * 0.7 if moving else 0.0
+        painter.translate(cx, cy + bob)
+        painter.scale(flip, 1.0)
+
+        leg_swing = math.sin(now * 12.0 + phase) * 2.0 if moving else 0.0
+        painter.setBrush(QColor(dark))
+        for leg_x, swing in (
+            (-5.0, leg_swing),
+            (-1.7, -leg_swing),
+            (3.0, -leg_swing),
+            (5.7, leg_swing),
+        ):
+            painter.drawRoundedRect(
+                QRectF(leg_x - 1.25 + swing, 5.2, 2.5, 5.6), 1.1, 1.1
+            )
+
+        tail_sway = math.sin(now * 2.2 + phase) * 1.6 + (
+            math.sin(now * 10.0 + phase) * 1.2 if moving else 0.0
+        )
+        tail = QPainterPath(QPointF(-5.2, 2.2))
+        tail.cubicTo(
+            QPointF(-9.0, -1.0),
+            QPointF(-12.0 + tail_sway * 0.3, -3.8),
+            QPointF(-15.0 + tail_sway, 0.6),
+        )
+        tail.cubicTo(
+            QPointF(-13.4 + tail_sway, 4.0),
+            QPointF(-9.2, 4.4),
+            QPointF(-5.2, 4.0),
+        )
+        tail.closeSubpath()
+        painter.setPen(QPen(QColor(dark), 0.7))
+        painter.setBrush(QColor(body_color))
+        painter.drawPath(tail)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(tail_tip))
+        painter.drawEllipse(QPointF(-13.6 + tail_sway, 1.4), 2.1, 2.6)
+
+        body_gradient = QLinearGradient(QPointF(0, -4), QPointF(0, 8))
+        body_gradient.setColorAt(0.0, QColor(body_color).lighter(108))
+        body_gradient.setColorAt(1.0, QColor(dark))
+        painter.setBrush(QBrush(body_gradient))
+        painter.setPen(QPen(QColor("#5e3a20"), 0.8))
+        painter.drawEllipse(QPointF(0.0, 2.0), 8.2, 5.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(belly))
+        painter.drawEllipse(QPointF(1.6, 4.2), 4.8, 2.5)
+
+        for ear_x, ear_rotation in ((5.0, -22.0), (8.0, -10.0)):
+            painter.save()
+            painter.translate(ear_x, -6.4)
+            painter.rotate(ear_rotation)
+            ear = QPainterPath(QPointF(0.0, -4.6))
+            ear.lineTo(QPointF(2.2, 1.0))
+            ear.lineTo(QPointF(-2.2, 1.0))
+            ear.closeSubpath()
+            painter.setBrush(QColor(body_color))
+            painter.setPen(QPen(QColor("#5e3a20"), 0.7))
+            painter.drawPath(ear)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#3c2a21"))
+            ear_inner = QPainterPath(QPointF(0.0, -3.0))
+            ear_inner.lineTo(QPointF(1.1, 0.5))
+            ear_inner.lineTo(QPointF(-1.1, 0.5))
+            ear_inner.closeSubpath()
+            painter.drawPath(ear_inner)
+            painter.restore()
+
+        painter.setPen(QPen(QColor("#5e3a20"), 0.8))
+        painter.setBrush(QColor(body_color))
+        painter.drawEllipse(QPointF(7.0, -3.2), 4.4, 3.8)
+        snout = QPainterPath(QPointF(9.4, -4.2))
+        snout.lineTo(QPointF(12.8, -2.4))
+        snout.lineTo(QPointF(9.2, -0.8))
+        snout.closeSubpath()
+        painter.setBrush(QColor(body_color))
+        painter.drawPath(snout)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(belly))
+        painter.drawEllipse(QPointF(8.6, -1.4), 2.2, 1.5)
+        painter.setBrush(QColor("#2b2118"))
+        painter.drawEllipse(QPointF(9.0, -4.0), 0.9, 1.0)
+        painter.setBrush(QColor(255, 255, 255, 190))
+        painter.drawEllipse(QPointF(9.25, -4.3), 0.26, 0.32)
+        painter.setBrush(QColor("#2b2118"))
+        painter.drawEllipse(QPointF(12.5, -2.5), 0.75, 0.62)
+        painter.restore()
+
+    def _draw_bird(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        creature: object,
+        now: float,
+        motion: _ActorMotion | None,
+    ) -> None:
+        variant = int(getattr(creature, "variant", 0)) % 3
+        facing = str(getattr(creature, "facing", "south"))
+        flip = -1.0 if facing == "west" else 1.0
+        phase = _stable_phase(_creature_identity(creature))
+        progress = _motion_progress(motion, now)
+        moving = 0.0 < progress < 1.0
+        palettes = (
+            ("#9a7b55", "#6e5236", "#e6d1ae", "#e0a63c"),
+            ("#4f86ad", "#33607d", "#e8edf0", "#e8a63a"),
+            ("#c9472f", "#8f2c1f", "#f4e2c8", "#e7a03a"),
+        )
+        body_color, wing_color, belly_color, beak_color = palettes[variant]
+        bob = math.sin(now * 2.6 + phase) * 1.3
+        flap = math.sin(now * (13.0 if moving else 9.0) + phase)
+        wing_lift = flap * 3.4
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 52))
+        painter.drawEllipse(QPointF(cx, cy + 11.4), 6.2, 1.9)
+        painter.translate(cx, cy - 7.6 + bob)
+        painter.scale(flip, 1.0)
+
+        painter.setBrush(QColor(wing_color))
+        tail = QPainterPath(QPointF(-4.8, 0.4))
+        tail.lineTo(QPointF(-11.0, -1.8))
+        tail.lineTo(QPointF(-10.2, 2.4))
+        tail.closeSubpath()
+        painter.drawPath(tail)
+
+        painter.save()
+        painter.translate(-0.6, -0.8)
+        painter.rotate(-28.0 - flap * 24.0)
+        far_wing = QPainterPath(QPointF(0.0, 0.0))
+        far_wing.cubicTo(
+            QPointF(-3.0, -3.0), QPointF(-7.0, -1.5), QPointF(-8.4, 1.0)
+        )
+        far_wing.cubicTo(
+            QPointF(-5.2, 1.2), QPointF(-2.2, 1.6), QPointF(0.0, 0.0)
+        )
+        far_wing.closeSubpath()
+        painter.setBrush(QColor(wing_color).darker(112))
+        painter.drawPath(far_wing)
+        painter.restore()
+
+        body_gradient = QLinearGradient(QPointF(0, -4), QPointF(0, 5))
+        body_gradient.setColorAt(0.0, QColor(body_color).lighter(108))
+        body_gradient.setColorAt(1.0, QColor(body_color).darker(108))
+        painter.setBrush(QBrush(body_gradient))
+        painter.setPen(QPen(QColor("#3a3028"), 0.7))
+        painter.drawEllipse(QPointF(0.0, 0.6), 6.1, 3.7)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(belly_color))
+        painter.drawEllipse(QPointF(1.2, 2.0), 3.9, 2.1)
+
+        painter.save()
+        painter.translate(0.4, -0.7)
+        painter.rotate(16.0 + flap * 30.0)
+        near_wing = QPainterPath(QPointF(0.0, 0.0))
+        near_wing.cubicTo(
+            QPointF(1.6, -3.6), QPointF(6.2, -2.6), QPointF(8.0 + wing_lift * 0.2, 0.6)
+        )
+        near_wing.cubicTo(
+            QPointF(5.4, 2.2), QPointF(2.0, 2.0), QPointF(0.0, 0.0)
+        )
+        near_wing.closeSubpath()
+        painter.setBrush(QColor(wing_color))
+        painter.drawPath(near_wing)
+        painter.setBrush(QColor(wing_color).lighter(118))
+        painter.drawEllipse(QPointF(4.0, -0.8), 2.4, 0.9)
+        painter.restore()
+
+        painter.setPen(QPen(QColor("#3a3028"), 0.7))
+        painter.setBrush(QColor(body_color))
+        painter.drawEllipse(QPointF(5.0, -1.3), 2.8, 2.6)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(beak_color))
+        beak = QPainterPath(QPointF(7.4, -1.8))
+        beak.lineTo(QPointF(10.6, -0.8))
+        beak.lineTo(QPointF(7.4, 0.2))
+        beak.closeSubpath()
+        painter.drawPath(beak)
+        painter.setBrush(QColor("#1f1a15"))
+        painter.drawEllipse(QPointF(6.0, -1.6), 0.72, 0.8)
+        painter.setBrush(QColor(255, 255, 255, 200))
+        painter.drawEllipse(QPointF(6.2, -1.85), 0.22, 0.26)
+        painter.restore()
+
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
         now = time.monotonic()
         self._sync_motion_targets(now)
+        self._sync_creature_motions(now)
         motion_active = self._motion_active(now)
         if motion_active:
             if not self._motion_timer.isActive():
                 self._motion_timer.start()
         elif self._motion_timer.isActive():
             self._motion_timer.stop()
+        has_ambient = bool(
+            getattr(self.world, "entities", ())
+            or getattr(self.world, "creatures", ())
+        )
+        if has_ambient and self.isVisible():
+            if not self._ambient_timer.isActive():
+                self._ambient_timer.start()
+        elif self._ambient_timer.isActive():
+            self._ambient_timer.stop()
 
         painter = QPainter(self)
         painter.fillRect(self.rect(), CANVAS_BACKGROUND)
@@ -1803,6 +2523,14 @@ class GameCanvas(QWidget):
             self._draw_chunk_labels(painter, camera_x, camera_y, cols, rows, offset_x, offset_y)
             painter.restore()
 
+        # Layering: terrain < bushes < trees < ground creatures < actors < birds.
+        self._draw_scenery(
+            painter, now, camera_x, camera_y, offset_x, offset_y, cols, rows
+        )
+        self._draw_ground_creatures(
+            painter, now, camera_x, camera_y, offset_x, offset_y, cols, rows
+        )
+
         self_walk_phase = self_motion.walk_phase(now)
         others = [
             actor for actor in self.world.actors
@@ -1849,6 +2577,9 @@ class GameCanvas(QWidget):
                 walk_phase=self_walk_phase,
                 walk_amount=self_motion.walk_amount(now),
             )
+        self._draw_birds(
+            painter, now, camera_x, camera_y, offset_x, offset_y, cols, rows
+        )
         painter.end()
 
 
@@ -2514,6 +3245,7 @@ class MainWindow(QMainWindow):
         ):
             if timer is not None:
                 timer.stop()
+        self.canvas._reset_motions()
         if self.session is not None:
             self.session.stop()
         super().closeEvent(event)

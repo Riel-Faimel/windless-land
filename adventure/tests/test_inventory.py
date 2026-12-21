@@ -311,7 +311,10 @@ class InventoryWorldTests(unittest.TestCase):
         )
 
         # No target at all: no item, no revision bump, no pending regrowth.
+        # Materialize the area first; with the entity layer present, a lazy
+        # first scan of unpopulated chunks legitimately adds entities.
         self._clear_neighbourhood()
+        self.world.view_snapshot(self.actor_id, 5, 5)
         revision_before = self.world.revision
         empty = self.world.apply_command(self.actor_id, {"action": "interact"})
         self.assertIsNone(empty["result"]["collected"])

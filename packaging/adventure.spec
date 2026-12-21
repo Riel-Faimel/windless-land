@@ -24,6 +24,10 @@ hiddenimports = [
     "adventure.world_store",
     "adventure.world",
     "adventure.actors",
+    "adventure.inventory",
+    "adventure.entities",
+    "adventure.creatures",
+    "adventure.simulation",
     "adventure.terrain",
 ]
 

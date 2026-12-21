@@ -31,6 +31,18 @@
 - 不再按区块计算整体性、相合性组成或出现概率，也不存在区块生成顺序依赖。旧 `terrain-v1` 世界不会在运行时兼容，需用迁移工具转换为 `terrain-v2`。
 - 预览使用 `python -m adventure.terrain.tools.preview`，迁移使用 `python -m adventure.terrain.tools.migrate_worlds`。
 
+## 世界实体与生物
+
+世界里有服务端权威的静态实体 **树（`tree`）** 和 **树莓丛（`raspberry_bush`）**，以及自主游荡的生物 **兔子（`rabbit`）**、**鸟（`bird`）** 和 **狐狸（`fox`）**。它们都由世界种子经 `SeedTree` 按区块惰性生成，使用稳定的实体/生物 ID，同一 seed 的结果可复现。新世界会立即生成出生区块的种群，其余区块在视野/观察查询或角色移动探测时填充。
+
+- 树阻挡角色移动且不可采集；树莓丛可以穿过，只有成熟（`mature: true`）的树莓丛可以采集。
+- 树莓丛被采集后变为摘净状态并记录墙钟再生时间 `regrowAt`，默认 **60 秒**后由 `World.tick(now)` 恢复成熟；再生秒数可通过 `RASPBERRY_REGROW_SECONDS` 或 `World(raspberry_regrow_seconds=...)` / `World.raspberry_regrow_seconds` 配置。
+- 采集的实体入口是 `World.harvest_for_actor(actor_id, now=None)`（从角色当前格起按顺序找）和逐格的 `World.harvest_entity_at(actor_id, x, y, now=None)`；两者都会在摘取前检查角色物品栏是否能容纳树莓，返回 `{"item": "raspberry", "count": 1, "source": {...}}` 或 `None`。`source` 是采摘后的树莓丛 payload。按 E 的 `interact` 命令逐格调用树莓 hook，并在命令结果里把来源整理为 `{"kind": "entity", "type": "raspberry_bush", ...}`，同时把树莓放进角色物品栏。
+- 兔子在可走的陆地格上跳着游荡，狐狸在陆地上巡游，鸟可以飞越任意地形；生物不阻挡角色，也没有捕食、生态或物品交互。地面生物不会进入树格，也不会在游荡时为新到达的区块生成新生物（这些区块的生物仍由角色经过/观察查询时填充）。
+- `World.tick(now)` 是唯一的周期模拟入口：推进生物游荡、树莓再生、花丛再生（通过已注册的 tick 监听器）和其他监听器，状态变化会 bump world revision。真实服务端进程运行一个 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程，单元测试可以完全显式地 tick。核心 tick 变化由模拟线程按间隔保存；花丛恢复时沿用物品栏层已有的保存路径，会立即写盘一次。
+- 花丛再生通过 `World.add_tick_listener(callback)` 接入同一个 tick 循环（`World` 初始化时已注册）；回调签名是 `callback(world, now) -> int | bool`，返回状态变化数量。其他周期系统也应使用这个机制，不要另起线程。
+- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项。`world` 快照保持原来的字段。
+
 ## 服务端 API v3
 
 请求都需要 `Authorization: Bearer <token>`。host token 来自会话文件；actor token 来自 `POST /api/controllers`。
@@ -38,8 +50,8 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/world` | 世界元数据和全部角色 |
-| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色和该角色的 `inventory` |
-| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询和该角色的 `inventory` |
+| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures` 和该角色的 `inventory` |
+| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures` 和该角色的 `inventory` |
 | `POST /api/controllers` | 领取或创建角色，返回 controller token |
 | `POST /api/controllers/release` | 释放 controller |
 | `POST /api/actors/<actorId>/commands` | 对 controller 自己的角色执行 `move` / `say` / `interact` / `inventory` / `inventory_move` |
@@ -47,16 +59,16 @@
 
 `POST /api/controllers` 的字段：`kind`（必填）、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`。`actorId` 与 `reuse` 不能同时使用；`rename` 只能和 `actorId` 一起使用。controller 只能读取和命令自己的角色；host token 可以读取任意角色，但不能直接命令角色。
 
-会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）。
+会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）以及可见的 `entities`/`creatures` 列表。
 
 ## 物品栏、采集与花丛再生
 
 - **物品栏**：所有人类和 AI 角色都有相同的 9 格 hotbar 和 27 格 backpack。服务端权威，随存档保存；view / observe 快照顶层返回中心角色的 `inventory`。物品定义在 `adventure/inventory.py`：`flower_cluster`（花簇）和 `raspberry`（树莓），每种最大堆叠 99（`MAX_STACK_SIZE`，每个 `ItemDefinition` 可单独覆盖）。堆叠形状为 `{"item": "<id>", "count": n}`，空格为 `null`。首版没有食用/使用/丢弃。
-- **`interact` 命令**：`{"action": "interact"}`。从角色当前格开始，再按固定顺序检查相邻 8 格：`(1,0), (-1,0), (0,1), (0,-1), (1,1), (-1,1), (1,-1), (-1,-1)`。每格先调用实体 hook `World.harvest_entity_at(actor_id, x, y)`，再检查该格是否为有花草地。采到一个目标即停止；返回 `result.collected = {"item", "count", "source"}` 或 `null`，顶层返回更新后的 `inventory`。如果找到了目标但物品栏放不下，返回 `collected: null` 且 `result.reason = "inventory_full"`，不会改变地块。`inventory` 是只读动作，返回顶层 `inventory`。
+- **`interact` 命令**：`{"action": "interact"}`。从角色当前格开始，再按固定顺序检查相邻 8 格：`(1,0), (-1,0), (0,1), (0,-1), (1,1), (-1,1), (1,-1), (-1,-1)`。每格先调用实体 hook `World.harvest_entity_at(actor_id, x, y)`，再检查该格是否为有花草地。采到一个目标即停止；返回 `result.collected = {"item", "count", "source"}` 或 `null`，顶层返回更新后的 `inventory`。各格的树莓丛在摘取前都会先检查角色物品栏能否容纳树莓，放不下时不会消耗树莓丛；若检查到花格但放不下花簇，返回 `collected: null` 且 `result.reason = "inventory_full"`，不会改变地块。`inventory` 是只读动作，返回顶层 `inventory`。
 - **`inventory_move` 命令**：`{"action": "inventory_move", "from": "hotbar"|"backpack", "fromIndex": int, "to": "hotbar"|"backpack", "toIndex": int}`，下标从 0 开始。整堆移动；目标为空时直接移动；同物品时合并到堆叠上限，剩余留在来源；目标为不同物品时交换；支持同一容器内移动，也允许来源与目标相同（无变化）。返回 `result.moved` 和顶层 `inventory`；来源为空或字段无效会报错（API 400）。
 - **花簇**：草地（terrain id 0）有花变体是 variant 2（tile code 2），采集后本格变为无花草地 variant 1（code 1），并记录 `regrowsAt = 当前墙钟时间 + 60 秒`。到时后恢复为 variant 2。花簇只改变地块，不涉及实体；`World.tile_code`/view/observation 会立即看到变化，revision 递增并保存。
-- **花丛再生 tick**：`World.tick_flower_regrowth(now=None)` 是纯方法，**不启动线程**。共享服务端 tick 合并后应传入 `time.time()` 调用；当 `now >= regrowsAt` 时恢复花并清除计时器，返回恢复的 `[(x, y), ...]`。注意 `World.set_tile_code(x, y, code)` 是安全修改单个 tile（校验、bump revision、保存）的服务端辅助方法；`World.add_inventory_item` / `World.inventory_can_accept` 供其他服务端系统和测试使用。
-- **树莓 hook（待 lead 合并实体分支）**：`World.harvest_entity_at(actor_id, x, y)` 在本分支始终返回 `None`。实体分支应实现它：没有可采集实体时返回 `None`；有树莓丛时**先**检查 `self.inventory_can_accept(actor_id, "raspberry")`，再移除实体并返回 `{"item": "raspberry", "count": 1, "source": {"kind": "entity", "type": "raspberry_bush", ...}}`。`interact` 会把返回的堆叠放进角色物品栏（source 的 x/y 由调用方填入）；不要在 hook 里直接改物品栏。
+- **花丛再生 tick**：`World.tick_flower_regrowth(now=None)` 当 `now >= regrowsAt` 时恢复花并清除计时器，返回恢复的 `[(x, y), ...]`，**不启动线程**；`World.tick` 会通过已注册的监听器自动调用它。`World.set_tile_code(x, y, code)` 是安全修改单个 tile（校验、bump revision、保存）的服务端辅助方法；`World.add_inventory_item` / `World.inventory_can_accept` 供其他服务端系统和测试使用。
+- **树莓 hook（已接入）**：`World.harvest_entity_at(actor_id, x, y)` 检查该格是否有成熟树莓丛以及物品栏是否能接收树莓；成功时摘取并返回成熟状态已更新的树莓丛 payload，否则返回 `None`。`interact` 按固定格子顺序调用它，并把返回物品放入角色物品栏；物品栏满时不会消耗树莓丛。
 - **客户端操作**：底部常驻 9 格物品栏；Tab 或 I 开关 27 格背包（浮在画面上，不改变视野尺寸）；E 采集；数字键 1-9 选择物品栏格（仅本地 UI 状态）；先点来源格再点目标格执行移动/合并/交换。E/Tab/I/数字键同时注册为窗口级快捷键并关闭自动重复，避免被焦点遍历吞掉或长按刷命令；WASD、方向键、C、F1 保持不变。
 
 ## 存档格式
@@ -76,6 +88,19 @@
   "generator": "terrain-v2",
   "chunkSize": 16,
   "chunks": {},
+  "entities": {
+    "populatedChunks": ["0,0"],
+    "list": [
+      {"id": "tree:0:0:0", "kind": "tree", "x": 3, "y": 4, "variant": 0},
+      {"id": "raspberry_bush:0:0:0", "kind": "raspberry_bush", "x": 5, "y": 6, "variant": 1, "mature": false, "regrowAt": 1760000000.0}
+    ]
+  },
+  "creatures": {
+    "populatedChunks": ["0,0"],
+    "list": [
+      {"id": "rabbit:0:0:0", "kind": "rabbit", "x": 7, "y": 8, "variant": 0, "facing": "east", "nextMoveAt": 1760000000.5, "sequence": 3}
+    ]
+  },
   "inventories": {
     "…": {
       "hotbar": [{"item": "flower_cluster", "count": 3}, null, null, null, null, null, null, null, null],
@@ -86,7 +111,9 @@
 }
 ```
 
-运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。`inventories` 和 `flower_regrowth` 是可选顶层键：前者按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`），后者保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）；旧 format 5 存档缺少它们时所有现有角色得到空物品栏，新角色也自动得到空物品栏。格式或物品无效会报 `SaveError`。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
+`entities`、`creatures`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体/生物层在之后按区块惰性补全，所有现有角色得到空物品栏；新存档总是写出它们。`entities` / `creatures` 的 `populatedChunks` 记录已经生成过种群的区块，`list` 保存当前实体/生物（payload 与快照中的同名对象一致）；`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间或实体/生物数据无效会报 `SaveError`。
+
+运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 
 ## 运行
 
@@ -146,7 +173,7 @@ python -m adventure.client
 - 底部常驻 9 格物品栏；Tab 或 I 打开/关闭 27 格背包；E 采集身边一个目标；数字键 1-9 选择物品栏格；先点来源格再点目标格移动/合并/交换；悬停显示物品名和数量。
 - 正式客户端使用后台网络线程：移动先以最多 3 步的本地预测立即显示，服务端确认后校正；视野每约 0.5 秒同步一次（最多一个在途请求），不再每次移动请求整张视野，也不会在预测窗口满时继续发命令。`interact` / `inventory_move` / `inventory` 通过同一 worker 队列的通用命令通路异步执行，结果返回后合并服务端权威 `inventory`，不阻塞界面。
 - 暂时等不到服务端时界面仍可操作；请求超时或短暂断连会重试并重新同步当前位置，不会直接关闭客户端。状态显示在顶部状态栏中。
-- 画面会绘制所有其他人类和 AI 角色，并显示名字、说话气泡和屏幕边缘标记。
+- 画面会绘制所有其他人类和 AI 角色，并显示名字、说话气泡和屏幕边缘标记；同时按地形、树莓丛、树、地面生物、角色、鸟的层次绘制树莓丛、树、兔子、鸟和狐狸，带树冠摇摆、树莓晃动、兔子跳跃、鸟振翅和狐狸巡游/摆尾动画。
 - 被其他角色挡住时会显示对方名字；人类和 AI 都不能进入任何其他角色所在格。
 - 客户端只使用 `RemoteWorld`/`ClientSession`：通过 controller token 请求 `view` 和命令接口，不直接读写存档。客户端关闭时会释放 controller 并停止后台线程。
 - 客户端不负责启动/停止服务端，也不负责保存世界；这些都由管理界面和服务端完成。

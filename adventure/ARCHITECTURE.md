@@ -20,11 +20,14 @@ World (manager)
 │         ├── WorldModel: SeedTree -> PlateField -> ElevationField -> ClimateField/HydrologyField
 │         ├── GeneratorSpec + TerrainRegistry
 │         └── TerrainModule: grass, river, wetland, stream, great_river, ocean
-└── ActorManager ── owns ── Actor (human / ai)
-     └── composes ── TerrainProbe (ChunkManager)
+├── EntityManager ── owns ── trees / raspberry bushes, lazy per-chunk placement, harvest/regrow
+├── CreatureManager ── owns ── rabbits / birds / foxes, deterministic wandering
+├── ActorManager ── owns ── Actor (human / ai)
+│    └── composes ── terrain probe (ChunkManager + tree blocking from EntityManager)
 └── InventoryStore ── owns ── Inventory (hotbar 9 + backpack 27, per actorId)
 
 ControllerManager ── runtime actor claims + tokens
+server process: World + WorldSimulation (thread: World.tick + periodic save) + GameApiServer
 GameApiServer
 ├── host token: controller claims, world reads, shutdown
 ├── controller routes: actor view/observe/commands
@@ -45,10 +48,13 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `ChunkManager` 持有 `ChunkGenerator`，负责按种子懒惰生成区块、补齐矩形、返回可走性探测，以及在无角色的新世界中寻找最近的可行走生成点。
 - `Actor` 实现 `ManagedObject`，是所有角色的唯一类型：`actorId`、`kind`、`name`、`x`、`y`、`steps`。`to_dict()` 写 `actorId`/`kind`/`name`/`x`/`y`/`steps`。
 - `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
-- `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。
-- `World` 组合地形和角色管理者，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
+- `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。`World` 传入的探测函数同时检查地形和树，所以新角色也不会生成在树格上。
+- `Entity` 有 `id`、`kind`（`tree`/`raspberry_bush`）、`x`、`y`、`variant`；树莓丛另有 `mature` 和 `regrowAt`。`EntityManager` 按区块从 `SeedTree` 惰性生成，树阻止移动，树莓丛可走；`harvest_near` 从角色格起按顺序找成熟树莓丛并写入再生时间，`regrow(now)` 恢复成熟。
+- `Creature` 有 `id`、`kind`（`rabbit`/`bird`/`fox`）、`x`、`y`、`variant`、`facing`、`nextMoveAt`、`sequence`。`CreatureManager.advance(now, probe)` 用 seed tree + 稳定 ID + `sequence` 做确定性游荡；地面生物通过探测避开树和不可走地形，鸟忽略地形；生物不阻挡角色。
+- `World` 组合地形、实体、生物、角色和物品栏，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
 - `World.apply_command(actor_id, command)` 是唯一写角色状态的入口，当前支持 `move`、`say`、`interact`、`inventory`（只读）和 `inventory_move`。命令返回结构化的结果、生成区块数和 revision；保存与 revision 更新在锁内完成。
-- `inventory.py` 的 `Inventory` 是固定 9+27 格、可堆叠（默认上限 99）的纯数据对象；`InventoryStore` 按 `actorId` 懒创建空物品栏，并负责校验/序列化可选存档键 `inventories`。`interact` 在当前格和 8 个邻格（固定顺序）中先调用 `World.harvest_entity_at(actor_id, x, y)` 实体 hook，再检查有花草地（grass variant 2 → variant 1）；`World.tick_flower_regrowth(now=None)` 按持久化墙钟时间恢复花簇，不自己启动线程。
+- `inventory.py` 的 `Inventory` 是固定 9+27 格、可堆叠（默认上限 99）的纯数据对象；`InventoryStore` 按 `actorId` 懒创建空物品栏，并负责校验/序列化可选存档键 `inventories`。`interact` 在当前格和 8 个邻格（固定顺序）中每格先调用 `World.harvest_entity_at(actor_id, x, y)`（物品栏放不下树莓时不摘取），再检查有花草地（grass variant 2 → variant 1）；`World.tick_flower_regrowth(now=None)` 按持久化墙钟时间恢复花簇，不自己启动线程。
+- `World.tick(now)` 显式推进树莓再生、生物游荡和已注册的 tick 监听器，并更新 revision 和未保存标记；花丛再生已经通过 `World.add_tick_listener(callback)` 注册为监听器，与实体/生物共用这同一个循环。真实服务端的 `WorldSimulation`（`simulation.py`）在后台线程按间隔调用 `World.tick` 并按保存间隔统一写盘，停服时最终保存；`World` 和 `GameApiServer` 本身不启动该线程。花丛恢复时它现有的保存路径会立即写盘，其他 tick 变化由模拟线程按间隔保存。
 - `ControllerManager` 持有运行时 controller：`controllerId`、随机 token、`actorId`、kind、创建时间和最近活动时间。`claim` 支持显式 actor 恢复、`reuse` 领取第一个空闲同类型角色、创建新角色、强制 reclaim 和改名，并用 TTL 判断过期 controller。
 - controller token 只可读取/命令自己的角色；host token 可以读取任意世界视图和创建 controller，但不能直接命令角色。
 
@@ -98,15 +104,15 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 ## 快照和事件
 
-- `World.view_snapshot(center, width, height)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色的 `inventory` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius)` 返回同样的世界/角色信息、`generator`、`inventory`（角色不存在时为 `null`）和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在。
-- 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
+- `World.view_snapshot(center, width, height)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色的 `inventory`、该视野内可见的 `entities`/`creatures` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius)` 返回同样的世界/角色信息、`generator`、中心角色的 `inventory`（角色不存在时为 `null`）、可见的 `entities`/`creatures` 和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在；此时 `inventory` 为 `null`，两个新列表为空。`view.walkable` 仍只描述地形，树的阻挡单独通过 `entities` 和 `World.blocking_entity_at` 查询。
+- 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`inventory`、`entities`、`creatures`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
 - AI watcher 以自己 actor 的位置为中心比较 5×5 地形和所有其他 actor。事件类型是 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；角色事件携带 name/kind/actorId。
 - 每个 AI 绑定有自己的 watcher、dispatcher 和策略。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。`follow` 追赶事件涉及的 actor，地形事件追赶最近的 actor。
 
 ## 存档
 
-- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选的新增键 `inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。
-- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。旧 format 5 存档缺少 `inventories` / `flower_regrowth` 时按所有角色空物品栏、无待再生花丛读取；存在的键若结构、物品或时间无效则报 `SaveError`。
+- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选顶层键 `entities`/`creatures`（`{"populatedChunks": [...], "list": [...]}`，payload 形状见 README）、`inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。
+- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。缺少 `entities`/`creatures` 的旧 format 5 存档仍能加载，缺的层按空状态处理并在之后按区块惰性生成；旧存档缺少 `inventories`/`flower_regrowth` 时按所有角色空物品栏、无待再生花读取。已存在的键若结构、物品、时间或实体/生物数据无效则报 `SaveError`。
 - 运行时不为旧格式（`player`/`companion`）提供读取或迁移分支，也不扫描 `saves/adventure.json`；旧数据需要先单独转换。
 - 当前只注册 `terrain-v2`；未知 generator、`empty-v1`、`terrain-v1`（需先用迁移工具转换）和超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容。
 
@@ -127,17 +133,20 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`inventory.py`](inventory.py) | 物品定义、堆叠上限、`Inventory`/`InventoryStore`、物品栏校验与序列化 |
 | [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
 | [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、六种地形模块、逐格选择/仲裁、外观元数据、预览与迁移工具 |
-| [`world.py`](world.py) | `World`、format 5、通用命令、采集/花丛再生 hook 与 tick、view/observe 快照 |
+| [`world.py`](world.py) | `World`、format 5、通用命令、物品栏/采集、实体/生物接入、共享 `tick`、view/observe 快照 |
+| [`entities.py`](entities.py) | 树/树莓丛的惰性生成、阻挡查询、采集与再生 |
+| [`creatures.py`](creatures.py) | 兔子/鸟/狐狸的惰性生成和确定性游荡 |
+| [`simulation.py`](simulation.py) | 服务端共享 `WorldSimulation` 后台 tick 与保存节奏 |
 | [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |
 | [`remote_worker.py`](remote_worker.py) | 后台 HTTP 传输：顺序命令队列、限频视野请求、连接凭据 |
 | [`client_session.py`](client_session.py) | UI 线程预测/纠正状态机：最多 3 个预测步、视野合并、错误重同步 |
 | [`processes.py`](processes.py) | 服务端和多客户端进程管理、冻结构建、进程树关闭 |
 | [`launcher.py`](launcher.py) | 世界列表、启动/停止、添加本机玩家 |
-| [`ui.py`](ui.py) | PySide6 多角色画面、输入、动画、HUD、9 格物品栏和背包面板 |
+| [`ui.py`](ui.py) | PySide6 多角色画面、实体/生物绘制、输入、动画、HUD、9 格物品栏和背包面板 |
 | [`paths.py`](paths.py) | 源码/冻结版本数据路径 |
 | [`world_store.py`](world_store.py) | 世界目录和摘要 |
 | [`entrypoint.py`](entrypoint.py) | 单文件 exe 的 manager/server/client 分发 |
-| [`tests/`](tests/) | 多角色核心、API、客户端、后台预测/纠正、UI、进程测试 |
+| [`tests/`](tests/) | 多角色核心、API、客户端、后台预测/纠正、实体/生物/物品栏跨系统、UI、进程测试 |
 | [`../packaging/`](../packaging/) | PyInstaller 和 MSIX 资源 |
 | [`../adventure-plugin/`](../adventure-plugin/README.md) | DSH 多智能体角色插件 |
