@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { readBindings, writeBindings } from './lib/adventure-binding-store.js'
 import { AdventureEventDispatcher } from './lib/adventure-event-dispatcher.js'
+import { AdventureEventLogStore } from './lib/adventure-event-log.js'
 import { formatEventNotifications } from './lib/adventure-events.js'
 import { AdventureHttpService, bindAdventureService } from './lib/adventure-http-service.js'
 import { applyPolicyPatch, defaultPolicy } from './lib/adventure-policy.js'
@@ -37,6 +38,9 @@ const FALLBACK_SESSION_FILES = SESSION_FILE_OVERRIDE
     ]
 const BINDING_FILE = join(PLUGIN_DIR, 'data', 'binding.json')
 const POLICY_FILE = join(PLUGIN_DIR, 'data', 'event-policy.json')
+const EVENT_LOG_DIR = process.env.YAM_ADVENTURE_EVENT_LOG_DIR
+  ? resolve(process.env.YAM_ADVENTURE_EVENT_LOG_DIR)
+  : join(PLUGIN_DIR, 'data', 'event-log')
 const NOTIFICATION_SOURCE = 'yam-adventure'
 
 const log = (...args) => console.error('[yam-adventure]', ...args)
@@ -83,6 +87,10 @@ export function apply(ctx) {
   }))
   let bindings = readBindingsSafe()
   let policyLibrary = readPolicyLibrarySafe()
+  const eventLog = new AdventureEventLogStore({
+    directory: EVENT_LOG_DIR,
+    log: (...args) => log(...args),
+  })
   const runtimes = new Map()
   let disposed = false
 
@@ -110,9 +118,15 @@ export function apply(ctx) {
 
     const boundService = bindAdventureService(service, binding)
     const policy = policyLibrary[policyKey(binding)] || defaultPolicy()
+    try {
+      eventLog.setRetention(binding, policy.retentionMaxEvents)
+    } catch (error) {
+      log('Could not apply the Adventure event-log retention:', error?.message || error)
+    }
     const runtime = { agentId, binding: { ...binding }, policy, boundService, watcher: null, dispatcher: null }
     runtime.dispatcher = new AdventureEventDispatcher({
       service: boundService,
+      eventLog,
       getPolicy: () => runtime.policy,
       notify: (notifyAgentId, notifications, state) => notifyAgent(notifyAgentId, notifications, state),
       log: (...args) => log(...args),
@@ -310,6 +324,11 @@ export function apply(ctx) {
       const written = writePolicyLibrary(POLICY_FILE, { ...policyLibrary, [key]: next })
       policyLibrary = written
       runtime.policy = next
+      try {
+        eventLog.setRetention(runtime.binding, next.retentionMaxEvents)
+      } catch (error) {
+        log('Could not apply the Adventure event-log retention:', error?.message || error)
+      }
       return next
     },
     async isController(agentId) {
@@ -347,6 +366,7 @@ export function apply(ctx) {
     joinAgent,
     observeState,
     eventPolicy,
+    eventLog,
   })
 
   ctx.on('agent/created', ({ agent }) => {

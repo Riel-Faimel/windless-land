@@ -5,6 +5,7 @@ import {
   classifyNeighborhoodEvent,
   detectNeighborhoodChange,
   formatEventNotifications,
+  semanticFingerprint,
   snapshotNeighborhood,
 } from '../lib/adventure-events.js'
 
@@ -160,4 +161,85 @@ test('terrain-only event notifications list changed cells compactly', () => {
   const text = formatEventNotifications(withLevels(event, 3), nextState)
   assert.match(text, /- \[event:terrain_changed\]\[level:3\] Nearby terrain changed at 1 cell:/)
   assert.match(text, /  - \(2, 1\): tile 0 \(walkable\) -> tile 16 \(blocked\)/)
+})
+
+test('semantic fingerprints ignore revision-derived details and use the documented semantic fields', () => {
+  const self = { actorId: 'ai-1', x: 1, y: 0 }
+  const leftA = { type: 'actor_left', actorId: 'human-1', from: { x: 2, y: 0 }, to: { x: 3, y: 0 } }
+  const leftB = { type: 'actor_left', actorId: 'human-1', from: { x: 2, y: 0 }, to: { x: 9, y: 9 } }
+  assert.equal(semanticFingerprint(leftA, self), semanticFingerprint(leftB, self))
+  assert.notEqual(
+    semanticFingerprint(leftA, self),
+    semanticFingerprint({ ...leftA, from: { x: 2, y: 1 } }, self),
+  )
+  assert.equal(
+    semanticFingerprint({ type: 'actor_entered', actorId: 'human-1', from: { x: 4, y: 0 }, to: { x: 2, y: 0 } }, self),
+    semanticFingerprint({ type: 'actor_entered', actorId: 'human-1', from: { x: 9, y: 9 }, to: { x: 2, y: 0 } }, self),
+  )
+  assert.notEqual(
+    semanticFingerprint({ type: 'actor_entered', actorId: 'human-1', to: { x: 2, y: 0 } }, self),
+    semanticFingerprint({ type: 'actor_entered', actorId: 'human-1', to: { x: 2, y: 1 } }, self),
+  )
+  assert.notEqual(
+    semanticFingerprint({ type: 'actor_moved', actorId: 'human-1', from: { x: 2, y: 0 }, to: { x: 2, y: 1 } }, self),
+    semanticFingerprint({ type: 'actor_moved', actorId: 'human-1', from: { x: 2, y: 0 }, to: { x: 2, y: 2 } }, self),
+  )
+  assert.notEqual(semanticFingerprint(leftA, self), semanticFingerprint(leftA, { ...self, x: 0 }))
+
+  const change = (x, tile, walkable) => ({
+    x,
+    y: 1,
+    from: { tile: 1, walkable: true },
+    to: { tile, walkable },
+  })
+  const a = change(1, 2, true)
+  const b = change(2, 4, true)
+  assert.equal(
+    semanticFingerprint({ type: 'terrain_changed', terrainChanges: [a, b] }, self),
+    semanticFingerprint({ type: 'terrain_changed', terrainChanges: [{ ...b, from: { ...b.from } }, { ...a }] }, self),
+  )
+  assert.notEqual(
+    semanticFingerprint({ type: 'terrain_changed', terrainChanges: [a, b] }, self),
+    semanticFingerprint({ type: 'terrain_changed', terrainChanges: [a, change(2, 4, false)] }, self),
+  )
+  assert.notEqual(
+    semanticFingerprint({ type: 'terrain_changed', terrainChanges: [a] }, self),
+    semanticFingerprint({ type: 'terrain_changed', terrainChanges: [change(3, 2, true)] }, self),
+  )
+  assert.doesNotMatch(semanticFingerprint(leftA, self), /revision|time/i)
+})
+
+test('level 4 special entries get a marker, are prioritized first, and keep normal lines unchanged', () => {
+  const state = baseState()
+  const normal = {
+    type: 'actor_entered',
+    level: 2,
+    actorId: 'human-1',
+    actor: { actorId: 'human-1', kind: 'human', name: 'Human' },
+    from: { x: 5, y: 0 },
+    to: { x: 2, y: 0 },
+  }
+  const special = {
+    type: 'terrain_changed',
+    level: 4,
+    terrainChanges: [{
+      x: 2,
+      y: 1,
+      from: { tile: 1, walkable: true },
+      to: { tile: 2, walkable: true },
+    }],
+  }
+  const text = formatEventNotifications([normal, special], state)
+  assert.match(
+    text,
+    /^\[Yam Adventure\]\[world:test world\]\[worldId:world-7\]\[v:7\] 2 automatic game events \(not a user message\): 1 special event prioritized first\.\n/,
+  )
+  const lines = text.split('\n')
+  const specialLine = lines.findIndex((line) => line.includes('[event:terrain_changed]'))
+  const normalLine = lines.findIndex((line) => line.includes('[event:actor_entered]'))
+  assert.ok(specialLine >= 0 && normalLine >= 0)
+  assert.ok(specialLine < normalLine, 'special event must be listed before the ordinary event')
+  assert.match(lines[specialLine], /^- \[event:terrain_changed\]\[level:4\]\[special\] Nearby terrain changed at 1 cell:/)
+  assert.match(lines[normalLine], /^- \[event:actor_entered\]\[level:2\] Human \(human, id human-1\) entered/)
+  assert.equal(lines[normalLine].includes('[special]'), false)
 })

@@ -1,10 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyPolicyPatch, defaultPolicy } from '../lib/adventure-policy.js'
-import { readPolicyLibrary, writePolicyLibrary } from '../lib/adventure-policy-store.js'
+import {
+  POLICY_LIBRARY_VERSION,
+  readPolicyLibrary,
+  writePolicyLibrary,
+} from '../lib/adventure-policy-store.js'
 
 const TEST_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.cache', 'adventure-plugin-tests')
 
@@ -54,6 +58,65 @@ test('policy store round-trips a policy map keyed by actor binding', async () =>
       () => writePolicyLibrary(file, { bad: { wakeAt: 99 } }),
       /wakeAt must be between 0 and 3/,
     )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v2 policy libraries migrate on read and v3 writes retain attention rules and retention', async () => {
+  await mkdir(TEST_ROOT, { recursive: true })
+  const dir = await mkdtemp(join(TEST_ROOT, 'policy-v2-'))
+  try {
+    const file = join(dir, 'event-policy.json')
+    const v2Policy = {
+      version: 2,
+      wakeAt: 2,
+      events: {
+        actor_entered: { level: 2, action: null, cooldownMs: 0 },
+        actor_left: { level: 3, action: null, cooldownMs: 0 },
+        actor_moved: { level: 1, action: null, cooldownMs: 0 },
+        terrain_changed: { level: 2, action: null, cooldownMs: 0 },
+      },
+    }
+    await writeFile(file, JSON.stringify({
+      version: 2,
+      policies: {
+        'world-1/ai-1': v2Policy,
+        bad: { version: 2, wakeAt: 99 },
+      },
+    }), 'utf8')
+    const migrated = readPolicyLibrary(file)
+    assert.ok(migrated['world-1/ai-1'])
+    assert.equal(migrated['world-1/ai-1'].version, 3)
+    assert.equal(migrated['world-1/ai-1'].events.terrain_changed.level, 1)
+    assert.deepEqual(migrated['world-1/ai-1'].attentionRules, [])
+    assert.equal(migrated['world-1/ai-1'].retentionMaxEvents, 500)
+    assert.equal(migrated.bad, undefined)
+
+    const changed = applyPolicyPatch(migrated['world-1/ai-1'], {
+      retentionMaxEvents: 50,
+      attentionRules: [{
+        id: 'blossom',
+        when: { types: ['terrain_changed'], terrainChange: 'appearance' },
+        level: 1,
+        script: ['interact'],
+        cooldownMs: 3000,
+      }],
+    })
+    writePolicyLibrary(file, { 'world-1/ai-1': changed })
+    const raw = JSON.parse(await readFile(file, 'utf8'))
+    assert.equal(raw.version, POLICY_LIBRARY_VERSION)
+    assert.equal(POLICY_LIBRARY_VERSION, 3)
+    assert.equal(raw.policies['world-1/ai-1'].version, 3)
+    assert.equal(raw.policies['world-1/ai-1'].retentionMaxEvents, 50)
+    assert.equal(raw.policies['world-1/ai-1'].attentionRules[0].id, 'blossom')
+    assert.deepEqual(raw.policies['world-1/ai-1'].attentionRules[0].script, [{ type: 'interact' }])
+
+    const loaded = readPolicyLibrary(file)
+    assert.equal(loaded['world-1/ai-1'].retentionMaxEvents, 50)
+    assert.equal(loaded['world-1/ai-1'].attentionRules.length, 1)
+    assert.equal(loaded['world-1/ai-1'].attentionRules[0].cooldownMs, 3000)
+    assert.equal(loaded['world-1/ai-1'].events.terrain_changed.level, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

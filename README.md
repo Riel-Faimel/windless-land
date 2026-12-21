@@ -11,7 +11,7 @@ Windless Land 是一个本地运行的 AI 共同生活冒险原型：多个真�
 - **通用角色与控制器**：每个角色有稳定的 `actorId`、名称、位置和步数；人类与 AI 都通过 controller token 取得控制权，执行相同的 `move` / `say` / `interact` / `inventory` / `inventory_move` 命令。所有角色都有服务端权威、可持久化的 9 格物品栏和 27 格背包，目前有可堆叠的 `flower_cluster`（花簇）和 `raspberry`（树莓）；世界可以同时有多个真人和多个 AI。
 - **terrain-v2**：唯一根熵属于板块场；从它派生板块属性、高程与坡度、气候和 D8 汇流。地形有草地、河流、湿地、小溪、江和海洋六种，逐格选择，不依赖区块生成顺序或区块组成概率。
 - **世界实体与生物**：由世界种子确定性生成树、树莓丛、兔子、鸟和狐狸。树阻挡移动、树莓丛可穿过；树莓丛和开花草地可采集，默认 60 秒后再生。生物在服务端共享的世界 tick 上自主游荡，不做捕食或生态互动。
-- **多 AI 插件**：`adventure-plugin/` 为每个 AI 绑定自己的角色和事件策略，提供七个 `adventure_*` 工具（含 `adventure_interact` / `adventure_inventory`）；服务端使用 API v3 的紧凑观察和长轮询。
+- **多 AI 插件**：`adventure-plugin/` 为每个 AI 绑定自己的角色和注意力/事件策略，提供八个 `adventure_*` 工具（含 `adventure_interact` / `adventure_inventory` / `adventure_events`）。所有 watcher 语义事件在注意力筛选前写入按绑定持久化的日志（默认保留最近 500 条，`adventure_events` 可查询低等级/重复记录并覆写单条等级）；`attentionRules` 首条匹配决定低等级跑声明式 script 或高等级/`[special]` 通知，旧 per-type 规则保留为回退。服务端使用 API v3 的紧凑观察和长轮询。
 - **客户端体验**：地形样式、四套变体、涉水动画（湿地和小溪只放慢客户端动画，不改变服务端移动）、实体/生物绘制和多角色显示。底部常驻 9 格物品栏，Tab/I 打开 27 格背包，E 采集身边的树莓或花簇，点击物品格移动/合并/交换，数字键 1-9 选择物品栏格。网络请求在后台线程执行，移动有最多 3 步的本地预测并由服务端纠正，采集和整理物品也走异步通用命令通路；视野按低频率合并同步，不会因慢区块生成阻塞界面或逐键发请求。
 - **存档与迁移**：format 5 世界存档；新增可选的 `entities` / `creatures`、`inventories`（所有角色物品栏）和 `flower_regrowth`（花丛再生时间戳）顶层键，旧存档缺少时按空状态读取并在之后惰性补全。旧的 `terrain-v1` 世界用一次性迁移工具备份并转换为 `terrain-v2`。
 - **Windows 打包**：PyInstaller 单文件 `dist\YamAdventure.exe`（管理界面、服务端、客户端三种模式）以及 MSIX 布局。
