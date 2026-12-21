@@ -18,6 +18,7 @@ World (manager)
 ├── ChunkManager ── owns ── Chunk
 │    └── composes ── ChunkGenerator
 │         ├── WorldModel: SeedTree -> PlateField -> ElevationField -> ClimateField/HydrologyField
+│         │              SeedTree -> LatitudeLayout -> ClimateField
 │         ├── GeneratorSpec + TerrainRegistry
 │         └── TerrainModule: grass, river, wetland, stream, great_river, ocean
 ├── EntityManager ── owns ── trees / raspberry bushes, lazy per-chunk placement, harvest/regrow
@@ -53,7 +54,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。`World` 传入的探测函数同时检查地形和树，所以新角色也不会生成在树格上。
 - `Entity` 有 `id`、`kind`（`tree`/`raspberry_bush`）、`x`、`y`、`variant`；树莓丛另有 `mature` 和 `regrowAt`。`EntityManager` 按区块从 `SeedTree` 惰性生成，树阻止移动，树莓丛可走；`harvest_near` 从角色格起按顺序找成熟树莓丛并写入再生时间，`regrow(now)` 恢复成熟。
 - P2 的 `EcologyManager`（`ecology/manager.py`）为 local（256×256）和 macro（1024×1024）区域保存确定性区域状态：保存的 `FoodWeb`、forage 场（`ForageField`，有限 `G_max`、P0 公式再生、`consume` 接口）、区域人口单位（兔/狐个体数、鸟对数）和区域拥有的个体 `CreatureAgentPool`。P4b 在新区域创建时按尺度物种池（由 `PopulationTraits.region_scale / forage_species / prey_species` 与食物声明闭包得到）调用 `sample_food_web`；只有 web 中的 producer 建 forage 场，只有 web 中的 consumer 才有人口目标/个体，承载量还要求 PopulationTraits 指明的食物边真实存在于 web（狐必须有兔生产量）。草场用 `ForageTraits`/`PopulationTraits` 数据驱动，默认物种/行为来自 `DEFAULT_ECOLOGY_REGISTRY`；已有区域的 web 从存档读取，激活/tick/重载不重抽，新物种注册只影响未来区域。P5 可通过 `consume_forage` 接入逐个体取食。区域资源/habitat 估计只用稀疏确定性高程采样，不生成整区区块也不逐格扫描；`updatedAt` 不写入存档（活跃兴趣是运行时 TTL 状态，重启后由 view/observe 重新登记）。
-- P4b 的 `RegionHabitat` 由稀疏样本近似：elevation/slope 为样本均值，temperature 为纬度+高程公式，humidity/flow 为陆地比例粗代理，wind 为 0；地形近似为 grass/wetland（有陆地）与 ocean（非全陆）。默认物种的 grass/wetland `HabitatRule` 被覆盖；依赖水文专属地形（river/stream/great_river）或精确气候字段的自定义物种只能近似过滤。`ecology.version` 升到 2；P2 v1 区域**保留 legacy 不补采样**（`RegionState.food_web is None`，原 forage/populations/agents 不变），新区域才创建并持久化 web。
+- P4b 的 `RegionHabitat` 由稀疏样本近似：elevation/slope 为样本均值，temperature 直接取 field_model 的 `ClimateField.temperature(区域中心)`（因此使用同一套种子派生纬度布局和高程递减），humidity/flow 为陆地比例粗代理，wind 为 0；地形近似为 grass/wetland（有陆地）与 ocean（非全陆）。默认物种的 grass/wetland `HabitatRule` 被覆盖；依赖水文专属地形（river/stream/great_river）或精确气候字段的自定义物种只能近似过滤。`ecology.version` 升到 2；P2 v1 区域**保留 legacy 不补采样**（`RegionState.food_web is None`，原 forage/populations/agents 不变），新区域才创建并持久化 web。
 - `Creature` 有 `id`、`kind`（`rabbit`/`bird`/`fox`）、`x`、`y`、`variant`、`facing`、`nextMoveAt`、`sequence`。`CreatureAgentPool.advance(now, probe)` 用 seed tree + 稳定 ID + `sequence` 做确定性游荡，移动参数来自 `MovementTraits`（数据驱动）；地面代理在已生成区块使用真实地形/树检查，在未生成区块只用纯高程陆地代理，tick 不会生成新区块；鸟忽略地形；生物不阻挡角色。
 - 活跃兴趣：`InterestTracker` 记录 view/observe 矩形覆盖的 local 区域，TTL 默认 60 秒、默认上限 16 个活跃区；多个请求取并集，过期删除，超限按 `(last_at, sequence, x, y)` 淘汰最旧项。`World.view_snapshot` / `observation_snapshot` 在锁定状态下登记兴趣；显式 `now` 或注入 `ecology_clock` 可完全控制 TTL 测试。
 - `World` 组合地形、实体、区域生态、角色和物品栏，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
@@ -67,7 +68,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 地形代码集中在 [`terrain/`](terrain/)；完整技术说明见 [`terrain/README.md`](terrain/README.md)，模型依据和限制见 [`terrain/LITERATURE.md`](terrain/LITERATURE.md)。当前唯一注册的 generator 是 `terrain-v2`。
 
-- **单一根与因果层。** 依赖图是 `SeedTree -> PlateField -> ElevationField -> ClimateField / HydrologyField`。`SeedTree` 由世界种子和 generator ID 构造；在字段图中只传给 `PlateField`，无限抖动 Voronoi 板块场是唯一拥有空间根熵/噪声的场，并按坐标懒惰求值。高程细节只用板块样本派生的键，气候和水文不接收种子或独立噪声。气候只依赖高程（温度、湿度、风，以及有效水分 source 和 retention 回调），水文只依赖高程和这两个回调。`WorldModel.sample` 组合出七个字段：elevation、slope、temperature、humidity、flow、wind_x、wind_y。
+- **单一根与因果层。** 依赖图是 `SeedTree -> PlateField -> ElevationField -> ClimateField / HydrologyField`，另有 `SeedTree -> LatitudeLayout -> ClimateField`。`SeedTree` 由世界种子和 generator ID 构造；空间根熵仍唯一归属 `PlateField`，无限抖动 Voronoi 板块场按坐标懒惰求值，高程细节只用板块样本派生的键。`WorldModel` 另外从同一个 `SeedTree` 一次性派生 `LatitudeLayout`（世界级配置，不是空间场；五个纬度带的宽度与赤道位置，采样 O(1)），气候接收高程和这个已计算布局，不直接接收 `SeedTree` 或逐样本随机；水文只依赖高程和气候 source/retention 回调。气候依赖高程、纬度布局以及有效水分 source/retention；`WorldModel.sample` 组合出七个字段：elevation、slope、temperature、humidity、flow、wind_x、wind_y。
 - **六种地形模块。** `TerrainModule` 只声明 `spec` 并实现 `generate(ctx, x, y)`；`TerrainSpec` 带 `id`、`key`、`name`、`walkable`、`variants`、`base_weight`、`integrity`、`local_integrity`、`habitat` 和 `compatibility`。当前模块是草地（0，可走）、河流（1，不可走）、湿地（2，可走）、小溪（3，可走）、江（4，不可走）、海洋（5，不可走）；四个水系统地形共享 `WaterSystemTerrain`。所有地形都有 4 个变体。
 - **逐格选择。** 每个格按字段生境带得到候选和 claim：`base_weight * membership * (1 + integrity * overall_support) * (1 + local_integrity * local_support)`。`overall_support` 从周围 8 个区块的固定 5×5 字段采样点计算，`local_support` 从周围 8 格的字段计算；两者只调用纯字段函数，从不读取已生成区块。候选对按相合性做共享/排他仲裁：强度取两个方向的较小值；排他对比较 claim，共享对用根派生 hash 在按 claim 偏置后的概率中选择；所有配对胜场最多者胜，平局比较 claim 和地形 id。hash 只依赖根种子、格坐标和无序地形对，因此结果与候选顺序、区块划分和生成顺序无关。
 - **没有区块组成。** 生成器不再计算区块基础权重、整体性、相合性组成或 `min_share`，也不按“区块出现概率”分配地形；区块只是 16×16 个逐格结果的存储单位。旧 `terrain-v1` 与新生成器不兼容。

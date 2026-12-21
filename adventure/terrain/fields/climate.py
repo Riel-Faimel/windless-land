@@ -1,17 +1,18 @@
 """Deterministic climate layer for the terrain-v2 field model.
 
-The climate layer is a pure function of the elevation field and the constants
-below: there is no random source, noise, or seed-tree access.  All spatial
-randomness belongs to the root plate field; this module only shapes its
-elevation and slope.
+The climate layer is a pure function of the elevation field and an immutable
+:class:`~adventure.terrain.fields.latitude.LatitudeLayout` supplied by the
+caller.  There is no random source, noise, or per-sample seed access.  The
+layout is a world-level configuration derived once from the existing world
+seed tree; all spatial randomness still belongs to the root plate field.
 
 Temperature
-    Latitude bands depend only on ``y`` (equator at ``y = 0``, north/south
-    symmetric).  ``|y| <= TROPICAL_HALF_WIDTH`` is tropical,
-    ``TROPICAL_HALF_WIDTH < |y| < POLAR_START`` is a linear temperate band,
-    and ``|y| >= POLAR_START`` stays at the polar floor forever.  Elevation
-    lapse then cools land above sea level; the result is clamped to ``0..1``.
-    There is no longitude term and no wrap-around.
+    Latitude bands depend only on ``y`` and the supplied layout: five bands
+    (tropical, temperate, cold, polar, remote lands) are symmetric around the
+    seeded equator, hold their own plateau values and blend with smoothstep
+    across each boundary.  Elevation lapse then cools land above sea level;
+    the result is clamped to ``0..1``.  There is no longitude term and no
+    wrap-around.
 
 Wind
     The wind vector points uphill along a broad central-difference elevation
@@ -45,18 +46,12 @@ import math
 from dataclasses import dataclass
 from typing import Protocol
 
+from .latitude import LatitudeLayout
+
 # ---------------------------------------------------------------------------
 # Temperature constants
 # ---------------------------------------------------------------------------
 
-#: Half-width of the equatorial tropical band, in world cells.
-TROPICAL_HALF_WIDTH = 1024.0
-#: Latitude at which the polar zone starts, in world cells.
-POLAR_START = 3072.0
-#: Sea-level temperature at the equator and throughout the tropical band.
-TROPICAL_TEMPERATURE = 1.0
-#: Latitude-only temperature floor once ``|y| >= POLAR_START``.
-POLAR_FLOOR_TEMPERATURE = 0.05
 #: Maximum temperature drop produced by elevation lapse.
 LAPSE_MAX = 0.65
 #: Elevation at which the saturating lapse reaches half of ``LAPSE_MAX``.
@@ -197,22 +192,6 @@ def _normalize_coordinate(value: object, name: str) -> int | float:
     return value
 
 
-def _latitude_temperature(y: float) -> float:
-    """Latitude-only temperature before elevation lapse."""
-
-    latitude = abs(y)
-    if latitude <= TROPICAL_HALF_WIDTH:
-        return TROPICAL_TEMPERATURE
-    if latitude >= POLAR_START:
-        return POLAR_FLOOR_TEMPERATURE
-    span = POLAR_START - TROPICAL_HALF_WIDTH
-    fraction = (latitude - TROPICAL_HALF_WIDTH) / span
-    return (
-        TROPICAL_TEMPERATURE
-        + (POLAR_FLOOR_TEMPERATURE - TROPICAL_TEMPERATURE) * fraction
-    )
-
-
 def _temperature_lapse(elevation: float) -> float:
     """Saturating cooling above sea level; zero at or below sea level."""
 
@@ -257,20 +236,44 @@ class ClimateField:
 
     __slots__ = (
         "_elevation",
+        "_latitude_layout",
         "_humidity_lattice",
         "_source_lattice",
         "_wind_lattice",
     )
 
-    def __init__(self, elevation: ElevationSource) -> None:
+    def __init__(
+        self,
+        elevation: ElevationSource,
+        latitude_layout: LatitudeLayout,
+    ) -> None:
         if not callable(getattr(elevation, "sample", None)):
             raise TypeError(
                 "elevation source must provide a callable sample(x, y) method"
             )
+        if not isinstance(latitude_layout, LatitudeLayout):
+            raise TypeError("latitude_layout must be a LatitudeLayout")
         self._elevation: ElevationSource = elevation
+        self._latitude_layout = latitude_layout
         self._humidity_lattice: dict[tuple[int, int], float] = {}
         self._source_lattice: dict[tuple[int, int], tuple[float, float]] = {}
         self._wind_lattice: dict[tuple[int, int], tuple[float, float] | None] = {}
+
+    @property
+    def latitude_layout(self) -> LatitudeLayout:
+        return self._latitude_layout
+
+    def _temperature_value(self, y: int | float, elevation: float) -> float:
+        return _clamp01(
+            self._latitude_layout.temperature_at(y)
+            - _temperature_lapse(elevation)
+        )
+
+    def temperature(self, x: float, y: float) -> float:
+        """Return only temperature at one world coordinate."""
+        x = _normalize_coordinate(x, "x")
+        y = _normalize_coordinate(y, "y")
+        return self._temperature_value(y, self._height(x, y))
 
     def sample(self, x: float, y: float) -> ClimateSample:
         """Return the climate at one world coordinate (integer or float)."""
@@ -282,7 +285,7 @@ class ClimateField:
         elevation = float(local.elevation)
         slope = float(local.slope)
 
-        temperature = _clamp01(_latitude_temperature(y) - _temperature_lapse(elevation))
+        temperature = self._temperature_value(y, elevation)
 
         direction = self._wind_direction(x, y)
         if direction is None:
@@ -335,9 +338,7 @@ class ClimateField:
         y = _normalize_coordinate(y, "y")
         elevation = self._height(x, y)
         humidity = self._humidity(x, y, elevation)
-        temperature = _clamp01(
-            _latitude_temperature(y) - _temperature_lapse(elevation)
-        )
+        temperature = self._temperature_value(y, elevation)
         source = _clamp01(
             humidity * humidity - SOURCE_TEMPERATURE_LOSS * temperature
         )
@@ -535,12 +536,8 @@ __all__ = [
     "LAPSE_MAX",
     "LAPSE_SCALE",
     "OCEAN_HUMIDITY",
-    "POLAR_FLOOR_TEMPERATURE",
-    "POLAR_START",
     "SOURCE_LATTICE_STEP",
     "SOURCE_TEMPERATURE_LOSS",
-    "TROPICAL_HALF_WIDTH",
-    "TROPICAL_TEMPERATURE",
     "WIND_BLOCKING_STRENGTH",
     "WIND_GRADIENT_EPSILON",
     "WIND_GRADIENT_RADIUS",

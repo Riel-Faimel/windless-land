@@ -1,8 +1,11 @@
 """Registered terrain generators.
 
-A generator ID identifies the complete set of field rules and terrain modules.
-It is the only versioning boundary for terrain data; older IDs are not kept as
-runtime compatibility paths.
+A generator ID identifies the registered set of terrain modules and their
+contract.  Older IDs are not kept as runtime compatibility paths.
+
+The latitude-band climate revision updates ``terrain-v2`` in place without a
+new generator ID or save-format change.  Already saved chunks keep their tiles;
+chunks generated later with the same world seed use the new temperature field.
 """
 
 from __future__ import annotations

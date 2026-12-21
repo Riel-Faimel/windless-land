@@ -109,6 +109,24 @@ class _P2TestCase(unittest.TestCase):
 
 
 class P2RegionGenerationTests(_P2TestCase):
+    def test_habitat_temperature_matches_field_model_climate(self) -> None:
+        world = self._world()
+        model = world.chunk_manager.field_model
+        for region in (
+            RegionKey.local(0, 0),
+            RegionKey.local(3, -5),
+            RegionKey.macro(-1, 2),
+        ):
+            with self.subTest(region=region):
+                habitat = world.ecology.region_habitat(region, now=1000.0)
+                center_x = region.origin[0] + region.size / 2.0
+                center_y = region.origin[1] + region.size / 2.0
+                self.assertAlmostEqual(
+                    habitat.fields["temperature"],
+                    model.climate.temperature(center_x, center_y),
+                    places=12,
+                )
+
     def test_same_seed_and_region_are_deterministic_without_chunk_generation(self) -> None:
         first = self._world(path=Path(self.temp.name) / "first.json")
         second = self._world(path=Path(self.temp.name) / "second.json")

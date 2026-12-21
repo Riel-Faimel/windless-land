@@ -212,7 +212,9 @@ class EcologyManager:
         self._seed_tree: SeedTree = world._seed_tree
         chunks = world.chunk_manager
         self._estimator = RegionLandEstimator(
-            self._seed_tree, chunks.field_model.elevation
+            self._seed_tree,
+            chunks.field_model.elevation,
+            chunks.field_model.climate,
         )
         # Trait tables are built once from the data-driven registry.
         self._producers: dict[str, ForageTraits] = {}

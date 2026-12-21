@@ -14,8 +14,9 @@ estimate.  For custom rules the habitat supplies all terrain field names with
 explicitly approximate values:
 
 * ``elevation`` / ``slope``: means of the sparse samples;
-* ``temperature``: the terrain climate latitude/lapse formula evaluated at
-  the region centre using the mean elevation;
+* ``temperature``: the field model's ``ClimateField`` evaluated at the region
+  centre, so it uses the same seeded latitude layout and elevation lapse as
+  the world climate;
 * ``humidity`` / ``flow``: coarse land-fraction proxies, not climate/hydrology
   samples;
 * ``wind_x`` / ``wind_y``: neutral ``0.0`` placeholders (not sampled).
@@ -32,14 +33,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..terrain.fields.climate import (
-    LAPSE_MAX,
-    LAPSE_SCALE,
-    POLAR_FLOOR_TEMPERATURE,
-    POLAR_START,
-    TROPICAL_HALF_WIDTH,
-    TROPICAL_TEMPERATURE,
-)
+from ..terrain.fields.climate import ClimateField
+from ..terrain.fields.latitude import LatitudeLayout
 from .core.region import RegionKey, RegionRandom
 from .foodweb import RegionHabitat
 
@@ -54,33 +49,30 @@ class LandEstimate:
     mean_slope: float = 0.0
 
 
-def _latitude_temperature(y: float) -> float:
-    latitude = abs(y)
-    if latitude <= TROPICAL_HALF_WIDTH:
-        return TROPICAL_TEMPERATURE
-    if latitude >= POLAR_START:
-        return POLAR_FLOOR_TEMPERATURE
-    span = POLAR_START - TROPICAL_HALF_WIDTH
-    fraction = (latitude - TROPICAL_HALF_WIDTH) / span
-    return (
-        TROPICAL_TEMPERATURE
-        + (POLAR_FLOOR_TEMPERATURE - TROPICAL_TEMPERATURE) * fraction
-    )
-
-
-def _temperature_lapse(elevation: float) -> float:
-    if elevation <= 0.0:
-        return 0.0
-    return LAPSE_MAX * elevation / (elevation + LAPSE_SCALE)
-
-
 class RegionLandEstimator:
     """Deterministic elevation-only sampling over local/macro regions."""
 
-    def __init__(self, seed_tree, elevation_field, *, stream: str = "ecology-p2/land") -> None:
+    def __init__(
+        self,
+        seed_tree,
+        elevation_field,
+        climate_field: ClimateField | None = None,
+        *,
+        stream: str = "ecology-p2/land",
+    ) -> None:
         self._seed_tree = seed_tree
         self._elevation = elevation_field
         self._stream = stream
+        if climate_field is None:
+            # Backward-compatible direct construction: derive the same layout
+            # from the world seed tree.  EcologyManager passes field_model.climate.
+            climate_field = ClimateField(
+                elevation_field,
+                LatitudeLayout.from_seed_tree(seed_tree),
+            )
+        elif not isinstance(climate_field, ClimateField):
+            raise TypeError("climate_field must be a ClimateField or None")
+        self._climate = climate_field
 
     def _is_land(self, x: int, y: int) -> bool:
         return float(self._elevation.elevation(x, y)) > 0.0
@@ -149,14 +141,13 @@ class RegionLandEstimator:
             terrains.extend(("grass", "wetland"))
         if land < 1.0:
             terrains.append("ocean")
+        center_x = region.origin[0] + region.size / 2.0
         center_y = region.origin[1] + region.size / 2.0
-        temperature = _latitude_temperature(center_y) - _temperature_lapse(
-            estimate.mean_elevation
-        )
+        temperature = self._climate.temperature(center_x, center_y)
         fields = {
             "elevation": float(estimate.mean_elevation),
             "slope": float(estimate.mean_slope),
-            "temperature": max(0.0, min(1.0, temperature)),
+            "temperature": temperature,
             "humidity": max(0.0, min(1.0, 1.0 - 0.5 * land)),
             "flow": max(0.0, min(1.0, 1.0 - land)),
             "wind_x": 0.0,

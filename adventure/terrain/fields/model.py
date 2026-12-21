@@ -9,6 +9,7 @@ from ..root.plate_field import PlateField
 from .climate import ClimateField
 from .elevation import ElevationField
 from .hydrology import HydrologyField
+from .latitude import LatitudeLayout
 from .sample import FieldSample
 
 _FIELD_CACHE_SIZE = 65536
@@ -17,28 +18,45 @@ _FIELD_CACHE_SIZE = 65536
 class WorldModel:
     """Sample the full causal world field for one world seed.
 
-    Construction follows the one-root rule:
+    Construction follows the one-root rule.  The single ``SeedTree`` supplies
+    both the unique spatial root (``PlateField``) and one small world-level
+    configuration (``LatitudeLayout``)::
 
-    ``SeedTree -> PlateField -> ElevationField -> ClimateField/HydrologyField``
+        SeedTree -> PlateField -> ElevationField -> ClimateField/HydrologyField
+                 \\-> LatitudeLayout -----------------> ClimateField
 
-    Climate is a deterministic function of elevation, and hydrology is a
+    The latitude layout is derived once, not per sample.  Climate is a
+    deterministic function of elevation and that layout, and hydrology is a
     deterministic function of elevation plus the climate source and retention
-    callables, so neither receives the seed tree.  All public sampling is pure;
-    the instance LRU caches are only memoisation and never read generated chunks.
+    callables.  All public sampling is pure; the instance LRU caches are only
+    memoisation and never read generated chunks.
     """
 
-    __slots__ = ("seed_tree", "plates", "elevation", "climate", "hydrology")
+    __slots__ = (
+        "seed_tree",
+        "latitude_layout",
+        "plates",
+        "elevation",
+        "climate",
+        "hydrology",
+    )
 
     def __init__(self, seed_int: int, generator_id: str) -> None:
         self.seed_tree = SeedTree(seed_int, generator_id)
+        self.latitude_layout = LatitudeLayout.from_seed_tree(self.seed_tree)
         self.plates = PlateField(self.seed_tree)
         self.elevation = ElevationField(self.plates)
-        self.climate = ClimateField(self.elevation)
+        self.climate = ClimateField(self.elevation, self.latitude_layout)
         self.hydrology = HydrologyField(
             self.elevation,
             source=self.climate.hydrology_source,
             retention=self.climate.hydrology_retention,
         )
+
+    @property
+    def latitude(self) -> LatitudeLayout:
+        """Alias for the world's seeded latitude layout."""
+        return self.latitude_layout
 
     @lru_cache(maxsize=_FIELD_CACHE_SIZE)
     def sample(self, x: float, y: float) -> FieldSample:

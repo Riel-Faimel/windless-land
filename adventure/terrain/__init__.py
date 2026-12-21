@@ -31,6 +31,16 @@ from .display.appearance import (
     TerrainAppearance,
     get_generator_appearance,
 )
+from .fields.latitude import (
+    BAND_KEYS,
+    BAND_NAMES,
+    BAND_WIDTH_JITTER,
+    BASE_BAND_WIDTH,
+    PLATEAU_TEMPERATURES,
+    TRANSITION_FRACTION,
+    LatitudeBand,
+    LatitudeLayout,
+)
 from .modules import (
     GrassTerrain,
     GreatRiverTerrain,
@@ -51,6 +61,10 @@ from .selection.generator import ChunkGenerator, TerrainGenerationError
 
 __all__ = [
     "AppearanceError",
+    "BAND_KEYS",
+    "BAND_NAMES",
+    "BAND_WIDTH_JITTER",
+    "BASE_BAND_WIDTH",
     "CHUNK_SAMPLE_POINTS",
     "CHUNK_SIZE",
     "Chunk",
@@ -65,7 +79,10 @@ __all__ = [
     "GeneratorSpec",
     "GrassTerrain",
     "GreatRiverTerrain",
+    "LatitudeBand",
+    "LatitudeLayout",
     "OceanTerrain",
+    "PLATEAU_TEMPERATURES",
     "RiverTerrain",
     "StreamTerrain",
     "TERRAIN_V2",
@@ -74,6 +91,7 @@ __all__ = [
     "TerrainModule",
     "TerrainRegistry",
     "TerrainSpec",
+    "TRANSITION_FRACTION",
     "VARIANTS_PER_TERRAIN",
     "WetlandTerrain",
     "chunk_key",
