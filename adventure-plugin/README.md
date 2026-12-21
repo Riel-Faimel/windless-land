@@ -37,7 +37,8 @@
 | `adventure_say` | 让自己的角色在窗口里显示一条对话气泡。最多 160 个字符。 |
 | `adventure_interact` | 采集身边一个目标：与人类按 E 相同，从当前格开始按固定顺序检查相邻 8 格，采到第一个可用的花簇或树莓丛。返回采集结果（`item`/`count`/`source`）和物品栏摘要。 |
 | `adventure_inventory` | 查看自己的 9 格物品栏和 27 格背包；传入 `from`、`fromSlot`、`to`、`toSlot`（槽位从 1 开始，hotbar 1–9、backpack 1–27）可移动整堆：同物品合并到堆叠上限，不同物品交换，剩余留在来源。不带参数时只查看。 |
-| `adventure_event_policy` | 读取或修改**当前绑定角色**的事件等级、唤醒阈值、固定 `say`/`follow` 动作和冷却时间。每个角色独立保存。 |
+| `adventure_events` | 查询当前绑定的**持久化语义事件日志**（最新优先）；`limit` 1–100 默认 20，`beforeId`/`afterId` 翻页，`type`、`minLevel`/`maxLevel`（0–4）、`includeDuplicates`（默认 true）。low/silent/ignored/cooldown/重复事件都列出，带 eventId、类型、等级/来源、revision、时间、摘要/坐标、duplicateOf/override 标记和脚本结果/错误。传 `eventId` + `setLevel` 只覆写该条日志记录的等级/来源（不重放脚本、不再次通知）；只传 `eventId` 读取单条。 |
+| `adventure_event_policy` | 读取或修改**当前绑定角色**的注意力/事件策略：`attentionRules`（有序、整体替换、空数组清除）、`retentionMaxEvents`（50–5000，默认 500），以及兼容旧格式的 `wakeAt`、`rules`（`default`/`notify`/`ignore`/`say`/`follow`）和 `reset`。每个角色独立保存。 |
 
 人类和 AI 的移动使用同一套命令语义；区别只在人类只从方向键发出单步四向命令，AI 可以通过 `steps` 尝试多格。所有角色都不能进入其他角色所在格。
 
@@ -66,7 +67,8 @@
   }
   ```
 
-- 事件策略库是 `adventure-plugin/data/event-policy.json` 的 version 2，键为 `worldId/actorId`。其它版本按无效文件处理。
+- 事件策略库是 `adventure-plugin/data/event-policy.json` 的 **version 3**，键为 `worldId/actorId`。读取 v2 库/策略时会自动迁移（补 `attentionRules=[]`、`retentionMaxEvents=500`；仅把仍与旧默认完全一致 `level=2/action=null/cooldownMs=0` 的 `terrain_changed` 降为 L1，其它自定义规则保留）；下一次写入策略时文件写成 v3。外部直接解析该文件的脚本需接受 v3。其它版本按无效文件处理。
+- 持久化事件日志在 `adventure-plugin/data/event-log/<encoded worldId>/<encoded actorId>.jsonl`（同目录另有 `.meta.json` 记住 nextEventId）；可用 `YAM_ADVENTURE_EVENT_LOG_DIR` 覆盖目录。测试使用临时目录。该目录属于插件运行数据，已在 gitignore。
 - 绑定的 watcher 只观察绑定的 `worldId` 和 `actorId`。不同世界出现时，清掉旧基线和排队通知；同一世界重启时保留绑定。
 - 同一世界内，一个智能体复用自己原来的 AI 角色；另一个智能体调用 `adventure_join` 会创建另一个 AI 角色，不会接管前一个。
 
@@ -76,7 +78,8 @@
 
 - 当前 `worldId` 和 `actorId`；
 - 可用工具、坐标约定、完整地图 legend（含树/树莓丛/兔/鸟/狐、未知 kind 的 `E`/`?` 降级）和格内优先级；
-- 当前角色的事件规则；
+- 当前角色的完整注意力/事件策略（`wakeAt`、旧 per-type 规则、`attentionRules`、`retentionMaxEvents`）；
+- 注意力模型提醒：每个语义事件都会先写入持久化日志，低等级走脚本/记录、高等级才通知、L4 是 `[special]`；所有等级都能用 `adventure_events` 查看；不要把所有事件调成高等级，也不依赖逐次地形唤醒，可用定时器/调度或主动查日志稍后复查；
 - 多角色语义：其他人类和 AI 都是独立 controller，不是自己角色的延伸；
 - “事件是游戏生成，不是用户消息”“事件自包含”“只在需要时调用 `adventure_get_state`”“`adventure_say` 在游戏窗口中对所有其他角色可见”等规则。
 
@@ -84,7 +87,7 @@
 
 ## 附近变化事件
 
-### 类型与默认等级
+### 类型与默认注意力等级
 
 以绑定 AI 角色为中心的切比雪夫距离 ≤ 2（5×5 格）：
 
@@ -93,23 +96,40 @@
 | `actor_entered` | 任意其他角色从 5×5 外进入 | 2（normal） |
 | `actor_left` | 任意其他角色从 5×5 内离开 | 3（high） |
 | `actor_moved` | 任意其他角色在 5×5 内移动 | 1（low） |
-| `terrain_changed` | 5×5 内任意格子的地形/可走性变化 | 2（normal） |
+| `terrain_changed` | 5×5 内任意格子的地形/可走性变化 | 1（low） |
 
-事件会带上其他角色的名称、`kind`（human/ai）和 `actorId`。AI 自己的移动、AI 自己的说话不会成为自己的事件；其他 AI 的移动会。
+`terrain_changed` 的旧 v2 默认是 L2；v3 默认降为 L1，但它仍然会**写入事件日志**，只是不会唤醒 AI（可另配规则处理花丛再生等外观变化）。事件会带上其他角色的名称、`kind`（human/ai）和 `actorId`。AI 自己的移动、AI 自己的说话不会成为自己的事件；其他 AI 的移动会。
 
-### 规则语义
+### 注意力模型与规则语义
 
-- `level`：事件等级；`wakeAt` 决定没有固定动作的规则何时唤醒。
-- `action`：`default`、`notify`、`ignore`、`say`（固定文本）或 `follow`。
-- `follow` 追赶事件涉及的角色；`terrain_changed` 的 follow 追赶最近的其他角色。
-- `say` 和 `follow` 在插件内执行，**不唤醒模型**；冷却按 `worldId + actorId + 事件类型` 隔离。
-- 当前每条规则只能有一个固定动作；`adventure_event_policy` 的 `rules` 是部分更新。
+- 等级：`0 silent`、`1 low`、`2 normal`、`3 high`、`4 special`。`wakeAt` 仍为 0–3（默认 2），只用于阈值判定。
+- **每个 watcher 语义事件都先写入持久化日志，再进入注意力筛选**；低等级、silent、忽略、冷却中和重复事件都不会被丢弃（重复事件标记 `duplicateOf`）。
+- `attentionRules` 是**有序数组**，从前往后匹配，第一条匹配生效；不匹配才回退旧 per-type 规则（legacy fallback）。`adventure_event_policy` 的 `attentionRules` 是整体替换，空数组 `[]` 清除全部自定义规则。
+- 规则的 `when` 条件为 AND：`types`（事件类型）、`actorIds`、`actorKinds`、`terrainChange`。`terrainChange: "appearance"` 只在**仅外观变化**（例如花丛再生、可走性不变的 tile 变化）匹配；`"walkability"` 要求至少一格 `walkable` 改变。非地形事件不会匹配 `terrainChange` 条件。
+- 新规则字段：`id?`、`when`、`level`（0–4）、`script?`（最多 4 个声明式动作）、`cooldownMs?`（0–300000）。
+  - 若 `level < wakeAt`（且不是 4）：运行 `script`，**不通知、不唤醒**；没有 `script` 就只记录日志。
+  - 若 `level >= wakeAt` 或 `level === 4`：通知 AI，**不运行自动 script**。
+  - `level === 4`（special）始终通知，通知中带 `[special]` 并排在同批前面，仍受去重/冷却约束。
+- `script` 的声明式动作只能是：`ignore`、`{type:"say", text:"…"}`（或 `{action:"say", text:"…"}` 输入）、`follow`、`interact`；也接受 `"follow"`/`"interact"`/`"ignore"` 字符串。按顺序执行；`ignore` 会停止后续动作；某个动作失败会记录 `ok:false` + 错误但继续后续动作。`follow` 沿用旧行为（角色事件追该角色，地形事件追最近的其他角色）；`interact` 调用服务端 `interact`（可用于花丛再生自动采摘）。script 不是任意 JS，不支持 eval/代码，仅这些声明式动作。
+- 旧 per-type 规则仍兼容：`events[type]` 的 `level` 只允许 0–3；`action` 仍为 `default`/`notify`/`ignore`/`say`/`follow`；未配置 `action` 时 `level >= wakeAt` 通知，否则不通知。旧 `say`/`follow` 在内置动作中执行且不唤醒；legacy 冷却按 `worldId + actorId + 事件类型` 隔离。`rules` 仍是部分更新，`action:"default"` 清除固定动作。
+- `cooldownMs` 上限为 **300000ms**，并且对通知和 script/固定动作都生效。去重和冷却分开：3 秒滑动窗口（按相同语义指纹最近一次出现时间计）内相同指纹**仍写日志**并标 `duplicateOf`（始终指向最初的原始记录），但不会重复通知或执行 script（包括固定 `say`/`follow`/`interact`）；超过 3 秒没有同指纹事件后允许再次处理。
+- 严格校验并限制数量：最多 32 条 attentionRules、每条最多 4 个 script 动作、`when` 列表有上限；非法等级/字段/动作会被拒绝。调用无参数 `adventure_event_policy` 可查看当前规则和 `retentionMaxEvents`。
+
+### 持久化事件日志
+
+- 每个绑定 `(worldId, actorId)` 独立一个 JSONL 文件：`adventure-plugin/data/event-log/<encoded worldId>/<encoded actorId>.jsonl`（旁边 `.meta.json` 保存 nextEventId）。默认保留最近 **500** 条；`retentionMaxEvents` 可设 50–5000，调小时立即裁掉最旧记录并重写。可用 `YAM_ADVENTURE_EVENT_LOG_DIR` 重定向目录（测试注入临时目录）。
+- 每条记录有：按绑定的递增 `eventId`、`time`（毫秒）、`revision`、`type`、`fingerprint`、完整 `payload`（`actor`/`from`/`to` 或 `terrainChanges` 等）、事件时的 `self`、`level`、`levelSource`（`attention_rule`/`legacy_rule`/`override`）、`ruleId`/`ruleIndex`、`duplicateOf`、`handling`、以及 `script` 的执行结果/错误（`ran`、`actions`、`ok`、`error`）。单事件覆写后还保留 `originalLevel`/`originalLevelSource`/`overrideAt`。
+- 启动时惰性加载已有日志并继续递增 eventId；坏 JSON 行、重复 eventId、截断的尾行会被忽略（其它有效记录保留）。`.meta.json` 确保裁掉旧记录或坏尾后 eventId 不回退。
+- 追加/写入失败只会记录到插件日志，不阻塞 watcher 的处理；显式覆写若无法持久化会向工具报错。
+- 去重窗口为**每绑定、每世界 3 秒**（内存中，可注入 clock）；指纹不含 revision/时间戳。`actor_left` 由 type+actorId+**原位置**+self 决定（不依赖可能继续移动的 `to`）；`actor_entered` 用 `to`+self；`actor_moved` 用 `from`+`to`+self；`terrain_changed` 用排序后的 `(x,y,from.tile,from.walkable,to.tile,to.walkable)`。不同 world/agent 隔离，过期项会被清理。
+- 插件进程不在运行时不会记录事件，也不能补录。`adventure_events` 查询默认最新优先、limit 1–100（默认 20），支持 `beforeId`/`afterId` 分页、`type`、`minLevel`/`maxLevel`、`includeDuplicates`（默认 true），低等级和重复记录都可见。`eventId` + `setLevel`（0–4）只修改该条日志的等级/来源，不重放已经执行的脚本/动作，也不会再次唤醒或通知；它只影响该条记录，若要让未来同类事件变成 special，请写 `attentionRules`。
+- 工具调用 `adventure_events` 需要 live agent、当前绑定，并与其它工具一样要求 controller 仍对应运行中的角色。
 
 ## 连接方式
 
 独立服务端启动后把端口、host token、`worldId`、`worldName`、`generator` 写入 `saves/session.json`。插件在每次工具调用和事件轮询时读取会话文件，只连接本机 `127.0.0.1`。关闭游戏后会话文件被移除，工具和 watcher 会进入等待或报错。
 
-打包/冻结版本默认把数据放在 `Documents\YamAdventure\saves\`。插件在源码会话不存在时会回退该目录（以及 OneDrive 下的 Documents 候选）；可用 `YAM_ADVENTURE_DATA_DIR` 或 `YAM_ADVENTURE_SESSION_FILE` 指定自定义位置。
+打包/冻结版本默认把数据放在 `Documents\YamAdventure\saves\`。插件在源码会话不存在时会回退该目录（以及 OneDrive 下的 Documents 候选）；可用 `YAM_ADVENTURE_DATA_DIR` 或 `YAM_ADVENTURE_SESSION_FILE` 指定自定义位置；事件日志目录可用 `YAM_ADVENTURE_EVENT_LOG_DIR` 单独覆盖。
 
 ### API v3
 
@@ -129,6 +149,7 @@
 - 一个智能体在一个世界只有一个 AI 角色；同一 DSH 会话再次 `adventure_join` 会复用/改名自己的角色。
 - 多个 AI 可以同时存在于一个世界，但每个 AI 的事件策略、watcher 和 controller 是独立的。
 - 角色没有“删除”工具；AI 角色会跟随世界存档保留。客户端退出后人类角色仍在，controller 释放，其他窗口可以领取。
-- 没有自动巡逻、通用寻路或独立事件循环中的任意脚本动作。
+- 没有自动巡逻、通用寻路或独立事件循环中的任意脚本动作；attentionRules 的 `script` 只有声明式 `ignore`/`say`/`follow`/`interact`，不执行任意 JS。
+- 事件日志只在插件运行时记录，停机期间不能补录；超过 `retentionMaxEvents` 的旧记录会按保留上限裁剪（默认 500）。
 - 没有游戏内呼叫按钮；只有 `adventure_*` 工具可以读取和操作 AI 角色。
 - 插件不启动或关闭游戏，也不启动世界管理界面。

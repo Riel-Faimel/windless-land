@@ -113,7 +113,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `World.view_snapshot(center, width, height, *, now=None)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色的 `inventory`、该视野内可见的 `entities`/`creatures` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius, *, now=None)` 返回同样的世界/角色信息、`generator`、中心角色的 `inventory`（角色不存在时为 `null`）、可见的 `entities`/`creatures` 和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在；此时 `inventory` 为 `null`，两个新列表为空。两个方法都会登记对应矩形的活跃区域兴趣（使用 `now` 或 ecology 时钟）；`creatures` 由区域 ecology 个体投影得到。`view.walkable` 仍只描述地形，树的阻挡单独通过 `entities` 和 `World.blocking_entity_at` 查询。
 - 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`inventory`、`entities`、`creatures`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
 - AI watcher 以自己 actor 的位置为中心比较 5×5 地形和所有其他 actor。事件类型是 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；角色事件携带 name/kind/actorId。
-- 每个 AI 绑定有自己的 watcher、dispatcher 和策略。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。`follow` 追赶事件涉及的 actor，地形事件追赶最近的 actor。
+- 每个 AI 绑定有自己的 watcher、dispatcher、策略和持久化语义事件日志（`adventure-plugin/data/event-log/<world>/<actor>.jsonl`，默认保留最近 500 条；`retentionMaxEvents` 50–5000 可立即裁剪）。**所有语义事件在注意力筛选和去重/冷却之前先写日志**，low/silent/ignored/cooldown/重复事件不丢；重复事件带 `duplicateOf`。日志含按绑定递增的 eventId、时间、revision、类型、语义指纹、完整 payload、当时 self、等级/来源、脚本结果/错误。插件不在运行时不能补录。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。旧 per-type 规则（level 0–3、action/wakeAt）是回退；`attentionRules` 首条匹配决定 `level<wakeAt` 跑声明式 script（`ignore`/`say`/`follow`/`interact`）或 `level>=wakeAt`/L4 special 通知（不跑 script）。`[special]` 带标记且优先展示；3 秒语义窗口内相同指纹只写日志、不重复通知/执行；`cooldownMs`（上限 300000）对通知和 script 都生效。`follow` 仍追赶事件 actor（地形事件追最近 actor）。
+- `adventure_events` 可查询绑定日志（limit 1–100、beforeId/afterId、type、minLevel/maxLevel、includeDuplicates，最新优先）并用 `eventId+setLevel` 覆写单条记录的等级/来源（不重放脚本、不再次通知；未来行为须改 `attentionRules`）。
 
 ## 存档
 
@@ -126,10 +127,10 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 - `AdventureHttpService` 实现共享服务：世界/控制器 claim、host 读取、controller 命令和 token 刷新。`bindAdventureService(service, {worldId, actorId})` 把服务收窄到一个角色。
 - 绑定文件 v3 是 `{version, bindings: { agentId: { worldId, actorId } }}`，支持多个 AI 智能体。读取时要求 version 3 和 map 结构；其他结构按无效文件处理。
-- 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库 v2 以 `worldId/actorId` 为键保存。
-- 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的是七个 `adventure_*` 工具；新增 `adventure_interact`（采集）和 `adventure_inventory`（查看/移动物品，槽位从 1 开始）。
-- 每智能体的系统提示词会显示当前绑定和该角色策略；未绑定的智能体不会收到提示词或自动事件。
-- 绑定文件、策略库、watcher 和 controller token 都不写入游戏存档；host token 和 controller token 只在本地。
+- 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库 **v3** 以 `worldId/actorId` 为键保存（v2 读取时自动迁移：补 `attentionRules=[]`、`retentionMaxEvents=500`，只把未修改的旧默认 `terrain_changed` L2 降为 L1；下一次写入为 v3；外部解析脚本需接受 v3）。每个绑定的 JSONL 事件日志与 `.meta.json` 存在插件数据目录，不写入游戏存档。
+- 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的是八个 `adventure_*` 工具；除了 `adventure_interact`（采集）和 `adventure_inventory`（查看/移动物品，槽位从 1 开始），还有 `adventure_events`（持久化日志查询/单条覆写）。
+- 每智能体的系统提示词会显示当前绑定、完整注意力/事件策略，并提醒所有语义事件先入日志、低等级走脚本/记录、高等级通知、L4 是 `[special]`，用定时器/调度或主动 `adventure_events` 查询稍后复查，不要把所有事件调高或依赖逐次地形唤醒；未绑定的智能体不会收到提示词或自动事件。
+- 绑定文件、策略库、事件日志、watcher 和 controller token 都不写入游戏存档；host token 和 controller token 只在本地。
 
 ## 文件位置
 

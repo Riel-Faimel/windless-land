@@ -1,4 +1,15 @@
-import { describePolicy, EVENT_TYPES, MAX_COOLDOWN_MS } from './adventure-policy.js'
+import {
+  describePolicy,
+  EVENT_TYPES,
+  LEVEL_NAMES,
+  MAX_ATTENTION_RULES,
+  MAX_COOLDOWN_MS,
+  MAX_SCRIPT_ACTIONS,
+  MAX_RETENTION_MAX_EVENTS,
+  MIN_RETENTION_MAX_EVENTS,
+  TERRAIN_CHANGE_MODES,
+} from './adventure-policy.js'
+import { formatEventLogRecord } from './adventure-event-log.js'
 import {
   formatInteractResult,
   formatInventory,
@@ -39,6 +50,7 @@ export const ADVENTURE_TOOL_NAMES = Object.freeze([
   'adventure_say',
   'adventure_interact',
   'adventure_inventory',
+  'adventure_events',
   'adventure_event_policy',
 ])
 
@@ -63,6 +75,169 @@ const EVENT_POLICY_SCHEMA = {
   type: 'object',
   properties: Object.fromEntries(EVENT_TYPES.map((type) => [type, ruleSchema()])),
   additionalProperties: false,
+}
+
+function attentionWhenSchema() {
+  return {
+    type: 'object',
+    properties: {
+      types: {
+        type: 'array',
+        minItems: 1,
+        maxItems: EVENT_TYPES.length,
+        items: { type: 'string', enum: [...EVENT_TYPES] },
+        description: 'Match these event types.',
+      },
+      actorIds: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 32,
+        items: { type: 'string' },
+        description: 'Match these actorIds (actor events only).',
+      },
+      actorKinds: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 16,
+        items: { type: 'string' },
+        description: 'Match the event actor kind (for example human or ai).',
+      },
+      terrainChange: {
+        type: 'string',
+        enum: [...TERRAIN_CHANGE_MODES],
+        description: '"appearance" matches terrain changes where no cell changed walkability; "walkability" requires at least one cell to change walkability.',
+      },
+    },
+    additionalProperties: false,
+  }
+}
+
+function scriptActionSchema() {
+  return {
+    oneOf: [
+      {
+        type: 'string',
+        enum: ['ignore', 'follow', 'interact'],
+        description: 'Declarative script action without arguments.',
+      },
+      {
+        type: 'object',
+        properties: {
+          type: { type: 'string', enum: ['ignore', 'say', 'follow', 'interact'] },
+          text: { type: 'string', minLength: 1, maxLength: 160, description: 'Required when type is "say".' },
+        },
+        required: ['type'],
+        additionalProperties: false,
+      },
+    ],
+  }
+}
+
+function attentionRuleSchema() {
+  return {
+    type: 'object',
+    properties: {
+      id: { type: 'string', minLength: 1, maxLength: 64, description: 'Optional readable rule id.' },
+      when: attentionWhenSchema(),
+      level: {
+        type: 'integer',
+        minimum: 0,
+        maximum: 4,
+        description: '0=silent, 1=low, 2=normal, 3=high, 4=special (always notified, marked [special] and prioritized first).',
+      },
+      script: {
+        type: 'array',
+        maxItems: MAX_SCRIPT_ACTIONS,
+        items: scriptActionSchema(),
+        description: 'Up to 4 declarative actions run in order only when this rule matches and level < wakeAt and level is not 4.',
+      },
+      cooldownMs: {
+        type: 'integer',
+        minimum: 0,
+        maximum: MAX_COOLDOWN_MS,
+        description: 'Cooldown for this attention rule (applies to both notification and script).',
+      },
+    },
+    required: ['when', 'level'],
+    additionalProperties: false,
+  }
+}
+
+const ATTENTION_RULES_SCHEMA = {
+  type: 'array',
+  maxItems: MAX_ATTENTION_RULES,
+  items: attentionRuleSchema(),
+  description: 'Ordered attention rules; replace the whole list ([] clears custom rules). The first matching rule wins; no match falls back to the legacy per-type rules.',
+}
+
+function optionalIntegerArg(input, key, min, max) {
+  const value = input[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new Error(`${key} must be an integer.`)
+  }
+  if (value < min || value > max) {
+    throw new Error(`${key} must be between ${min} and ${max}.`)
+  }
+  return value
+}
+
+const EVENT_QUERY_KEYS = [
+  'limit', 'beforeId', 'afterId', 'type', 'minLevel', 'maxLevel',
+  'includeDuplicates', 'eventId', 'setLevel',
+]
+
+function eventsToolArgs(args) {
+  const input = argObject(args)
+  for (const key of Object.keys(input)) {
+    if (!EVENT_QUERY_KEYS.includes(key)) throw new Error(`unknown parameter "${key}".`)
+  }
+  const eventId = optionalIntegerArg(input, 'eventId', 1, Number.MAX_SAFE_INTEGER)
+  const setLevel = optionalIntegerArg(input, 'setLevel', 0, 4)
+  if (setLevel !== undefined && eventId === undefined) {
+    throw new Error('setLevel requires eventId.')
+  }
+  if (eventId !== undefined) {
+    const extras = Object.keys(input).filter(
+      (key) => key !== 'eventId' && key !== 'setLevel' && input[key] !== undefined,
+    )
+    if (extras.length > 0) {
+      throw new Error(`eventId cannot be combined with query filters: ${extras.join(', ')}.`)
+    }
+    return { eventId, setLevel }
+  }
+  const type = input.type
+  if (type !== undefined) {
+    if (typeof type !== 'string' || !EVENT_TYPES.includes(type)) {
+      throw new Error(`type must be one of ${EVENT_TYPES.join(', ')}.`)
+    }
+  }
+  const includeDuplicates = input.includeDuplicates === undefined
+    ? true
+    : input.includeDuplicates
+  if (typeof includeDuplicates !== 'boolean') {
+    throw new Error('includeDuplicates must be a boolean.')
+  }
+  const minLevel = optionalIntegerArg(input, 'minLevel', 0, 4)
+  const maxLevel = optionalIntegerArg(input, 'maxLevel', 0, 4)
+  if (minLevel !== undefined && maxLevel !== undefined && minLevel > maxLevel) {
+    throw new Error('minLevel must not be greater than maxLevel.')
+  }
+  return {
+    query: {
+      limit: optionalIntegerArg(input, 'limit', 1, 100) ?? 20,
+      beforeId: optionalIntegerArg(input, 'beforeId', 1, Number.MAX_SAFE_INTEGER),
+      afterId: optionalIntegerArg(input, 'afterId', 1, Number.MAX_SAFE_INTEGER),
+      type,
+      minLevel,
+      maxLevel,
+      includeDuplicates,
+    },
+  }
+}
+
+function formatLevelName(level) {
+  return LEVEL_NAMES[level] ?? 'unknown'
 }
 
 function argObject(args) {
@@ -195,6 +370,7 @@ function observeIfPossible(agentId, state, observeState) {
  * @param {(agentId: string, input: {name?: string, nearActorId?: string, signal?: AbortSignal}) => Promise<{created: boolean, state: object}>} deps.joinAgent
  * @param {(agentId: string, state: object) => void} [deps.observeState]
  * @param {{ getPolicy: (agentId: string) => object | Promise<object>, updatePolicy: (agentId: string, patch: object) => object | Promise<object>, isController?: (agentId: string) => boolean | Promise<boolean> }} [deps.eventPolicy]
+ * @param {{ query: Function, get?: Function, overrideLevel: Function }} [deps.eventLog] per-binding persistent event log
  * @returns {object[]}
  */
 export function defineAdventureTools({
@@ -204,6 +380,7 @@ export function defineAdventureTools({
   joinAgent,
   observeState,
   eventPolicy,
+  eventLog,
 }) {
   void service
   const tools = []
@@ -420,13 +597,91 @@ export function defineAdventureTools({
   })
 
   tools.push({
+    name: 'adventure_events',
+    description: 'Read this binding\'s persistent Adventure event log, including low, silent, ignored, cooldown-suppressed and duplicate events that did not wake you. Every semantic watcher event is logged before attention filtering; the log is per binding (worldId+actorId), loaded across restarts, defaults to the latest 500 events, and is not backfilled while the plugin is not running. Newest first. Filters (AND): limit 1-100 (default 20), beforeId/afterId keyset paging, type, minLevel/maxLevel (0-4), includeDuplicates (default true). Each line shows eventId, type, level/source, revision, time, duplicateOf/override flags, summary/coordinates, and script results/errors. To override one stored event, pass eventId together with setLevel 0-4: this only changes that log record\'s attention level and source; it does not replay scripts/actions or notify again (future events need an attentionRule). Pass eventId alone to read one record. Requires being bound with adventure_join.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum records to return, default 20.' },
+        beforeId: { type: 'integer', minimum: 1, description: 'Only events with eventId < beforeId (page to older events).' },
+        afterId: { type: 'integer', minimum: 1, description: 'Only events with eventId > afterId.' },
+        type: { type: 'string', enum: [...EVENT_TYPES], description: 'Only this semantic event type.' },
+        minLevel: { type: 'integer', minimum: 0, maximum: 4, description: 'Minimum current attention level (0 silent, 1 low, 2 normal, 3 high, 4 special).' },
+        maxLevel: { type: 'integer', minimum: 0, maximum: 4, description: 'Maximum current attention level.' },
+        includeDuplicates: { type: 'boolean', description: 'Include duplicate events (default true).' },
+        eventId: { type: 'integer', minimum: 1, description: 'Read one event by id, or use with setLevel for a single-record override.' },
+        setLevel: { type: 'integer', minimum: 0, maximum: 4, description: 'With eventId: override only that log record\'s attention level. No script replay and no new notification.' },
+      },
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const parsed = eventsToolArgs(args)
+      const wantsOverride = parsed.eventId !== undefined && parsed.setLevel !== undefined
+      if (!eventLog
+        || (wantsOverride
+          ? typeof eventLog.overrideLevel !== 'function'
+          : typeof eventLog.query !== 'function')) {
+        throw new Error('The Adventure event log is not available in this game adapter.')
+      }
+      const agentId = requireAgent(exec)
+      const binding = requireBinding(agentId, getBinding)
+      if (typeof eventPolicy?.isController === 'function'
+        && !(await eventPolicy.isController(agentId))) {
+        throw new Error('Your actor is not in the running world. Call adventure_join to bind the current world.')
+      }
+      if (parsed.eventId !== undefined) {
+        if (parsed.setLevel !== undefined) {
+          const updated = await eventLog.overrideLevel(binding, parsed.eventId, parsed.setLevel)
+          if (!updated) {
+            throw new Error(`Event #${parsed.eventId} was not found in this binding's event log.`)
+          }
+          return {
+            text: `Overrode the log record for eventId=${parsed.eventId} to level ${parsed.setLevel} (${formatLevelName(parsed.setLevel)}), source=override. This only changed that log record: no script/action was replayed and no new notification was sent. Future events are unaffected; add or edit an attentionRule if future events of this class should use a different level.\n\n${formatEventLogRecord(updated)}`,
+          }
+        }
+        const record = typeof eventLog.get === 'function' ? eventLog.get(binding, parsed.eventId) : null
+        if (!record) {
+          throw new Error(`Event #${parsed.eventId} was not found in this binding's event log.`)
+        }
+        return { text: formatEventLogRecord(record) }
+      }
+      const result = eventLog.query(binding, parsed.query)
+      const events = Array.isArray(result?.events) ? result.events : []
+      const total = Number.isInteger(result?.total) ? result.total : events.length
+      const totalInLog = Number.isInteger(result?.totalInLog) ? result.totalInLog : total
+      const lines = [
+        `Adventure event log for ${binding.worldId}/${binding.actorId}: showing ${events.length} of ${total} matching event${total === 1 ? '' : 's'} (newest first; ${totalInLog} stored; limit ${parsed.query.limit}).`,
+        'All attention levels are included (0 silent, 1 low, 2 normal, 3 high, 4 special), including ignored, cooldown-suppressed and duplicate records.',
+      ]
+      if (events.length === 0) {
+        lines.push('(no events matched)')
+      } else {
+        lines.push(...events.map(formatEventLogRecord))
+      }
+      if (total > events.length) {
+        const last = events[events.length - 1]
+        lines.push(`... ${total - events.length} older matching events omitted by the limit; pass beforeId=${last.eventId} to page to older records.`)
+      }
+      return { text: lines.join('\n') }
+    },
+  })
+
+  tools.push({
     name: 'adventure_event_policy',
-    description: 'Read or change this agent\'s actor-specific Adventure event policy. Event types are actor_entered, actor_left, actor_moved, and terrain_changed. Levels are 0=silent, 1=low, 2=normal, 3=high. wakeAt is the threshold for rules without a fixed action. A rule can set level and one action: default (use wakeAt), notify (always wake you), ignore, say (speak fixed text), or follow (chase the actor involved in the event, or the nearest other actor for terrain). Fixed actions run inside the plugin without waking you. Call with no arguments to read. Rule fields are partial updates: omitted fields keep their current values; action "default" removes a fixed handler. Use action "follow" for standing follow requests and set cooldownMs for say rules to avoid spam. Requires being bound to the running world (use adventure_join first).',
+    description: 'Read or change this agent\'s actor-specific Adventure attention/event policy. Event types are actor_entered, actor_left, actor_moved, and terrain_changed. Legacy per-type rules remain as fallback: levels 0=silent, 1=low, 2=normal, 3=high; wakeAt 0-3; action default/notify/ignore/say/follow. They are used only when no attentionRule matches. attentionRules is an ordered array evaluated first (first match wins; the whole list is replaced, [] clears): each rule has when (AND of types, actorIds, actorKinds, terrainChange=appearance|walkability), level 0-4 where 4=special (always notified, marked [special], prioritized first), an optional declarative script of up to 4 actions (ignore, say {text}, follow, interact), and cooldownMs (0-300000). If a matching rule has level < wakeAt, its script runs inside the plugin without waking you and without notifying; with no script the event is only logged. If level >= wakeAt or level is 4, you are notified and the automatic script does NOT run. Cooldowns apply to both notifications and scripts; duplicate semantic events within 3 seconds are still logged (duplicateOf) but do not notify or run scripts again. All events are logged before attention filtering (low/ignored included) and can be reviewed or overridden with adventure_events. retentionMaxEvents (50-5000, default 500) trims this binding\'s persistent log immediately when lowered. Call with no args to read. Legacy rules patches are partial; action "default" removes a fixed handler. Use follow for standing follow requests and cooldownMs for say rules to avoid spam; do not raise every event to high - use script/logs and review them later. Requires being bound with adventure_join.',
     parameters: {
       type: 'object',
       properties: {
         wakeAt: { type: 'integer', minimum: 0, maximum: 3, description: 'Notify rules without an explicit action when their level is at least this value. Default 2.' },
         rules: EVENT_POLICY_SCHEMA,
+        attentionRules: ATTENTION_RULES_SCHEMA,
+        retentionMaxEvents: {
+          type: 'integer',
+          minimum: MIN_RETENTION_MAX_EVENTS,
+          maximum: MAX_RETENTION_MAX_EVENTS,
+          description: 'Keep at most this many recent events for this binding (50-5000; default 500). Lowering trims older records immediately.',
+        },
         reset: { type: 'boolean', description: 'Start from the built-in policy before applying the other fields.' },
       },
       additionalProperties: false,
@@ -446,12 +701,18 @@ export function defineAdventureTools({
       }
       const input = argObject(args)
       for (const key of Object.keys(input)) {
-        if (!['wakeAt', 'rules', 'reset'].includes(key)) throw new Error(`unknown parameter "${key}".`)
+        if (!['wakeAt', 'rules', 'reset', 'attentionRules', 'retentionMaxEvents'].includes(key)) {
+          throw new Error(`unknown parameter "${key}".`)
+        }
       }
       if (input.reset !== undefined && typeof input.reset !== 'boolean') {
         throw new Error('reset must be a boolean.')
       }
-      const hasUpdate = input.reset === true || input.wakeAt !== undefined || input.rules !== undefined
+      const hasUpdate = input.reset === true
+        || input.wakeAt !== undefined
+        || input.rules !== undefined
+        || input.attentionRules !== undefined
+        || input.retentionMaxEvents !== undefined
       if (!hasUpdate) {
         const policy = await eventPolicy.getPolicy(agentId)
         return { text: `Adventure event policy:\n\n${describePolicy(policy)}` }
@@ -462,9 +723,14 @@ export function defineAdventureTools({
           throw new Error('rules must be an object.')
         }
       }
+      if (input.attentionRules !== undefined && !Array.isArray(input.attentionRules)) {
+        throw new Error('attentionRules must be an array.')
+      }
       const patch = {}
       if (input.wakeAt !== undefined) patch.wakeAt = input.wakeAt
       if (input.rules !== undefined) patch.rules = input.rules
+      if (input.attentionRules !== undefined) patch.attentionRules = input.attentionRules
+      if (input.retentionMaxEvents !== undefined) patch.retentionMaxEvents = input.retentionMaxEvents
       if (input.reset === true) patch.reset = true
       const policy = await eventPolicy.updatePolicy(agentId, patch)
       return { text: `Updated the Adventure event policy.\n\n${describePolicy(policy)}` }

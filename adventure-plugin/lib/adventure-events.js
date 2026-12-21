@@ -6,6 +6,57 @@ export function chebyshev(dx, dy) {
   return Math.max(Math.abs(dx), Math.abs(dy))
 }
 
+/**
+ * Stable semantic identity of one typed watcher event. It deliberately ignores
+ * revision and wall-clock time; actor_left uses only the old position (its
+ * `to` position may keep moving after the actor has left).
+ */
+export function semanticFingerprint(component, self = null) {
+  const type = component?.type ?? null
+  const selfPart = self && typeof self === 'object'
+    ? [self.actorId ?? null, self.x ?? null, self.y ?? null]
+    : null
+  const point = (value) => (value && typeof value === 'object'
+    ? [value.x ?? null, value.y ?? null]
+    : null)
+  if (type === 'actor_left') {
+    return JSON.stringify([type, component?.actorId ?? null, point(component?.from), selfPart])
+  }
+  if (type === 'actor_entered') {
+    return JSON.stringify([type, component?.actorId ?? null, point(component?.to), selfPart])
+  }
+  if (type === 'actor_moved') {
+    return JSON.stringify([
+      type,
+      component?.actorId ?? null,
+      point(component?.from),
+      point(component?.to),
+      selfPart,
+    ])
+  }
+  if (type === 'terrain_changed') {
+    const changes = Array.isArray(component?.terrainChanges) ? component.terrainChanges : []
+    const cells = changes.map((cell) => [
+      cell?.x ?? null,
+      cell?.y ?? null,
+      cell?.from?.tile ?? null,
+      cell?.from?.walkable ?? null,
+      cell?.to?.tile ?? null,
+      cell?.to?.walkable ?? null,
+    ]).sort((a, b) => {
+      const byX = (a[0] ?? 0) - (b[0] ?? 0)
+      if (byX !== 0) return byX
+      const byY = (a[1] ?? 0) - (b[1] ?? 0)
+      if (byY !== 0) return byY
+      const left = JSON.stringify(a)
+      const right = JSON.stringify(b)
+      return left < right ? -1 : (left > right ? 1 : 0)
+    })
+    return JSON.stringify([type, selfPart, cells])
+  }
+  return JSON.stringify([type, selfPart])
+}
+
 function stateSelf(state) {
   return state && state.self && typeof state.self === 'object' ? state.self : null
 }
@@ -251,15 +302,23 @@ export function formatEventNotifications(events, state) {
   const worldId = state.worldId || 'unknown'
   const self = stateSelf(state)
   const lines = []
-  lines.push(
-    `[Yam Adventure][world:${worldName}][worldId:${worldId}][v:${revision}] ${events.length} automatic game event${events.length === 1 ? '' : 's'} (not a user message):`,
+  const specialCount = events.filter((entry) => entry?.level === 4).length
+  let header = `[Yam Adventure][world:${worldName}][worldId:${worldId}][v:${revision}] ${events.length} automatic game event${events.length === 1 ? '' : 's'} (not a user message):`
+  if (specialCount > 0) {
+    header += ` ${specialCount} special event${specialCount === 1 ? '' : 's'} prioritized first.`
+  }
+  lines.push(header)
+  // Stable sort: special (level 4) entries are presented before the rest.
+  const ordered = [...events].sort(
+    (a, b) => Number(b?.level === 4) - Number(a?.level === 4),
   )
 
-  for (const entry of events) {
+  for (const entry of ordered) {
+    const special = entry.level === 4 ? '[special]' : ''
     if (entry.type === 'terrain_changed' && Array.isArray(entry.terrainChanges) && entry.terrainChanges.length > 0) {
       const count = entry.terrainChanges.length
       lines.push(
-        `- [event:terrain_changed][level:${entry.level}] Nearby terrain changed at ${count} cell${count === 1 ? '' : 's'}:`,
+        `- [event:terrain_changed][level:${entry.level}]${special} Nearby terrain changed at ${count} cell${count === 1 ? '' : 's'}:`,
       )
       for (const change of entry.terrainChanges.slice(0, 8)) {
         lines.push(`  - (${change.x}, ${change.y}): ${describeTerrain(change.from)} -> ${describeTerrain(change.to)}`)
@@ -268,7 +327,7 @@ export function formatEventNotifications(events, state) {
       continue
     }
     if (typeof entry.type === 'string' && entry.type.startsWith('actor_')) {
-      lines.push(`- [event:${entry.type}][level:${entry.level}] ${describeActorEvent(entry, state)}`)
+      lines.push(`- [event:${entry.type}][level:${entry.level}]${special} ${describeActorEvent(entry, state)}`)
     }
   }
 

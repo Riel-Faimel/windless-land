@@ -3,7 +3,9 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path'
 import { normalizePolicy } from './adventure-policy.js'
 
-export const POLICY_LIBRARY_VERSION = 2
+export const POLICY_LIBRARY_VERSION = 3
+// Version 2 libraries are migrated in memory by normalizePolicy() when read.
+const SUPPORTED_LIBRARY_VERSIONS = new Set([2, POLICY_LIBRARY_VERSION])
 
 function writeAtomically(file, content) {
   mkdirSync(dirname(file), { recursive: true })
@@ -50,7 +52,7 @@ export function readPolicyLibrary(file) {
   } catch (error) {
     throw new Error(`Adventure event policy is not valid JSON: ${file}`)
   }
-  if (!data || data.version !== POLICY_LIBRARY_VERSION
+  if (!data || !SUPPORTED_LIBRARY_VERSIONS.has(data.version)
     || !data.policies || typeof data.policies !== 'object' || Array.isArray(data.policies)) {
     throw new Error(`Adventure event policy is invalid or unsupported: ${file}`)
   }
