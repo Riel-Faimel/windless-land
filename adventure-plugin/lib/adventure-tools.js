@@ -5,6 +5,8 @@ import {
   formatMoveResult,
   formatState,
   INVENTORY_SLOTS,
+  MAP_CELL_PRIORITY,
+  MAP_LEGEND,
 } from './adventure-format.js'
 
 const DEFAULT_AI_NAME = 'DeepSeek'
@@ -208,7 +210,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_join',
-    description: 'Create or reclaim YOUR OWN AI actor in the currently running Adventure world. If this agent already has an actor in that world, it is reused; joining a different world creates a different AI actor. Optional name is used when creating a new actor. Optional nearActorId chooses which existing actor to spawn beside. Multiple human and AI actors can share the world. Returns your position and a local map that lists all other actors. After joining, changes within 2 tiles of your actor can wake you with an automatic event; this is not a human message.',
+    description: `Create or reclaim YOUR OWN AI actor in the currently running Adventure world. If this agent already has an actor in that world, it is reused; joining a different world creates a different AI actor. Optional name is used when creating a new actor. Optional nearActorId chooses which existing actor to spawn beside. Multiple human and AI actors can share the world. Returns your position, a local map that lists all other actors, and a visible entities/creatures summary (counts, nearest per kind, nearest-first details with coordinates, dx/dy and Chebyshev distance). Map glyphs: ${MAP_LEGEND}; one glyph per cell by priority ${MAP_CELL_PRIORITY}. After joining, changes within 2 tiles of your actor can wake you with an automatic event; this is not a human message.`,
     parameters: {
       type: 'object',
       properties: {
@@ -253,7 +255,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_get_state',
-    description: 'Read your actor and all other actors in the current Adventure world: positions, distances, and a local map. Call adventure_join first if you are not bound. The map marks A for you, H for another human, C for another AI, . for walkable ground and # for blocked ground. Reading can generate and save missing nearby chunks.',
+    description: `Read your actor and all other actors in the current Adventure world: positions, distances, and a local map. Call adventure_join first if you are not bound. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes, id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
     parameters: {
       type: 'object',
       properties: {},
@@ -272,7 +274,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_move',
-    description: 'Move your controlled AI actor on the world grid. dx is -1 west, 0, or +1 east; dy is -1 north, 0, or +1 south. steps repeats the same direction and stops early if terrain or any other actor occupies the next cell. You cannot land on another actor. You must be bound with adventure_join; movement is rejected if the running world is not your bound world. Use adventure_get_state if you need to see where other actors are.',
+    description: `Move your controlled AI actor on the world grid. dx is -1 west, 0, or +1 east; dy is -1 north, 0, or +1 south. steps repeats the same direction and stops early if terrain or any other actor occupies the next cell. You cannot land on another actor. You must be bound with adventure_join; movement is rejected if the running world is not your bound world. The result includes the same local map with legend and visible entities/creatures summary as adventure_get_state. Use adventure_get_state if you need to see where other actors are. Map glyphs: ${MAP_LEGEND}; one glyph per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the details.`,
     parameters: {
       type: 'object',
       properties: {

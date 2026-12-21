@@ -1,0 +1,377 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  MAP_CELL_PRIORITY,
+  MAP_LEGEND,
+  VISIBLE_DETAIL_LIMIT,
+  VISIBLE_KIND_LIMIT,
+  describeVisibleObjects,
+  formatState,
+} from '../lib/adventure-format.js'
+import { defineAdventureTools } from '../lib/adventure-tools.js'
+import { buildControlPrompt } from '../lib/adventure-prompt.js'
+import { defaultPolicy } from '../lib/adventure-policy.js'
+
+function makeView({ x0 = -9, y0 = -5, width = 21, height = 11 } = {}) {
+  return {
+    x0,
+    y0,
+    width,
+    height,
+    tiles: Array.from({ length: height }, () => Array(width).fill(0)),
+    walkable: Array.from({ length: height }, () => Array(width).fill(true)),
+  }
+}
+
+function baseState(overrides = {}) {
+  const self = {
+    actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 1, y: 0, steps: 0,
+    chunkX: 0, chunkY: 0, speech: null,
+  }
+  return {
+    worldId: 'world-7',
+    worldName: 'test world',
+    seed: 'test-seed',
+    revision: 7,
+    generatedChunks: 4,
+    selfActorId: 'ai-1',
+    self,
+    actors: [
+      { actorId: 'human-1', kind: 'human', name: 'Human', x: 0, y: 0, steps: 4, chunkX: 0, chunkY: 0, speech: null },
+      self,
+    ],
+    view: makeView(),
+    ...overrides,
+  }
+}
+
+function tree(id, x, y) {
+  return { id, kind: 'tree', x, y, variant: 0 }
+}
+
+function bush(id, x, y, mature = true, regrowAt = null) {
+  return { id, kind: 'raspberry_bush', x, y, variant: 0, mature, regrowAt }
+}
+
+function creature(id, kind, x, y) {
+  return { id, kind, x, y, variant: 0, facing: 'south', nextMoveAt: 0, sequence: 0 }
+}
+
+function mapBlock(text) {
+  const lines = text.split('\n')
+  const priorityIndex = lines.findIndex((line) => line.startsWith('Cell priority'))
+  assert.ok(priorityIndex >= 0, 'the map must include the cell-priority line')
+  return lines.slice(priorityIndex + 1)
+}
+
+function makeToolHarness(state) {
+  const harness = {
+    state,
+    calls: [],
+    observations: [],
+    joins: [],
+    binding: { worldId: state.worldId, actorId: state.selfActorId },
+    moveResult: { moved: 1, blockedBy: null, generated: 0 },
+  }
+  harness.boundService = {
+    async getState(input) {
+      harness.calls.push(['getState', input])
+      return harness.state
+    },
+    async move(input) {
+      harness.calls.push(['move', input])
+      return { result: harness.moveResult, state: harness.state }
+    },
+    async say(input) {
+      harness.calls.push(['say', input])
+      return { text: input.text }
+    },
+    async observe(input) {
+      harness.calls.push(['observe', input])
+      return { observation: harness.state, changed: false, longPoll: true }
+    },
+  }
+  harness.tools = new Map(
+    defineAdventureTools({
+      service: {},
+      getServiceFor: () => harness.boundService,
+      getBinding: (agentId) => (agentId === 'test-agent' ? harness.binding : null),
+      joinAgent: async (agentId, input) => {
+        harness.joins.push({ agentId, input })
+        return { created: true, actor: harness.state.self, state: harness.state }
+      },
+      observeState: (agentId, observed) => harness.observations.push({ agentId, state: observed }),
+    }).map((tool) => [tool.name, tool]),
+  )
+  return harness
+}
+
+async function callTool(harness, name, args = {}) {
+  const exec = { signal: new AbortController().signal, agent: { id: 'test-agent' } }
+  return harness.tools.get(name).execute(args, exec)
+}
+
+test('map legend and cell priority are explicit and keep the original glyphs', () => {
+  assert.equal(
+    MAP_LEGEND,
+    'A=you, H=other human, C=other AI, .=walkable, #=blocked, '
+    + 'T=tree, B=raspberry bush (mature), b=raspberry bush (immature), '
+    + 'r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature',
+  )
+  assert.equal(MAP_CELL_PRIORITY, 'A > H > C > T > B > b > f > r > v > E > ?')
+
+  const text = formatState(baseState())
+  assert.ok(text.includes(`Legend: ${MAP_LEGEND}`))
+  assert.ok(text.includes(`Cell priority (one glyph per cell): ${MAP_CELL_PRIORITY};`))
+  assert.ok(text.includes('A=you, H=other human, C=other AI, .=walkable, #=blocked'))
+})
+
+test('entities and creatures get distinct map glyphs while actors keep A/H/C', () => {
+  const state = baseState({
+    entities: [
+      tree('tree-1', 2, 1),
+      bush('bush-m', 3, 0, true),
+      bush('bush-i', 4, 0, false, 1797864940),
+    ],
+    creatures: [
+      creature('rabbit-1', 'rabbit', -1, 0),
+      creature('bird-1', 'bird', 0, 1),
+      creature('fox-1', 'fox', 0, -1),
+    ],
+  })
+  const text = formatState(state)
+  const rows = mapBlock(text)
+  assert.equal(rows.length, 11)
+  // y=-5..5; row 6 is y=1, row 5 is y=0, row 4 is y=-1.
+  assert.equal(rows[6], '.........v.T.........')
+  assert.equal(rows[5], '........rHA.Bb.......')
+  assert.equal(rows[4], '.........f...........')
+
+  assert.match(text, /Visible entities & creatures: 3 entities: raspberry_bush \(immature\) 1, raspberry_bush \(mature\) 1, tree 1; 3 creatures: bird 1, fox 1, rabbit 1\./)
+  assert.match(text, /Nearest by kind:/)
+  assert.match(text, /- tree: at \(2, 1\), dx=\+1, dy=\+1, distance 1 \(id tree-1\)\./)
+  assert.match(text, /- rabbit: at \(-1, 0\), dx=-2, dy=0, distance 2 \(id rabbit-1\)\./)
+  assert.match(text, /- bird: at \(0, 1\), dx=-1, dy=\+1, distance 1 \(id bird-1\)\./)
+  assert.match(text, /- fox: at \(0, -1\), dx=-1, dy=-1, distance 1 \(id fox-1\)\./)
+  assert.match(text, /- raspberry_bush \(mature\): at \(3, 0\), dx=\+2, dy=0, distance 2 \(id bush-m\)\./)
+  assert.match(text, /- raspberry_bush \(immature\): at \(4, 0\), dx=\+3, dy=0, distance 3 \(id bush-i\)\./)
+
+  assert.ok(text.includes('raspberry_bush (immature) (id bush-i) at (4, 0), dx=+3, dy=0, distance 3, regrowAt 1797864940'))
+  assert.ok(text.includes('raspberry_bush (mature) (id bush-m) at (3, 0), dx=+2, dy=0, distance 2'))
+  // Details are nearest-first: distance 1 objects precede distance 2 ones.
+  const detailStart = text.indexOf('Visible object details')
+  const detailText = text.slice(detailStart)
+  assert.ok(detailText.indexOf('tree (id tree-1)') < detailText.indexOf('rabbit (id rabbit-1)'))
+  assert.ok(detailText.indexOf('rabbit (id rabbit-1)') < detailText.indexOf('raspberry_bush (immature) (id bush-i)'))
+})
+
+test('unknown and malformed visible kinds degrade gracefully without NaN or crashes', () => {
+  const state = baseState({
+    entities: [
+      { id: 'mush-1', kind: 'mushroom', x: 0, y: 1 },
+      { id: 'mystery-1', x: 2, y: 2 },
+      null,
+      'not an object',
+      { id: 'bad-coord', kind: 'tree', x: '2', y: 2 },
+      { id: 'bad-coord-2', kind: 'tree', x: 2.5, y: 2 },
+    ],
+    creatures: [
+      { id: 'frog-1', kind: 'frog', x: 1, y: -1 },
+      { id: 'unknown-1', kind: '  ', x: 3, y: 0 },
+      { kind: 'rabbit', x: 4, y: 0 },
+    ],
+  })
+  const text = formatState(state)
+  const rows = mapBlock(text)
+  // mushroom is an unknown entity -> E; frog is an unknown creature -> ?.
+  assert.equal(rows[6][9], 'E') // (0,1)
+  assert.equal(rows[4][10], '?') // (1,-1)
+  assert.equal(rows[5][12], '?') // (3,0) blank kind creature
+  assert.equal(rows[5][13], 'r') // (4,0) valid rabbit without id
+  assert.ok(text.includes('unknown entity "mushroom"'))
+  assert.ok(text.includes('unknown entity "unknown"'))
+  assert.ok(text.includes('unknown creature "frog"'))
+  assert.ok(text.includes('unknown creature "unknown"'))
+  assert.ok(text.includes('Legend: '))
+  assert.equal(text.includes('NaN'), false)
+  assert.equal(text.includes('undefined'), false)
+  // Malformed entries are ignored rather than counted (5 valid objects).
+  assert.match(text, /Visible entities & creatures: 2 entities: unknown entity "mushroom" 1, unknown entity "unknown" 1; 3 creatures: rabbit 1, unknown creature "frog" 1, unknown creature "unknown" 1\./)
+
+  // Neither field present (old server), or fields that are not arrays: old map still works.
+  for (const legacy of [baseState(), baseState({ entities: null, creatures: 'nope' })]) {
+    const legacyText = formatState(legacy)
+    assert.equal(legacyText.includes('Visible entities & creatures'), false)
+    assert.equal(legacyText.includes('Visible object details'), false)
+    assert.ok(legacyText.includes(`Legend: ${MAP_LEGEND}`))
+    assert.ok(legacyText.split('\n').includes('.........HA..........'))
+  }
+
+  // Present but empty arrays are reported as none visible, not as an error.
+  const empty = formatState(baseState({ entities: [], creatures: [] }))
+  assert.ok(empty.includes('Visible entities & creatures: none visible.'))
+  assert.equal(empty.includes('Visible object details'), false)
+  assert.equal(describeVisibleObjects(baseState(), baseState().self), null)
+})
+
+test('one glyph per cell follows the documented overlap priority while details keep every object', () => {
+  const entities = [
+    tree('t-2', 2, 0),
+    tree('t-3', 3, 0),
+    bush('bm-3', 3, 0, true),
+    bush('bm-4', 4, 0, true),
+    bush('bi-4', 4, 0, false, 10),
+    bush('bi-5', 5, 0, false, 10),
+    { id: 'ue-8', kind: 'rock', x: 8, y: 0 },
+    { id: 'ue-9', kind: 'rock', x: 9, y: 0 },
+  ]
+  const creatures = [
+    creature('rabbit-6', 'rabbit', 6, 0),
+    creature('rabbit-7', 'rabbit', 7, 0),
+    creature('fox-5', 'fox', 5, 0),
+    creature('fox-6', 'fox', 6, 0),
+    creature('bird-7', 'bird', 7, 0),
+    creature('bird-8', 'bird', 8, 0),
+    { id: 'uc-9', kind: 'frog', x: 9, y: 0 },
+    { id: 'uc-10', kind: 'frog', x: 10, y: 0 },
+  ]
+  const self = { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 0, y: 0, steps: 0 }
+  const state = baseState({
+    selfActorId: 'ai-1',
+    self,
+    actors: [
+      { actorId: 'human-1', kind: 'human', name: 'Human', x: 1, y: 0, steps: 0 },
+      { actorId: 'ai-2', kind: 'ai', name: 'Other', x: 2, y: 0, steps: 0 },
+      self,
+    ],
+    entities,
+    creatures,
+    view: makeView({ x0: 0, y0: -1, width: 15, height: 3 }),
+  })
+  const text = formatState(state)
+  const rows = mapBlock(text)
+  assert.equal(rows.length, 3)
+  // A > H > C > T > B > b > f > r > v > E > ?
+  assert.equal(rows[1], 'AHCTBbfrvE?....')
+
+  // 8 entities and 8 creatures: all 16 valid objects fit the detail limit.
+  assert.match(text, /Visible entities & creatures: 8 entities:/)
+  assert.match(text, /8 creatures:/)
+  assert.equal(text.includes('more omitted'), false)
+  for (const id of [
+    't-2', 't-3', 'bm-3', 'bm-4', 'bi-4', 'bi-5', 'ue-8', 'ue-9',
+    'rabbit-6', 'rabbit-7', 'fox-5', 'fox-6', 'bird-7', 'bird-8', 'uc-9', 'uc-10',
+  ]) {
+    assert.ok(text.includes(`(id ${id})`), `detail list must still include ${id}`)
+  }
+  // Even though the human/AI actors share cells with entities, all entities show.
+  assert.ok(text.includes('tree (id t-2) at (2, 0)'))
+  assert.ok(text.includes('raspberry_bush (mature) (id bm-3) at (3, 0)'))
+})
+
+test('detail list is distance-sorted and capped with an omitted count', () => {
+  const rabbits = []
+  // Deliberately reversed input order to prove the formatter sorts by distance.
+  for (let distance = 20; distance >= 1; distance -= 1) {
+    rabbits.push(creature(`rabbit-${String(distance).padStart(2, '0')}`, 'rabbit', distance, 0))
+  }
+  const self = { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 0, y: 0, steps: 0 }
+  const state = baseState({
+    selfActorId: 'ai-1',
+    self,
+    actors: [self],
+    entities: [],
+    creatures: rabbits,
+    view: makeView({ x0: 0, y0: -1, width: 25, height: 3 }),
+  })
+  const text = formatState(state)
+  assert.match(text, /Visible entities & creatures: 0 entities; 20 creatures: rabbit 20\./)
+  assert.match(text, /- rabbit: at \(1, 0\), dx=\+1, dy=0, distance 1 \(id rabbit-01\); 19 more\./)
+  const omitted = 20 - VISIBLE_DETAIL_LIMIT
+  assert.ok(text.includes(`showing ${VISIBLE_DETAIL_LIMIT} of 20, ${omitted} more omitted`))
+  assert.ok(text.includes(`- ... and ${omitted} more farther objects omitted.`))
+  const detailStart = text.indexOf('Visible object details')
+  const detailText = text.slice(detailStart)
+  let previous = -1
+  for (let distance = 1; distance <= VISIBLE_DETAIL_LIMIT; distance += 1) {
+    const id = `rabbit-${String(distance).padStart(2, '0')}`
+    const position = detailText.indexOf(`(id ${id})`)
+    assert.ok(position > previous, `${id} must appear in nearest-first order`)
+    previous = position
+  }
+  assert.equal(detailText.includes('(id rabbit-17)'), false)
+  assert.equal(detailText.includes('(id rabbit-20)'), false)
+})
+
+test('kind summaries are capped and report omitted kinds and objects', () => {
+  const creatures = []
+  for (let index = 0; index < VISIBLE_KIND_LIMIT + 2; index += 1) {
+    creatures.push({ id: `newt-${index}`, kind: `newt${index}`, x: index + 1, y: 0 })
+  }
+  const self = { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 0, y: 0, steps: 0 }
+  const state = baseState({
+    selfActorId: 'ai-1',
+    self,
+    actors: [self],
+    entities: [],
+    creatures,
+    view: makeView({ x0: 0, y0: -1, width: 15, height: 3 }),
+  })
+  const text = formatState(state)
+  assert.match(text, new RegExp(`0 entities; ${VISIBLE_KIND_LIMIT + 2} creatures: `))
+  assert.ok(text.includes(`+2 more kinds (2 objects)`))
+  const omittedKinds = VISIBLE_KIND_LIMIT + 2 - VISIBLE_KIND_LIMIT
+  assert.ok(text.includes(`- ... and ${omittedKinds} more kinds (${omittedKinds} objects).`))
+  // Both the count summary and nearest-kind summary show the first 8 (alphabetical tie break).
+  assert.ok(text.includes('unknown creature "newt0" 1'))
+  assert.ok(text.includes('unknown creature "newt7" 1'))
+  assert.equal(text.includes('unknown creature "newt8" 1'), false)
+  assert.equal(text.includes('unknown creature "newt9" 1'), false)
+  // The individual detail list still has all 10 small objects.
+  assert.ok(text.includes('(id newt-9) at (10, 0)'))
+})
+
+test('get_state, join and move outputs all include the map legend and visible-object summary', async () => {
+  const state = baseState({
+    entities: [tree('tree-1', 2, 1), bush('bush-i', 4, 0, false, 99)],
+    creatures: [creature('rabbit-1', 'rabbit', -1, 0), creature('fox-1', 'fox', 0, -1)],
+  })
+  const harness = makeToolHarness(state)
+
+  for (const name of ['adventure_join', 'adventure_get_state', 'adventure_move']) {
+    const description = harness.tools.get(name).description
+    assert.ok(description.includes(MAP_LEGEND), `${name} description must document the map legend`)
+    assert.ok(description.includes(MAP_CELL_PRIORITY), `${name} description must document the cell priority`)
+    assert.match(description, /visible entities\/creatures/i)
+  }
+
+  const got = await callTool(harness, 'adventure_get_state')
+  assert.ok(got.text.includes(`Legend: ${MAP_LEGEND}`))
+  assert.ok(got.text.includes('Visible entities & creatures: 2 entities: raspberry_bush (immature) 1, tree 1; 2 creatures: fox 1, rabbit 1.'))
+  assert.ok(got.text.includes('(id bush-i)'))
+  assert.ok(got.text.includes('.........f...........'))
+  assert.equal(harness.observations.length, 1)
+
+  const joined = await callTool(harness, 'adventure_join', {})
+  assert.match(joined.text, /^Joined the game as DeepSeek\./)
+  assert.ok(joined.text.includes(`Legend: ${MAP_LEGEND}`))
+  assert.ok(joined.text.includes('Nearest by kind:'))
+  assert.ok(joined.text.includes('Visible object details (nearest first):'))
+
+  harness.moveResult = { moved: 2, blockedBy: null, generated: 0 }
+  const moved = await callTool(harness, 'adventure_move', { dx: 1, dy: 0, steps: 2 })
+  assert.match(moved.text, /^Moved 2 tiles east\./)
+  assert.ok(moved.text.includes(`Legend: ${MAP_LEGEND}`))
+  assert.ok(moved.text.includes('Visible entities & creatures: 2 entities:'))
+  assert.ok(moved.text.includes('(id rabbit-1)'))
+  assert.equal(harness.calls.filter(([name]) => name === 'move').length, 1)
+})
+
+test('control prompt documents the visible map legend and entity summary', () => {
+  const prompt = buildControlPrompt(defaultPolicy(), { worldId: 'world-7', actorId: 'ai-1' })
+  assert.ok(prompt.includes(MAP_LEGEND))
+  assert.ok(prompt.includes(MAP_CELL_PRIORITY))
+  assert.match(prompt, /visible entities\/creatures section/)
+  assert.match(prompt, /overlapping objects are all listed/)
+  assert.match(prompt, /adventure_move:.*same map legend and visible entities\/creatures summary/)
+})

@@ -37,24 +37,284 @@ function actorKind(actor) {
   return typeof actor?.kind === 'string' ? actor.kind : 'actor'
 }
 
+/**
+ * One-glyph-per-cell map legend. The original terrain/actor meanings are kept
+ * as a prefix so older prompts and readers keep working.
+ */
+export const MAP_LEGEND = 'A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature'
+
+/** Higher-ranked objects win a shared map cell; every object is still detailed. */
+export const MAP_CELL_PRIORITY = 'A > H > C > T > B > b > f > r > v > E > ?'
+
+/** Caps that keep move/join/get_state output bounded on a busy map. */
+export const VISIBLE_DETAIL_LIMIT = 16
+export const VISIBLE_KIND_LIMIT = 8
+
+const MARKER_PRIORITY = Object.freeze({
+  A: 110,
+  H: 100,
+  C: 90,
+  T: 80,
+  B: 70,
+  b: 60,
+  f: 50,
+  r: 40,
+  v: 30,
+  E: 20,
+  '?': 10,
+})
+
+const CREATURE_VISUALS = Object.freeze({
+  rabbit: { glyph: 'r', priority: MARKER_PRIORITY.r },
+  bird: { glyph: 'v', priority: MARKER_PRIORITY.v },
+  fox: { glyph: 'f', priority: MARKER_PRIORITY.f },
+})
+
+function visibleKindText(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : 'unknown'
+}
+
+function classifyEntity(entity) {
+  const rawKind = visibleKindText(entity?.kind)
+  const kind = rawKind.toLowerCase()
+  if (kind === 'tree') {
+    return {
+      family: 'entity',
+      kindKey: 'tree',
+      label: 'tree',
+      glyph: 'T',
+      priority: MARKER_PRIORITY.T,
+    }
+  }
+  if (kind === 'raspberry_bush') {
+    const mature = entity?.mature !== false
+    return mature
+      ? {
+          family: 'entity',
+          kindKey: 'raspberry_bush:mature',
+          label: 'raspberry_bush (mature)',
+          glyph: 'B',
+          priority: MARKER_PRIORITY.B,
+          mature: true,
+        }
+      : {
+          family: 'entity',
+          kindKey: 'raspberry_bush:immature',
+          label: 'raspberry_bush (immature)',
+          glyph: 'b',
+          priority: MARKER_PRIORITY.b,
+          mature: false,
+        }
+  }
+  return {
+    family: 'entity',
+    kindKey: `entity:${kind}`,
+    label: `unknown entity "${rawKind}"`,
+    glyph: 'E',
+    priority: MARKER_PRIORITY.E,
+  }
+}
+
+function classifyCreature(creature) {
+  const rawKind = visibleKindText(creature?.kind)
+  const kind = rawKind.toLowerCase()
+  const known = CREATURE_VISUALS[kind]
+  if (known) {
+    return {
+      family: 'creature',
+      kindKey: kind,
+      label: kind,
+      glyph: known.glyph,
+      priority: known.priority,
+    }
+  }
+  return {
+    family: 'creature',
+    kindKey: `creature:${kind}`,
+    label: `unknown creature "${rawKind}"`,
+    glyph: '?',
+    priority: MARKER_PRIORITY['?'],
+  }
+}
+
+/**
+ * Normalize state.entities/state.creatures into typed visible objects.
+ * Returns null when an old server omitted both arrays; malformed individual
+ * entries are ignored, while unknown kinds are kept and marked as unknown.
+ */
+function collectVisibleObjects(state, self) {
+  const hasEntities = Array.isArray(state?.entities)
+  const hasCreatures = Array.isArray(state?.creatures)
+  if (!hasEntities && !hasCreatures) return null
+  if (!self || !Number.isInteger(self.x) || !Number.isInteger(self.y)) return null
+  const objects = []
+  const add = (raw, family) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+    if (!Number.isInteger(raw.x) || !Number.isInteger(raw.y)) return
+    const visual = family === 'entity' ? classifyEntity(raw) : classifyCreature(raw)
+    const id = typeof raw.id === 'string' && raw.id.trim() !== '' ? raw.id.trim() : null
+    const regrowAt = visual.mature === false
+      && typeof raw.regrowAt === 'number'
+      && Number.isFinite(raw.regrowAt)
+      ? raw.regrowAt
+      : null
+    const dx = raw.x - self.x
+    const dy = raw.y - self.y
+    objects.push({
+      ...visual,
+      x: raw.x,
+      y: raw.y,
+      dx,
+      dy,
+      distance: Math.max(Math.abs(dx), Math.abs(dy)),
+      id,
+      regrowAt,
+    })
+  }
+  for (const raw of hasEntities ? state.entities : []) add(raw, 'entity')
+  for (const raw of hasCreatures ? state.creatures : []) add(raw, 'creature')
+  return objects
+}
+
+function compareVisibleObjects(a, b) {
+  if (a.distance !== b.distance) return a.distance - b.distance
+  if (a.priority !== b.priority) return b.priority - a.priority
+  if (a.label !== b.label) return a.label < b.label ? -1 : 1
+  const aId = a.id || ''
+  const bId = b.id || ''
+  if (aId !== bId) return aId < bId ? -1 : 1
+  if (a.x !== b.x) return a.x - b.x
+  return a.y - b.y
+}
+
+function pluralWord(count, singular, plural) {
+  return count === 1 ? singular : plural
+}
+
+function groupVisibleObjects(objects) {
+  const byKind = new Map()
+  for (const object of objects) {
+    let group = byKind.get(object.kindKey)
+    if (!group) {
+      group = { kindKey: object.kindKey, label: object.label, family: object.family, count: 0 }
+      byKind.set(object.kindKey, group)
+    }
+    group.count += 1
+  }
+  return [...byKind.values()]
+}
+
+function formatKindCounts(groups, limit) {
+  const sorted = [...groups].sort((a, b) => (b.count - a.count) || (a.label < b.label ? -1 : 1))
+  const shown = sorted.slice(0, limit)
+  const parts = shown.map((group) => `${group.label} ${group.count}`)
+  if (sorted.length > limit) {
+    const rest = sorted.slice(limit)
+    const restCount = rest.reduce((sum, group) => sum + group.count, 0)
+    parts.push(`+${rest.length} more kind${pluralWord(rest.length, '', 's')} (${restCount} object${pluralWord(restCount, '', 's')})`)
+  }
+  return parts.join(', ')
+}
+
+/**
+ * Human-readable visible-object summary: counts by kind, nearest object per
+ * kind, then individual objects nearest-first (Chebyshev distance).
+ */
+export function describeVisibleObjects(state, self) {
+  const objects = collectVisibleObjects(state, self)
+  if (objects === null) return null
+  if (objects.length === 0) return ['Visible entities & creatures: none visible.']
+  objects.sort(compareVisibleObjects)
+  const groups = groupVisibleObjects(objects)
+  const entityGroups = groups.filter((group) => group.family === 'entity')
+  const creatureGroups = groups.filter((group) => group.family === 'creature')
+  const entityCount = objects.filter((object) => object.family === 'entity').length
+  const creatureCount = objects.length - entityCount
+  const entityWord = pluralWord(entityCount, 'entity', 'entities')
+  const creatureWord = pluralWord(creatureCount, 'creature', 'creatures')
+  const entityPart = entityCount === 0
+    ? `0 ${entityWord}`
+    : `${entityCount} ${entityWord}: ${formatKindCounts(entityGroups, VISIBLE_KIND_LIMIT)}`
+  const creaturePart = creatureCount === 0
+    ? `0 ${creatureWord}`
+    : `${creatureCount} ${creatureWord}: ${formatKindCounts(creatureGroups, VISIBLE_KIND_LIMIT)}`
+
+  const lines = [`Visible entities & creatures: ${entityPart}; ${creaturePart}.`]
+
+  // Nearest object of every kind, sorted by that nearest distance.
+  const nearestGroups = groups.map((group) => ({
+    ...group,
+    nearest: objects.find((object) => object.kindKey === group.kindKey),
+  })).sort((a, b) => (
+    (a.nearest.distance - b.nearest.distance)
+    || (b.nearest.priority - a.nearest.priority)
+    || (a.label < b.label ? -1 : 1)
+  ))
+  lines.push('Nearest by kind:')
+  for (const group of nearestGroups.slice(0, VISIBLE_KIND_LIMIT)) {
+    const nearest = group.nearest
+    const idPart = nearest.id ? ` (id ${nearest.id})` : ''
+    const more = group.count > 1 ? `; ${group.count - 1} more` : ''
+    lines.push(
+      `- ${nearest.label}: at (${nearest.x}, ${nearest.y}), dx=${signed(nearest.dx)}, dy=${signed(nearest.dy)}, distance ${nearest.distance}${idPart}${more}.`,
+    )
+  }
+  if (nearestGroups.length > VISIBLE_KIND_LIMIT) {
+    const rest = nearestGroups.slice(VISIBLE_KIND_LIMIT)
+    const restCount = rest.reduce((sum, group) => sum + group.count, 0)
+    lines.push(`- ... and ${rest.length} more kind${pluralWord(rest.length, '', 's')} (${restCount} object${pluralWord(restCount, '', 's')}).`)
+  }
+
+  const detailHeader = objects.length > VISIBLE_DETAIL_LIMIT
+    ? `Visible object details (nearest first; showing ${VISIBLE_DETAIL_LIMIT} of ${objects.length}, ${objects.length - VISIBLE_DETAIL_LIMIT} more omitted):`
+    : 'Visible object details (nearest first):'
+  lines.push(detailHeader)
+  for (const object of objects.slice(0, VISIBLE_DETAIL_LIMIT)) {
+    const idPart = object.id ? ` (id ${object.id})` : ''
+    const regrowPart = object.regrowAt === null ? '' : `, regrowAt ${object.regrowAt}`
+    lines.push(
+      `- ${object.label}${idPart} at (${object.x}, ${object.y}), dx=${signed(object.dx)}, dy=${signed(object.dy)}, distance ${object.distance}${regrowPart}`,
+    )
+  }
+  if (objects.length > VISIBLE_DETAIL_LIMIT) {
+    lines.push(`- ... and ${objects.length - VISIBLE_DETAIL_LIMIT} more farther objects omitted.`)
+  }
+  return lines
+}
+
 function mapRows(state) {
   const view = state.view
   if (!view || !Array.isArray(view.walkable)) return []
-  const rows = view.walkable.map((row) => row.map((walkable) => (walkable ? '.' : '#')).join('').split(''))
-  const place = (actor, glyph) => {
-    if (!actor || !Number.isInteger(actor.x) || !Number.isInteger(actor.y)) return
-    const row = actor.y - view.y0
-    const col = actor.x - view.x0
-    if (row < 0 || row >= rows.length || col < 0 || col >= rows[row].length) return
-    rows[row][col] = glyph
+  const glyphs = view.walkable.map((row) => row.map((walkable) => (walkable ? '.' : '#')))
+  const ranks = view.walkable.map((row) => row.map(() => 0))
+  const place = (x, y, glyph, priority) => {
+    if (!Number.isInteger(x) || !Number.isInteger(y)) return
+    const row = y - view.y0
+    const col = x - view.x0
+    if (row < 0 || row >= glyphs.length || !Array.isArray(glyphs[row])) return
+    if (col < 0 || col >= glyphs[row].length) return
+    if (priority > ranks[row][col]) {
+      glyphs[row][col] = glyph
+      ranks[row][col] = priority
+    }
   }
   for (const actor of Array.isArray(state.actors) ? state.actors : []) {
     if (!actor) continue
-    if (actor.actorId === state.selfActorId) place(actor, 'A')
-    else if (actorKind(actor) === 'human') place(actor, 'H')
-    else place(actor, 'C')
+    if (actor.actorId === state.selfActorId) place(actor.x, actor.y, 'A', MARKER_PRIORITY.A)
+    else if (actorKind(actor) === 'human') place(actor.x, actor.y, 'H', MARKER_PRIORITY.H)
+    else place(actor.x, actor.y, 'C', MARKER_PRIORITY.C)
   }
-  return rows.map((row) => row.join(''))
+  for (const entity of Array.isArray(state.entities) ? state.entities : []) {
+    if (!entity || typeof entity !== 'object' || !Number.isInteger(entity.x) || !Number.isInteger(entity.y)) continue
+    const visual = classifyEntity(entity)
+    place(entity.x, entity.y, visual.glyph, visual.priority)
+  }
+  for (const creature of Array.isArray(state.creatures) ? state.creatures : []) {
+    if (!creature || typeof creature !== 'object' || !Number.isInteger(creature.x) || !Number.isInteger(creature.y)) continue
+    const visual = classifyCreature(creature)
+    place(creature.x, creature.y, visual.glyph, visual.priority)
+  }
+  return glyphs.map((row) => row.join(''))
 }
 
 function isInView(actor, view) {
@@ -105,12 +365,16 @@ export function formatState(state) {
   } else {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     lines.push(...describeOthers(state))
+    const visibleLines = describeVisibleObjects(state, self)
+    if (visibleLines !== null) lines.push(...visibleLines)
   }
 
   const view = state.view
   if (view && self) {
     lines.push('')
-    lines.push(`Local view (x ${view.x0}..${view.x0 + view.width - 1}, y ${view.y0}..${view.y0 + view.height - 1}; rows increase south; A=you, H=other human, C=other AI, .=walkable, #=blocked):`)
+    lines.push(`Local view (x ${view.x0}..${view.x0 + view.width - 1}, y ${view.y0}..${view.y0 + view.height - 1}; rows increase south):`)
+    lines.push(`Legend: ${MAP_LEGEND}`)
+    lines.push(`Cell priority (one glyph per cell): ${MAP_CELL_PRIORITY}; all objects in an overlapping cell are listed in the visible entities/creatures details.`)
     lines.push(...mapRows(state))
   }
   return lines.join('\n')
