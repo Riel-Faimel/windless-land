@@ -27,7 +27,10 @@ from adventure.ui import (
     CELL_SIZE,
     GameCanvas,
     MainWindow,
+    MapWindow,
     _ActorMotion,
+    _MAP_LEGEND_MARKERS,
+    _paint_map_marker,
     _path_cells,
     apply_dark_theme,
 )
@@ -254,6 +257,17 @@ class _FakeWorld:
         self._tiles = dict(tiles or {})
         self.tile_reads: list[tuple[int, int]] = []
         self.commands: list[dict] = []
+        self.name = "地图测试世界"
+        self.seed = "map-test-seed"
+        self.revision = 1
+        self.chunk_count = 1
+        self.last_view_generated = 0
+        self.actor_count = len(self.actors)
+        self.save_path = Path("world.json")
+        self.x = 0
+        self.y = 0
+        self.steps = 0
+        self._view = None
 
     @property
     def self_actor(self):
@@ -754,6 +768,492 @@ class InputHandlingTests(_QtTestCase):
         QTest.qWait(280)
         self.assertEqual(len(self.world.commands), count)
         self.assertFalse(self.canvas._move_repeat_timer.isActive())
+
+
+def _map_actor(
+    actor_id: str,
+    *,
+    kind: str = "human",
+    name: str | None = None,
+    x: int = 0,
+    y: int = 0,
+) -> dict:
+    return {
+        "actorId": actor_id,
+        "kind": kind,
+        "name": name or actor_id,
+        "x": x,
+        "y": y,
+        "steps": 0,
+    }
+
+
+def _map_state(
+    *,
+    x: int = 5,
+    y: int = 4,
+    width: int = 161,
+    height: int = 101,
+    revision: int = 42,
+    actors=None,
+    entities=(),
+    creatures=(),
+) -> dict:
+    x0 = x - width // 2
+    y0 = y - height // 2
+    tiles = [[0] * width for _ in range(height)]
+
+    def put(dx: int, dy: int, code: int) -> None:
+        col = x + dx - x0
+        row = y + dy - y0
+        if 0 <= col < width and 0 <= row < height:
+            tiles[row][col] = code
+
+    put(-2, 0, _tile(1, 0))
+    put(-1, 0, _tile(2, 0))
+    put(0, -1, _tile(3, 0))
+    put(1, 0, _tile(4, 0))
+    put(2, 0, _tile(5, 0))
+    put(0, 1, _tile(0, 3))
+    if actors is None:
+        actors = [_map_actor("self", name="地图玩家", x=x, y=y)]
+    self_actor = next(actor for actor in actors if actor["actorId"] == "self")
+    return {
+        "worldId": "map-world",
+        "worldName": "地图测试世界",
+        "generator": "terrain-v2",
+        "seed": "map-test-seed",
+        "revision": revision,
+        "generatedChunks": 9,
+        "lastViewGenerated": 2,
+        "selfActorId": "self",
+        "self": self_actor,
+        "actors": list(actors),
+        "entities": list(entities),
+        "creatures": list(creatures),
+        "view": {
+            "x0": x0,
+            "y0": y0,
+            "width": width,
+            "height": height,
+            "tiles": tiles,
+        },
+        "savePath": "world.json",
+        "updatedAt": "2026-12-22T00:00:00+00:00",
+    }
+
+
+class _FakeSession:
+    """Minimal ClientSession stand-in for MainWindow's session path."""
+
+    def __init__(self) -> None:
+        self.on_blocked = None
+        self.on_command_result = None
+        self.status: str | None = None
+        self.view_size_calls: list[tuple[int, int]] = []
+        self.request_view_calls = 0
+        self.pump_calls = 0
+        self.started = False
+        self.stopped = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def set_view_size(self, cols: int, rows: int) -> None:
+        self.view_size_calls.append((int(cols), int(rows)))
+
+    def request_view(self, *args, **kwargs) -> bool:
+        self.request_view_calls += 1
+        return True
+
+    def pump(self) -> bool:
+        self.pump_calls += 1
+        return False
+
+
+class LocalMapUiTests(_QtTestCase):
+    """M-key map window: content, symbols, refresh, errors and isolation."""
+
+    def setUp(self) -> None:
+        self.self_actor = _actor("self", kind="human", name="地图玩家", x=0, y=0)
+        self.world = _FakeWorld([self.self_actor])
+        self.map_state = _map_state()
+        self.fetch_calls = 0
+
+        def fetch() -> dict:
+            self.fetch_calls += 1
+            return self.map_state
+
+        self.world.fetch_map = fetch
+        self.window = MainWindow(self.world)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+
+    def tearDown(self) -> None:
+        if self.window.map_window is not None:
+            self.window.map_window.close()
+        self.window.close()
+        self.app.processEvents()
+
+    def _wait_until(self, predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            QTest.qWait(15)
+        return predicate()
+
+    def _open_map(self) -> MapWindow:
+        QTest.keyClick(self.canvas, Qt.Key.Key_M)
+        self.app.processEvents()
+        map_window = self.window.map_window
+        self.assertIsNotNone(map_window)
+        assert map_window is not None
+        self.assertTrue(
+            self._wait_until(lambda: map_window._state is not None),
+            "map fetch result was never applied",
+        )
+        return map_window
+
+    def test_m_opens_and_esc_or_m_closes_the_graphical_map(self) -> None:
+        self.assertIn("M 地图", self.window.hint_label.text())
+        self.assertEqual(self.window.map_button.text(), "地图 M")
+        map_window = self._open_map()
+        self.assertTrue(map_window.isVisible())
+        self.assertEqual(map_window.title_label.text(), "本地地图")
+        self.assertIn("M", map_window.close_hint_label.text())
+        self.assertIn("Esc", map_window.close_hint_label.text())
+        self.assertIn("地图测试世界", map_window.windowTitle())
+        self.assertIn("161×101", map_window.info_label.text())
+        self.assertIn("(5, 4)", map_window.info_label.text())
+        self.assertFalse(map_window.map_canvas.grab().isNull())
+        self.assertFalse(map_window.legend.grab().isNull())
+        self.assertEqual(self.world.commands, [])
+
+        QTest.keyClick(map_window, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertIsNone(self.window.map_window)
+        self.assertFalse(map_window.isVisible())
+
+        self.window.map_button.click()
+        self.app.processEvents()
+        reopened = self.window.map_window
+        self.assertIsNotNone(reopened)
+        assert reopened is not None
+        self.assertTrue(self._wait_until(lambda: reopened._state is not None))
+        QTest.keyClick(reopened, Qt.Key.Key_M)
+        self.app.processEvents()
+        self.assertIsNone(self.window.map_window)
+
+        reopened_again = self._open_map()
+        self.assertTrue(reopened_again.isVisible())
+        QTest.keyClick(self.window, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertIsNone(self.window.map_window)
+        self.assertFalse(reopened_again.isVisible())
+
+    def test_map_content_legend_and_all_marker_kinds(self) -> None:
+        actors = [
+            _map_actor("self", name="地图玩家", x=5, y=4),
+            _map_actor("human-2", name="Alice", x=4, y=4),
+            _map_actor("ai-1", kind="ai", name="DeepSeek", x=6, y=4),
+            _map_actor("odd-1", kind="robot", name="Odd", x=7, y=4),
+        ]
+        entities = [
+            {"id": "tree:1", "kind": "tree", "x": 6, "y": 5, "variant": 0},
+            {
+                "id": "bush:mature",
+                "kind": "raspberry_bush",
+                "x": 7,
+                "y": 5,
+                "variant": 0,
+                "mature": True,
+                "regrowAt": None,
+            },
+            {
+                "id": "bush:immature",
+                "kind": "raspberry_bush",
+                "x": 8,
+                "y": 5,
+                "variant": 1,
+                "mature": False,
+                "regrowAt": 123.0,
+            },
+            {"id": "boulder:1", "kind": "boulder", "x": 9, "y": 5, "variant": 0},
+        ]
+        creatures = [
+            {
+                "id": "rabbit:1",
+                "kind": "rabbit",
+                "x": 5,
+                "y": 6,
+                "variant": 0,
+                "facing": "east",
+                "nextMoveAt": 0.0,
+                "sequence": 0,
+            },
+            {
+                "id": "bird:1",
+                "kind": "bird",
+                "x": 6,
+                "y": 6,
+                "variant": 0,
+                "facing": "east",
+                "nextMoveAt": 0.0,
+                "sequence": 0,
+            },
+            {
+                "id": "fox:1",
+                "kind": "fox",
+                "x": 7,
+                "y": 6,
+                "variant": 0,
+                "facing": "east",
+                "nextMoveAt": 0.0,
+                "sequence": 0,
+            },
+            {
+                "id": "dragon:1",
+                "kind": "dragon",
+                "x": 8,
+                "y": 6,
+                "variant": 0,
+                "facing": "east",
+                "nextMoveAt": 0.0,
+                "sequence": 0,
+            },
+        ]
+        state = _map_state(
+            x=5,
+            y=4,
+            actors=actors,
+            entities=entities,
+            creatures=creatures,
+        )
+        self.world.fetch_map = lambda: state
+        map_window = self._open_map()
+
+        info = map_window.info_label.text()
+        for text in (
+            "地图测试世界",
+            "(5, 4)",
+            "161×101",
+            "x -75…85",
+            "y -46…54",
+            "角色 4",
+            "实体 4",
+            "生物 4",
+            "版本 42",
+        ):
+            with self.subTest(info=text):
+                self.assertIn(text, info)
+
+        self.assertEqual(
+            map_window.legend.entries,
+            [
+                "草地",
+                "河流",
+                "湿地",
+                "小溪",
+                "江",
+                "海洋",
+                "玩家（你）",
+                "其他玩家",
+                "AI 角色",
+                "树",
+                "树莓丛（成熟）",
+                "树莓丛（未成熟）",
+                "兔",
+                "鸟",
+                "狐",
+                "未知目标",
+            ],
+        )
+        self.assertFalse(map_window.legend.grab().isNull())
+
+        recorded: list[str] = []
+
+        def record(painter, cx, cy, marker, size, **kwargs) -> None:
+            recorded.append(marker)
+
+        with patch("adventure.ui._paint_map_marker", side_effect=record):
+            self.assertFalse(map_window.map_canvas.grab().isNull())
+        for marker in (
+            "self",
+            "actor_human",
+            "actor_ai",
+            "tree",
+            "bush_mature",
+            "bush_immature",
+            "rabbit",
+            "bird",
+            "fox",
+            "unknown",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, recorded)
+        self.assertGreaterEqual(recorded.count("unknown"), 3)
+        self.assertEqual(recorded.count("self"), 1)
+
+    def test_every_legend_symbol_paints_pixels(self) -> None:
+        for marker, label in _MAP_LEGEND_MARKERS:
+            with self.subTest(marker=marker, label=label):
+                image = QImage(48, 48, QImage.Format.Format_ARGB32)
+                image.fill(0)
+                painter = QPainter(image)
+                try:
+                    _paint_map_marker(painter, 24.0, 24.0, marker, 26.0)
+                finally:
+                    painter.end()
+                self.assertTrue(any(bytes(image.constBits())))
+
+    def test_map_fetch_does_not_touch_world_view_or_predictions(self) -> None:
+        before_view = object()
+        self.world._view = before_view
+        applied: list[dict] = []
+        self.world._apply_state = lambda state: applied.append(state)
+        before = (
+            self.world.revision,
+            self.world.x,
+            self.world.y,
+            self.world.steps,
+            self.world.self_actor.x,
+            self.world.self_actor.y,
+            tuple((a.actor_id, a.x, a.y) for a in self.world.actors),
+        )
+        map_window = self._open_map()
+        self.assertEqual(applied, [])
+        self.assertIs(self.world._view, before_view)
+        self.assertEqual(
+            (
+                self.world.revision,
+                self.world.x,
+                self.world.y,
+                self.world.steps,
+                self.world.self_actor.x,
+                self.world.self_actor.y,
+                tuple((a.actor_id, a.x, a.y) for a in self.world.actors),
+            ),
+            before,
+        )
+        self.assertEqual(self.world.commands, [])
+        self.assertEqual(map_window._state["self"]["x"], 5)
+        self.assertEqual(self.world.self_actor.x, 0)
+
+    def test_map_fetch_error_is_friendly_recovers_and_keeps_last_map(self) -> None:
+        def failing() -> dict:
+            raise OSError("地图服务连接被重置")
+
+        self.world.fetch_map = failing
+        QTest.keyClick(self.canvas, Qt.Key.Key_M)
+        self.app.processEvents()
+        map_window = self.window.map_window
+        self.assertIsNotNone(map_window)
+        assert map_window is not None
+        self.assertTrue(
+            self._wait_until(lambda: "地图获取失败" in map_window.status_label.text())
+        )
+        status = map_window.status_label.text()
+        self.assertIn("地图服务连接被重置", status)
+        self.assertIn("请稍后重试", status)
+        self.assertIsNone(map_window._state)
+        self.assertTrue(map_window.isVisible())
+        self.assertTrue(map_window._refresh_timer.isActive())
+
+        map_window._fetch = lambda: self.map_state
+        map_window._request_refresh()
+        self.assertTrue(
+            self._wait_until(lambda: map_window._state is self.map_state)
+        )
+        self.assertIn("已更新", map_window.status_label.text())
+
+        map_window._fetch = failing
+        map_window._request_refresh()
+        self.assertTrue(
+            self._wait_until(lambda: "地图刷新失败" in map_window.status_label.text())
+        )
+        self.assertIs(map_window._state, self.map_state)
+        self.assertIn("仍显示上次成功获取的地图", map_window.status_label.text())
+
+    def test_map_window_refreshes_periodically(self) -> None:
+        world = _FakeWorld([_actor("self")])
+        canvas = GameCanvas(world)
+        states = [self.map_state, _map_state(revision=43)]
+        calls: list[int] = []
+
+        def fetch() -> dict:
+            calls.append(1)
+            return states[min(len(calls) - 1, len(states) - 1)]
+
+        map_window = MapWindow(
+            world,
+            canvas,
+            fetch=fetch,
+            refresh_interval_ms=25,
+        )
+        map_window.show()
+        self.app.processEvents()
+        try:
+            self.assertTrue(self._wait_until(lambda: len(calls) >= 2))
+            self.assertTrue(
+                self._wait_until(
+                    lambda: map_window._state is not None
+                    and map_window._state.get("revision") == 43
+                )
+            )
+            self.assertTrue(map_window._refresh_timer.isActive())
+            self.assertTrue(map_window._result_timer.isActive())
+        finally:
+            map_window.close()
+            map_window.deleteLater()
+            canvas.close()
+            self.app.processEvents()
+
+    def test_session_window_map_fetch_does_not_drive_session_view_loop(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        world = _FakeWorld([_actor("self", x=0, y=0)])
+        world.fetch_map = lambda: self.map_state
+        session = _FakeSession()
+        self.window = MainWindow(world, session=session)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        assert self.window._session_view_timer is not None
+        assert self.window._session_pump_timer is not None
+        self.window._session_view_timer.stop()
+        self.window._session_pump_timer.stop()
+        before_sizes = list(session.view_size_calls)
+        before_views = session.request_view_calls
+        before_pumps = session.pump_calls
+
+        map_window = self._open_map()
+        self.assertIsNotNone(map_window)
+        self.assertEqual(session.view_size_calls, before_sizes)
+        self.assertEqual(session.request_view_calls, before_views)
+        self.assertEqual(session.pump_calls, before_pumps)
+        self.assertEqual((world.self_actor.x, world.self_actor.y), (0, 0))
+        self.assertEqual(
+            (map_window._state["self"]["x"], map_window._state["self"]["y"]),
+            (5, 4),
+        )
+        self.assertTrue(session.started)
+
+    def test_hint_button_and_help_mention_map_key(self) -> None:
+        self.assertIn("M 地图", self.window.hint_label.text())
+        self.assertEqual(self.window.map_button.text(), "地图 M")
+        with patch("adventure.ui.QMessageBox.information") as information:
+            self.window._show_help()
+        self.assertTrue(information.called)
+        text = information.call_args.args[2]
+        self.assertIn("M：", text)
+        self.assertIn("本地地图", text)
+        self.assertIn("161×101", text)
+        self.assertIn("Esc", text)
 
 
 if __name__ == "__main__":

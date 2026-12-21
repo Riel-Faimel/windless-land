@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import sys
@@ -9,6 +10,8 @@ from unittest import mock
 
 from adventure.api import API_VERSION, GameApiServer
 from adventure.client import (
+    MAP_VIEW_MAX_HEIGHT,
+    MAP_VIEW_MAX_WIDTH,
     RemoteWorld,
     RemoteWorldError,
     read_session,
@@ -85,6 +88,104 @@ class RemoteWorldTests(unittest.TestCase):
         self.assertEqual(next(a for a in remote.actors if a.actor_id == self.ai.actor_id).x, 2)
         self.assertEqual(remote.speech_for(self.ai.actor_id), "更新了。")
         self.assertGreater(remote.revision, 0)
+
+    def test_fetch_map_is_fresh_at_server_maximum_and_read_only(self) -> None:
+        remote = RemoteWorld(self.session_file)
+        remote.join_as_human()
+        remote.refresh_view(21, 11)
+        before = {
+            "view": copy.deepcopy(remote._view),
+            "state": (
+                remote.x,
+                remote.y,
+                remote.steps,
+                remote.revision,
+                remote.actor_count,
+                remote.entity_count,
+                remote.creature_count,
+                remote.chunk_count,
+            ),
+            "actors": [
+                (a.actor_id, a.kind, a.name, a.x, a.y, a.steps)
+                for a in remote.actors
+            ],
+            "entities": [
+                (e.entity_id, e.kind, e.x, e.y, e.variant, e.mature)
+                for e in remote.entities
+            ],
+            "creatures": [
+                (c.creature_id, c.kind, c.x, c.y, c.variant, c.facing)
+                for c in remote.creatures
+            ],
+            "inventory": copy.deepcopy(remote.inventory),
+        }
+        state = remote.fetch_map()
+        view = state["view"]
+        self.assertEqual(
+            (view["width"], view["height"]),
+            (MAP_VIEW_MAX_WIDTH, MAP_VIEW_MAX_HEIGHT),
+        )
+        self.assertEqual((view["width"], view["height"]), (161, 101))
+        self.assertEqual(len(view["tiles"]), 101)
+        self.assertTrue(all(len(row) == 161 for row in view["tiles"]))
+        self.assertEqual(view["x0"], remote.x - 161 // 2)
+        self.assertEqual(view["y0"], remote.y - 101 // 2)
+        self.assertGreater(view["width"] * view["height"], 21 * 11)
+
+        # The read-only fetch must not replace the normal 25x15 cached view,
+        # actor/entity/creature snapshots, inventory, revision or predictions.
+        self.assertEqual(remote._view, before["view"])
+        self.assertEqual(
+            (
+                remote.x,
+                remote.y,
+                remote.steps,
+                remote.revision,
+                remote.actor_count,
+                remote.entity_count,
+                remote.creature_count,
+                remote.chunk_count,
+            ),
+            before["state"],
+        )
+        self.assertEqual(
+            [
+                (a.actor_id, a.kind, a.name, a.x, a.y, a.steps)
+                for a in remote.actors
+            ],
+            before["actors"],
+        )
+        self.assertEqual(
+            [
+                (e.entity_id, e.kind, e.x, e.y, e.variant, e.mature)
+                for e in remote.entities
+            ],
+            before["entities"],
+        )
+        self.assertEqual(
+            [
+                (c.creature_id, c.kind, c.x, c.y, c.variant, c.facing)
+                for c in remote.creatures
+            ],
+            before["creatures"],
+        )
+        self.assertEqual(remote.inventory, before["inventory"])
+
+        # The map request is fresh: a server-side change made after the last
+        # main view is visible in the next map snapshot while the main cache
+        # stays exactly as before.
+        self.world.apply_command(self.ai.actor_id, {"action": "move", "dx": 1, "dy": 0})
+        fresh = remote.fetch_map()
+        fresh_ai = next(a for a in fresh["actors"] if a["actorId"] == self.ai.actor_id)
+        self.assertEqual((fresh_ai["x"], fresh_ai["y"]), (2, 1))
+        cached_ai = next(a for a in remote.actors if a.actor_id == self.ai.actor_id)
+        self.assertEqual((cached_ai.x, cached_ai.y), (1, 1))
+        self.assertEqual(remote._view, before["view"])
+
+        for width, height in ((0, 101), (162, 101), (161, 102), (161, 0)):
+            with self.subTest(width=width, height=height):
+                with self.assertRaises(ValueError):
+                    remote.fetch_map(width, height)
 
     def test_multiple_clients_get_distinct_actors_and_reuse_unclaimed(self) -> None:
         first = RemoteWorld(self.session_file)
