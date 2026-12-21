@@ -9,11 +9,12 @@ are addressed by stable IDs; there is no special human or AI code path.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,12 @@ from .actors import (
     SpawnOutcome,
     normalize_actor_kind,
 )
+from .creatures import Creature, CreatureManager
+from .entities import (
+    HARVEST_ITEM_ID,
+    Entity,
+    EntityManager,
+)
 from .errors import SaveError, WorldError
 from .seeds import normalize_seed, random_seed
 from .terrain import (
@@ -36,6 +43,7 @@ from .terrain import (
     get_generator,
     parse_chunk_key,
 )
+from .terrain.root.derive import SeedTree
 
 SAVE_FORMAT = 5
 MAX_WORLD_NAME_LENGTH = 48
@@ -85,6 +93,38 @@ def normalize_world_id(world_id: Any) -> str:
     return value
 
 
+def _coerce_timestamp(value: Any, label: str = "now") -> float:
+    """Validate an explicit wall-clock timestamp used by tick/harvest."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite")
+    return number
+
+
+def _listener_change_count(result: Any) -> int:
+    if result is True:
+        return 1
+    if result is False or result is None:
+        return 0
+    if isinstance(result, int) and not isinstance(result, bool):
+        return max(0, result)
+    return 0
+
+
+class _WorldTerrainProbe:
+    """ActorManager terrain probe that also enforces blocking entities."""
+
+    __slots__ = ("_world",)
+
+    def __init__(self, world: "World") -> None:
+        self._world = world
+
+    def probe_walkable(self, x: int, y: int) -> tuple[bool, bool]:
+        return self._world._probe_surface(x, y)
+
+
 class World:
     """Manager for one save: composes terrain and actor managers."""
 
@@ -100,6 +140,9 @@ class World:
         generator_id: str | None = None,
         created_at: str | None = None,
         updated_at: str | None = None,
+        entities: Mapping[str, Any] | None = None,
+        creatures: Mapping[str, Any] | None = None,
+        raspberry_regrow_seconds: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._revision_condition = threading.Condition(self._lock)
@@ -120,7 +163,24 @@ class World:
             ]
         else:
             default_actors = list(actors)
-        self._actor_manager = ActorManager(default_actors, terrain=self._chunk_manager)
+        self._seed_tree = SeedTree(self.seed_int, self.generator_id)
+        self._entity_manager = EntityManager(
+            self._seed_tree,
+            self._chunk_manager,
+            state=entities,
+            regrow_seconds=raspberry_regrow_seconds,
+        )
+        self._creature_manager = CreatureManager(
+            self._seed_tree,
+            self._chunk_manager,
+            tree_at=lambda x, y: self._entity_manager.blocking_at(x, y) is not None,
+            state=creatures,
+        )
+        self._actor_manager = ActorManager(
+            default_actors, terrain=_WorldTerrainProbe(self)
+        )
+        self._dirty = False
+        self._tick_listeners: list[Callable[[Any, float], Any]] = []
         self.name = normalize_world_name(
             _seed_world_name(self.seed) if name is None else name
         )
@@ -147,6 +207,16 @@ class World:
         return self._actor_manager
 
     @property
+    def entity_manager(self) -> EntityManager:
+        """The composed entity manager (read-only facade)."""
+        return self._entity_manager
+
+    @property
+    def creature_manager(self) -> CreatureManager:
+        """The composed creature manager (read-only facade)."""
+        return self._creature_manager
+
+    @property
     def chunks(self) -> Mapping[tuple[int, int], Chunk]:
         """A read-only view of the composed chunk manager's mapping."""
         return self._chunk_manager.chunks
@@ -162,6 +232,7 @@ class World:
         name: str | None = None,
         world_id: str | None = None,
         generator_id: str | None = None,
+        raspberry_regrow_seconds: float | None = None,
     ) -> "World":
         seed_text = random_seed() if seed is None else normalize_seed(seed)
         world = cls(
@@ -170,7 +241,17 @@ class World:
             name=name,
             world_id=world_id,
             generator_id=generator_id,
+            raspberry_regrow_seconds=raspberry_regrow_seconds,
         )
+        # The spawn chunk is the first "visible" region; its entities and
+        # creatures are materialized immediately so a new world already owns
+        # their authoritative state.  Other chunks stay lazy.
+        with world._lock:
+            spawn_actor = world.actors[0]
+            world._populate_chunk(
+                spawn_actor.x // CHUNK_SIZE,
+                spawn_actor.y // CHUNK_SIZE,
+            )
         world.save()
         return world
 
@@ -181,14 +262,26 @@ class World:
         *,
         seed: str | None = None,
         force_new: bool = False,
+        raspberry_regrow_seconds: float | None = None,
     ) -> "World":
         path = Path(save_path)
         if force_new or not path.exists():
-            return cls.create(seed=seed, save_path=path)
-        return cls.load(path)
+            return cls.create(
+                seed=seed,
+                save_path=path,
+                raspberry_regrow_seconds=raspberry_regrow_seconds,
+            )
+        return cls.load(
+            path, raspberry_regrow_seconds=raspberry_regrow_seconds
+        )
 
     @classmethod
-    def load(cls, save_path: str | Path) -> "World":
+    def load(
+        cls,
+        save_path: str | Path,
+        *,
+        raspberry_regrow_seconds: float | None = None,
+    ) -> "World":
         path = Path(save_path)
         try:
             text = path.read_text(encoding="utf-8")
@@ -258,17 +351,23 @@ class World:
             raise SaveError(f"存档中的角色无效: {error}") from error
 
         updated_at = payload.get("updatedAt")
-        world = cls(
-            seed=seed,
-            save_path=path,
-            name=world_name,
-            world_id=world_id,
-            chunks=chunks,
-            actors=actors,
-            generator_id=generator.id,
-            created_at=created_at,
-            updated_at=updated_at if isinstance(updated_at, str) else None,
-        )
+        try:
+            world = cls(
+                seed=seed,
+                save_path=path,
+                name=world_name,
+                world_id=world_id,
+                chunks=chunks,
+                actors=actors,
+                generator_id=generator.id,
+                created_at=created_at,
+                updated_at=updated_at if isinstance(updated_at, str) else None,
+                entities=payload.get("entities"),
+                creatures=payload.get("creatures"),
+                raspberry_regrow_seconds=raspberry_regrow_seconds,
+            )
+        except (TypeError, ValueError) as error:
+            raise SaveError(f"存档中的实体或生物数据无效: {error}") from error
         return world
 
     # -------------------------------------------------------------- geometry
@@ -302,6 +401,33 @@ class World:
 
     def require_actor(self, actor_id: str) -> Actor:
         return self._actor_manager.require(actor_id)
+
+    @property
+    def entities(self) -> tuple[Entity, ...]:
+        with self._lock:
+            return self._entity_manager.entities
+
+    @property
+    def creatures(self) -> tuple[Creature, ...]:
+        with self._lock:
+            return self._creature_manager.creatures
+
+    def entity(self, entity_id: str) -> Entity | None:
+        with self._lock:
+            return self._entity_manager.get(entity_id)
+
+    def creature(self, creature_id: str) -> Creature | None:
+        with self._lock:
+            return self._creature_manager.get(creature_id)
+
+    @property
+    def raspberry_regrow_seconds(self) -> float:
+        return self._entity_manager.regrow_seconds
+
+    @raspberry_regrow_seconds.setter
+    def raspberry_regrow_seconds(self, value: Any) -> None:
+        with self._lock:
+            self._entity_manager.regrow_seconds = value
 
     @property
     def chunk_count(self) -> int:
@@ -339,23 +465,243 @@ class World:
             return chunk, created
 
     def ensure_rect(self, x0: int, y0: int, width: int, height: int, *, save: bool = True) -> int:
-        """Generate every missing chunk that intersects the given rectangle."""
+        """Generate missing chunks and lazily populate their entities/creatures."""
         with self._lock:
             created = self._chunk_manager.ensure_rect(x0, y0, width, height)
+            populated = self._populate_rect(x0, y0, width, height)
             if created:
                 self._bump_revision(created)
                 self.last_view_generated = created
-                if save:
-                    self.save()
             else:
                 self.last_view_generated = 0
+            if (created or populated) and save:
+                self.save()
             return created
+
+    def _actor_positions(self) -> set[tuple[int, int]]:
+        return {(actor.x, actor.y) for actor in self._actor_manager.actors}
+
+    def _populate_chunk(
+        self,
+        cx: int,
+        cy: int,
+        *,
+        populate_entities: bool = True,
+        populate_creatures: bool = True,
+    ) -> bool:
+        """Lazily materialize one chunk's population; return whether it changed."""
+        with self._lock:
+            chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
+            if created:
+                self._bump_revision(1)
+                self._dirty = True
+            occupied = self._actor_positions()
+            changed = False
+            if populate_entities and self._entity_manager.populate_chunk(chunk, occupied):
+                changed = True
+            if populate_creatures and self._creature_manager.populate_chunk(chunk, occupied):
+                changed = True
+            if changed:
+                self._bump_revision(1)
+                self._dirty = True
+            return changed
+
+    def _populate_rect(self, x0: int, y0: int, width: int, height: int) -> bool:
+        with self._lock:
+            cx0, cy0 = x0 // CHUNK_SIZE, y0 // CHUNK_SIZE
+            cx1, cy1 = (x0 + width - 1) // CHUNK_SIZE, (y0 + height - 1) // CHUNK_SIZE
+            changed = False
+            for cy in range(cy0, cy1 + 1):
+                for cx in range(cx0, cx1 + 1):
+                    if self._populate_chunk(cx, cy):
+                        changed = True
+            return changed
+
+    def _probe_surface(self, x: int, y: int) -> tuple[bool, bool]:
+        """Terrain + tree blocking probe used by actors and ground creatures."""
+        with self._lock:
+            walkable, created = self._chunk_manager.probe_walkable(x, y)
+            if walkable:
+                self._populate_chunk(x // CHUNK_SIZE, y // CHUNK_SIZE)
+                if self._entity_manager.blocking_at(x, y) is not None:
+                    walkable = False
+            return walkable, created
+
+    def _probe_creature_surface(self, x: int, y: int) -> tuple[bool, bool]:
+        """Ground-creature probe: never spawns more creatures while wandering."""
+        with self._lock:
+            walkable, created = self._chunk_manager.probe_walkable(x, y)
+            if walkable:
+                self._populate_chunk(
+                    x // CHUNK_SIZE,
+                    y // CHUNK_SIZE,
+                    populate_creatures=False,
+                )
+                if self._entity_manager.blocking_at(x, y) is not None:
+                    walkable = False
+            return walkable, created
 
     def tile_code(self, x: int, y: int) -> int:
         with self._lock:
             cx, cy = x // CHUNK_SIZE, y // CHUNK_SIZE
             chunk, _ = self._ensure_chunk(cx, cy, save=True)
             return chunk.tile(x % CHUNK_SIZE, y % CHUNK_SIZE)
+
+    # -------------------------------------------------------------- entities / creatures
+
+    def entities_at(self, x: int, y: int) -> tuple[Entity, ...]:
+        """Return entities on one cell, materializing that chunk if needed."""
+        with self._lock:
+            self.ensure_rect(x, y, 1, 1, save=False)
+            return self._entity_manager.entities_at(x, y)
+
+    def blocking_entity_at(self, x: int, y: int) -> Entity | None:
+        """Return a tree blocking one cell, or None (bushes do not block)."""
+        with self._lock:
+            self.ensure_rect(x, y, 1, 1, save=False)
+            return self._entity_manager.blocking_at(x, y)
+
+    def creatures_at(self, x: int, y: int) -> tuple[Creature, ...]:
+        """Return creatures currently standing on one cell."""
+        with self._lock:
+            return self._creature_manager.at(x, y)
+
+    def harvest_for_actor(
+        self,
+        actor_id: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Pick the first mature raspberry bush on the actor's cell or a neighbor.
+
+        The return payload is ``{"item": "raspberry", "count": 1, "source": {...}}``
+        where ``source`` is the updated bush payload, or ``None`` when no mature
+        bush is reachable.  The inventory layer owns what happens to the item.
+        """
+        current = time.time() if now is None else _coerce_timestamp(now)
+        with self._lock:
+            actor = self.require_actor(actor_id)
+            revision_before = self.revision
+            self.ensure_rect(actor.x - 1, actor.y - 1, 3, 3, save=False)
+            harvested = self._entity_manager.harvest_near(
+                actor.x,
+                actor.y,
+                current,
+                self._entity_manager.regrow_seconds,
+            )
+            if harvested is None:
+                if self.revision != revision_before:
+                    self._dirty = True
+                    self.save()
+                return None
+            self._bump_revision(1)
+            self._dirty = True
+            self.save()
+            return {
+                "item": HARVEST_ITEM_ID,
+                "count": 1,
+                "source": harvested.to_dict(),
+            }
+
+    def harvest_entity_at(
+        self,
+        actor_id: str,
+        x: int,
+        y: int,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Pick a mature raspberry bush on one exact cell (interaction wiring).
+
+        The inventory layer's interact loop can call this once per candidate
+        cell; the return shape matches :meth:`harvest_for_actor`, or ``None``
+        when the cell has no mature raspberry bush.  The actor must exist, but
+        the cell is not required to be the actor's own or adjacent cell.
+        """
+        current = time.time() if now is None else _coerce_timestamp(now)
+        with self._lock:
+            self.require_actor(actor_id)
+            revision_before = self.revision
+            self.ensure_rect(x, y, 1, 1, save=False)
+            harvested = self._entity_manager.harvest_at(
+                x,
+                y,
+                current,
+                self._entity_manager.regrow_seconds,
+            )
+            if harvested is None:
+                if self.revision != revision_before:
+                    self._dirty = True
+                    self.save()
+                return None
+            self._bump_revision(1)
+            self._dirty = True
+            self.save()
+            return {
+                "item": HARVEST_ITEM_ID,
+                "count": 1,
+                "source": harvested.to_dict(),
+            }
+
+    # -------------------------------------------------------------- shared simulation
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        with self._lock:
+            return self._dirty
+
+    def add_tick_listener(self, listener: Callable[["World", float], Any]) -> Callable:
+        """Run *listener(world, now)* on every ``tick``.
+
+        A listener returns the number of state changes it made (or a boolean);
+        ``tick`` includes that in its revision bump.  This is the extension
+        point for other periodic server systems such as flower regrowth.
+        """
+        if not callable(listener):
+            raise TypeError("tick listener must be callable")
+        with self._lock:
+            self._tick_listeners.append(listener)
+        return listener
+
+    def remove_tick_listener(self, listener: Callable[["World", float], Any]) -> None:
+        with self._lock:
+            self._tick_listeners.remove(listener)
+
+    def tick(self, now: float | None = None) -> dict[str, Any]:
+        """Advance server-authoritative entities and creatures to wall-clock *now*.
+
+        The tick is explicit and never starts a background thread; the server
+        process owns the shared :class:`WorldSimulation` loop.  Tick changes do
+        not write the save file; the simulation loop saves on its own cadence.
+        """
+        current = time.time() if now is None else _coerce_timestamp(now)
+        with self._lock:
+            revision_before = self.revision
+            regrown = self._entity_manager.regrow(current)
+            outcome = self._creature_manager.advance(
+                current, self._probe_creature_surface
+            )
+            if regrown:
+                self._bump_revision(regrown)
+            if outcome.changed or outcome.generated:
+                self._bump_revision(outcome.changed + outcome.generated)
+            if regrown or outcome.changed or outcome.generated:
+                self._dirty = True
+            listener_changes = 0
+            for listener in tuple(self._tick_listeners):
+                listener_changes += _listener_change_count(listener(self, current))
+            if listener_changes:
+                self._bump_revision(listener_changes)
+                self._dirty = True
+            return {
+                "changed": self.revision != revision_before,
+                "revision": self.revision,
+                "bushesRegrown": regrown,
+                "creaturesChanged": outcome.changed,
+                "creaturesMoved": outcome.moved,
+                "generatedChunks": outcome.generated,
+                "listenerChanges": listener_changes,
+            }
 
     # -------------------------------------------------------------- actor operations
 
@@ -418,7 +764,7 @@ class World:
                     self._bump_revision(outcome.generated)
                 if outcome.moved:
                     self._bump_revision(1)
-                if outcome.moved or outcome.generated:
+                if outcome.moved or outcome.generated or self._dirty:
                     self.save()
                 return {
                     "actorId": outcome.actor.actor_id,
@@ -503,6 +849,8 @@ class World:
             y0 = center.y - view_height // 2
             generated = self.ensure_rect(x0, y0, view_width, view_height)
             tiles, walkable = self._rect_tiles(x0, y0, view_width, view_height)
+            x1 = x0 + view_width - 1
+            y1 = y0 + view_height - 1
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -514,6 +862,14 @@ class World:
                 "selfActorId": center.actor_id,
                 "self": self._actor_payload(center),
                 "actors": self._actors_payload(),
+                "entities": [
+                    entity.to_dict()
+                    for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
+                ],
+                "creatures": [
+                    creature.to_dict()
+                    for creature in self._creature_manager.in_rect(x0, y0, x1, y1)
+                ],
                 "view": {
                     "x0": x0,
                     "y0": y0,
@@ -545,6 +901,8 @@ class World:
         with self._lock:
             center = self.actor(center_actor_id)
             area = None
+            entities_payload: list[dict[str, Any]] = []
+            creatures_payload: list[dict[str, Any]] = []
             if center is not None:
                 width = radius * 2 + 1
                 x0 = center.x - radius
@@ -559,6 +917,16 @@ class World:
                     "tiles": tiles,
                     "walkable": walkable,
                 }
+                x1 = x0 + width - 1
+                y1 = y0 + width - 1
+                entities_payload = [
+                    entity.to_dict()
+                    for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
+                ]
+                creatures_payload = [
+                    creature.to_dict()
+                    for creature in self._creature_manager.in_rect(x0, y0, x1, y1)
+                ]
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -569,6 +937,8 @@ class World:
                 "selfActorId": center.actor_id if center is not None else None,
                 "self": self._actor_payload(center) if center is not None else None,
                 "actors": self._actors_payload(),
+                "entities": entities_payload,
+                "creatures": creatures_payload,
                 "radius": radius,
                 "area": area,
             }
@@ -586,6 +956,8 @@ class World:
                 "seed": self.seed,
                 "chunkSize": CHUNK_SIZE,
                 "actors": [actor.to_dict() for actor in self._actor_manager.actors],
+                "entities": self._entity_manager.to_payload(),
+                "creatures": self._creature_manager.to_payload(),
                 "chunks": self._chunk_manager.save_payload(),
                 "createdAt": self.created_at,
                 "updatedAt": self.updated_at,
@@ -606,6 +978,7 @@ class World:
                 try:
                     os.replace(temp_path, self.save_path)
                     self.last_saved_at = time.time()
+                    self._dirty = False
                     return
                 except PermissionError as error:
                     last_error = error

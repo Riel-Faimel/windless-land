@@ -210,6 +210,10 @@ class RemoteWorld:
         self.self_actor: SimpleNamespace | None = None
         self.actors: tuple[SimpleNamespace, ...] = ()
         self.actor_count = 0
+        self.entities: tuple[SimpleNamespace, ...] = ()
+        self.entity_count = 0
+        self.creatures: tuple[SimpleNamespace, ...] = ()
+        self.creature_count = 0
         self.x = 0
         self.y = 0
         self.steps = 0
@@ -301,6 +305,61 @@ class RemoteWorld:
             self.actors = tuple(parsed)
             self.actor_count = len(parsed)
             self._speech = speech
+
+            raw_entities = state.get("entities", [])
+            if not isinstance(raw_entities, list):
+                raise TypeError("entities must be a list")
+            parsed_entities: list[SimpleNamespace] = []
+            for item in raw_entities:
+                if not isinstance(item, dict):
+                    raise TypeError("entity must be an object")
+                raw_mature = item.get("mature", True)
+                if not isinstance(raw_mature, bool):
+                    raise TypeError("entity mature must be a boolean")
+                raw_regrow = item.get("regrowAt")
+                if raw_regrow is not None and (
+                    isinstance(raw_regrow, bool)
+                    or not isinstance(raw_regrow, (int, float))
+                ):
+                    raise TypeError("entity regrowAt must be a number or null")
+                parsed_entities.append(
+                    SimpleNamespace(
+                        entity_id=str(item["id"]),
+                        kind=str(item["kind"]),
+                        x=int(item["x"]),
+                        y=int(item["y"]),
+                        variant=int(item.get("variant", 0)),
+                        mature=raw_mature,
+                        regrow_at=(
+                            None if raw_regrow is None else float(raw_regrow)
+                        ),
+                    )
+                )
+            self.entities = tuple(parsed_entities)
+            self.entity_count = len(parsed_entities)
+
+            raw_creatures = state.get("creatures", [])
+            if not isinstance(raw_creatures, list):
+                raise TypeError("creatures must be a list")
+            parsed_creatures: list[SimpleNamespace] = []
+            for item in raw_creatures:
+                if not isinstance(item, dict):
+                    raise TypeError("creature must be an object")
+                parsed_creatures.append(
+                    SimpleNamespace(
+                        creature_id=str(item["id"]),
+                        kind=str(item["kind"]),
+                        x=int(item["x"]),
+                        y=int(item["y"]),
+                        variant=int(item.get("variant", 0)),
+                        facing=str(item.get("facing", "south")),
+                        next_move_at=float(item.get("nextMoveAt", 0.0)),
+                        sequence=int(item.get("sequence", 0)),
+                    )
+                )
+            self.creatures = tuple(parsed_creatures)
+            self.creature_count = len(parsed_creatures)
+
             self.self_actor = SimpleNamespace(
                 actor_id=self_id,
                 kind=str(self_actor["kind"]),
