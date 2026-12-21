@@ -241,12 +241,71 @@ FOX_SPECIES = _SpeciesModule(
     ),
 )
 
+# P3 static entity species.  These are declarations only: they have no
+# ForageTraits/PopulationTraits and are not consumers, so the P4b default
+# scale pools and animal food webs remain unchanged.
+TREE_SPECIES = _SpeciesModule(
+    SpeciesSpec(
+        key="tree",
+        name="Tree",
+        role=ROLE_PRODUCER,
+        representation=REPRESENTATION_ENTITY,
+        habitat=HabitatRule(terrains=("grass",)),
+        mass=500.0,
+        behavior="sessile_producer",
+        render_key="tree",
+    )
+)
+
+RASPBERRY_BUSH_SPECIES = _SpeciesModule(
+    SpeciesSpec(
+        key="raspberry_bush",
+        name="Raspberry bush",
+        role=ROLE_PRODUCER,
+        representation=REPRESENTATION_ENTITY,
+        habitat=HabitatRule(terrains=("grass", "wetland")),
+        mass=1.0,
+        behavior="sessile_producer",
+        render_key="raspberry_bush",
+    )
+)
+
+ROCK_SPECIES = _SpeciesModule(
+    SpeciesSpec(
+        key="rock",
+        name="Rock",
+        role=ROLE_STRUCTURE,
+        representation=REPRESENTATION_ENTITY,
+        habitat=HabitatRule(terrains=("grass", "wetland")),
+        mass=1000.0,
+        behavior="structure",
+        render_key="rock",
+    )
+)
+
+STUMP_SPECIES = _SpeciesModule(
+    SpeciesSpec(
+        key="stump",
+        name="Stump",
+        role=ROLE_STRUCTURE,
+        representation=REPRESENTATION_ENTITY,
+        habitat=HabitatRule(terrains=("grass", "wetland")),
+        mass=50.0,
+        behavior="structure",
+        render_key="stump",
+    )
+)
+
 DEFAULT_SPECIES_MODULES = (
     GRASS_SPECIES,
     SEED_INSECT_SPECIES,
     RABBIT_SPECIES,
     BIRD_SPECIES,
     FOX_SPECIES,
+    TREE_SPECIES,
+    RASPBERRY_BUSH_SPECIES,
+    ROCK_SPECIES,
+    STUMP_SPECIES,
 )
 
 DEFAULT_ECOLOGY_REGISTRY = EcologyRegistry(
@@ -286,6 +345,10 @@ __all__ = [
     "RABBIT_DAILY_DEMAND_GEU",
     "RABBIT_EFFICIENCY",
     "RABBIT_TURNOVER_RATE",
+    "RASPBERRY_BUSH_SPECIES",
+    "ROCK_SPECIES",
+    "STUMP_SPECIES",
+    "TREE_SPECIES",
     "default_ecology_registry",
     "species_traits",
 ]

@@ -181,7 +181,9 @@ class EntityGenerationTests(_TempDirTestCase):
         )
 
         entity_kinds = {entity["kind"] for entity in first_view["entities"]}
-        self.assertEqual(entity_kinds, {"tree", "raspberry_bush"})
+        self.assertEqual(
+            entity_kinds, {"tree", "raspberry_bush", "rock", "stump"}
+        )
         creatures = _creature_payloads(first)
         self.assertTrue(creatures)
         creature_kinds = {creature["kind"] for creature in creatures}
@@ -218,15 +220,12 @@ class EntityGenerationTests(_TempDirTestCase):
         state = world.view_snapshot(world.actors[0].actor_id, 31, 17)
         occupied = {(actor.x, actor.y) for actor in world.actors}
         registry = world.chunk_manager.registry
-        allowed_terrain = {
-            "tree": {"grass"},
-            "raspberry_bush": {"grass", "wetland"},
-        }
         for entity in state["entities"]:
             cell = (entity["x"], entity["y"])
             self.assertNotIn(cell, occupied)
             module, _variant = registry.decode(world.chunk_manager.tile_code(*cell))
-            self.assertIn(module.spec.key, allowed_terrain[entity["kind"]])
+            spec = world.entity_registry.get_spec(entity["kind"])
+            self.assertIn(module.spec.key, spec.terrains)
         for creature in world.creatures:
             self.assertNotIn((creature.x, creature.y), occupied)
 
