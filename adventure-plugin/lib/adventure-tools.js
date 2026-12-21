@@ -432,7 +432,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_get_state',
-    description: `Read your actor and all other actors in the current Adventure world: positions, distances, and a local map. Call adventure_join first if you are not bound. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes, id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
+    description: `Read your actor and all other actors in the current Adventure world: positions, distances, and a local map. Call adventure_join first if you are not bound. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
     parameters: {
       type: 'object',
       properties: {},
