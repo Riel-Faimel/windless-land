@@ -33,11 +33,12 @@
 
 ## 世界实体与生物
 
-世界里有服务端权威的静态实体 **树（`tree`）** 和 **树莓丛（`raspberry_bush`）**，以及由区域生态（local 256×256 / macro 1024×1024）决定的生物 **兔子（`rabbit`）**、**鸟（`bird`）** 和 **狐狸（`fox`）**。静态实体由世界种子经 `SeedTree` 按区块惰性生成；生物由 `SeedTree` + 区域坐标确定性初始化，使用稳定的实体/生物 ID，同一 seed 的结果可复现。新世界会立即生成出生区块的静态实体，生物区域在 view/observe 登记兴趣时按需生成。
+世界里有服务端权威的静态实体 **树（`tree`）**、**树莓丛（`raspberry_bush`）**、**碎石（`rock`）** 和 **木桩（`stump`）**，以及由区域生态（local 256×256 / macro 1024×1024）决定的生物 **兔子（`rabbit`）**、**鸟（`bird`）** 和 **狐狸（`fox`）**。静态实体由世界种子经 `SeedTree` 按区块惰性生成；生物由 `SeedTree` + 区域坐标确定性初始化，使用稳定的实体/生物 ID，同一 seed 的结果可复现。新世界会立即生成出生区块的静态实体，生物区域在 view/observe 登记兴趣时按需生成。
 
-- 树阻挡角色移动且不可采集；树莓丛可以穿过，只有成熟（`mature: true`）的树莓丛可以采集。
-- 树莓丛被采集后变为摘净状态并记录墙钟再生时间 `regrowAt`，默认 **60 秒**后由 `World.tick(now)` 恢复成熟；再生秒数可通过 `RASPBERRY_REGROW_SECONDS` 或 `World(raspberry_regrow_seconds=...)` / `World.raspberry_regrow_seconds` 配置。
-- 采集的实体入口是 `World.harvest_for_actor(actor_id, now=None)`（从角色当前格起按顺序找）和逐格的 `World.harvest_entity_at(actor_id, x, y, now=None)`；两者都会在摘取前检查角色物品栏是否能容纳树莓，返回 `{"item": "raspberry", "count": 1, "source": {...}}` 或 `None`。`source` 是采摘后的树莓丛 payload。按 E 的 `interact` 命令逐格调用树莓 hook，并在命令结果里把来源整理为 `{"kind": "entity", "type": "raspberry_bush", ...}`，同时把树莓放进角色物品栏。
+- 静态实体由 `EntitySpec` 模块声明驱动（地形、密度、变体数、阻挡、可采集、再生、生态角色）；`EntityRegistry` 校验唯一 key、变体数、地形、标记一致性及关联 `EcologyRegistry` 中的同 key 角色（默认 `DEFAULT_ENTITY_REGISTRY`）。默认模块：`tree`（4 变体，密度 0.012，仅 grass，阻挡、不可采）、`raspberry_bush`（3 变体，密度 0.010，grass/wetland，可走、成熟可采、60 秒再生）、`rock`（4 变体，密度 0.008，grass/wetland，阻挡、不可采）、`stump`（3 变体，密度 0.005，grass/wetland，阻挡、不可采）。可用 `World(entity_registry=...)` / `EntityManager(registry=...)` 注入自定义模块；`World.entity_registry` 只读访问。
+- 树、碎石、木桩阻挡角色移动且不可采集；树莓丛可以穿过，只有成熟（`mature: true`）的树莓丛可以采集。`rock`/`stump` 已进入服务端实体、阻挡和 view/observe payload；当前桌面 UI 尚未绘制它们，留作后续 UI 任务。
+- 树莓丛被采集后变为摘净状态并记录墙钟再生时间 `regrowAt`，默认 **60 秒**后由 `World.tick(now)` 恢复成熟；再生秒数可通过 `RASPBERRY_REGROW_SECONDS` 或 `World(raspberry_regrow_seconds=...)` / `World.raspberry_regrow_seconds` 配置。采集/再生由实体 spec 的 `harvestable`/`regrows`/`regrowth_seconds` 分派，不按 kind 写分支。
+- 采集的实体入口是 `World.harvest_for_actor(actor_id, now=None)`（从角色当前格起按顺序找）和逐格的 `World.harvest_entity_at(actor_id, x, y, now=None)`；两者都会在摘取前检查角色物品栏是否能容纳树莓，返回 `{"item": "raspberry", "count": 1, "source": {...}}` 或 `None`。`source` 是采摘后的实体 payload。按 E 的 `interact` 命令逐格调用实体 hook，并在命令结果里把来源整理为 `{"kind": "entity", "type": "raspberry_bush", ...}`，同时把树莓放进角色物品栏。
 - 生物属于区域种群：P2 默认校准下，资源足够的 local 区域约承载 **4–10 只兔、1–3 对鸟**，macro 区域 **0–1 只狐**；资源不足（如全海区）时种群为 0。**不再按区块随机刷 0–2 只生物**。草和种子/昆虫 forage 区域场有有限 `G_max`、P0 版 logistic 再生和消耗接口；P2 暂不实现 P5 的个体能量/繁殖/遗传。P4b 在**新区域创建时**用区域 RNG 和近似 `RegionHabitat` 调用 `sample_food_web`，区域实际保存的 `FoodWeb` 决定哪些 producer 建 forage 场、哪些 consumer 有人口/个体；后续激活、tick 和存档重载不重抽。默认尺度物种池为：local 的 `grass/seeds_insects/rabbit/bird`，macro 的 `grass/rabbit/fox`（由 `PopulationTraits.region_scale / forage_species / prey_species` 与食物声明闭包得到，不写死物种 key）。
 - 兔/狐在陆地代理格上跳行/巡游，鸟可飞越任意地形；旧游荡仅作为 P5 之前的移动代理，基于区域人口而不是每区块刷新。生物不阻挡角色；地面代理不会在 tick 中生成新区块（已生成区块使用真实地形/树检查，未生成区块使用纯高程陆地代理）。
 - `World.tick(now)` 是唯一的周期模拟入口，但只推进**活跃 local 区域**：view/observe 请求矩形登记兴趣，多个请求取并集，TTL 默认 **60 秒**（可配置），默认最多 **16 个**活跃 local 区域（可配置），超出按最近兴趣确定性淘汰；非活跃区冻结。活跃区推进 forage 再生、区域内的生物个体、树莓再生、花丛再生（通过已注册的 tick 监听器）和其他监听器。真实服务端进程运行一个 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程，单元测试可以完全显式地 tick。核心 tick 变化由模拟线程按间隔保存；树莓/花丛恢复沿用各自已有的立即保存路径。
@@ -94,7 +95,9 @@
     "populatedChunks": ["0,0"],
     "list": [
       {"id": "tree:0:0:0", "kind": "tree", "x": 3, "y": 4, "variant": 0},
-      {"id": "raspberry_bush:0:0:0", "kind": "raspberry_bush", "x": 5, "y": 6, "variant": 1, "mature": false, "regrowAt": 1760000000.0}
+      {"id": "raspberry_bush:0:0:0", "kind": "raspberry_bush", "x": 5, "y": 6, "variant": 1, "mature": false, "regrowAt": 1760000000.0},
+      {"id": "rock:0:0:0", "kind": "rock", "x": 7, "y": 4, "variant": 2},
+      {"id": "stump:0:0:0", "kind": "stump", "x": 2, "y": 9, "variant": 1}
     ]
   },
   "ecology": {
@@ -145,7 +148,7 @@
 }
 ```
 
-`entities`、`ecology`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体；`ecology` 带 `version`（P4b 当前写 2；仍可读 P2 version 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、区域 `foodWeb`（`FoodWeb.to_payload()`，创建时抽样，重载不重抽）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。P2 v1 区域没有保存 web，按 **legacy 区域原样保留、不补采样也不重抽**：forage/populations/agents 不丢失，之后保存的 version 2 也可以继续缺少 `foodWeb`。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体或生态数据无效会报 `SaveError`。
+`entities`、`ecology`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体。**旧存档中已经 populated 的区块保持其原实体列表为权威，不补放 P3 的 rock/stump**；新生成的区块才按 P3 四类模块放置（缺少 `entities` 的旧存档仍全量按需生成，和全新世界一致）。`ecology` 带 `version`（P4b 当前写 2；仍可读 P2 version 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、区域 `foodWeb`（`FoodWeb.to_payload()`，创建时抽样，重载不重抽）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。P2 v1 区域没有保存 web，按 **legacy 区域原样保留、不补采样也不重抽**：forage/populations/agents 不丢失，之后保存的 version 2 也可以继续缺少 `foodWeb`。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体或生态数据无效会报 `SaveError`。
 
 运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 

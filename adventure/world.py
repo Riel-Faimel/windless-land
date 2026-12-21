@@ -37,6 +37,7 @@ from .entities import (
     HARVEST_ITEM_ID,
     Entity,
     EntityManager,
+    EntityRegistry,
 )
 from .errors import SaveError, WorldError
 from .inventory import (
@@ -174,6 +175,7 @@ class World:
         flower_regrowth: Mapping[tuple[int, int], float] | None = None,
         flower_regrowth_seconds: float | None = None,
         entities: Mapping[str, Any] | None = None,
+        entity_registry: EntityRegistry | None = None,
         creatures: Mapping[str, Any] | None = None,
         ecology: Mapping[str, Any] | None = None,
         ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
@@ -208,6 +210,7 @@ class World:
             self._chunk_manager,
             state=entities,
             regrow_seconds=raspberry_regrow_seconds,
+            registry=entity_registry,
         )
         # ``creatures`` is the legacy top-level save key.  P2 ignores it on
         # purpose; old animal counts are replaced by regional ecology state.
@@ -308,6 +311,11 @@ class World:
         return self._entity_manager
 
     @property
+    def entity_registry(self) -> EntityRegistry:
+        """The entity module registry used for placement and dispatch."""
+        return self._entity_manager.registry
+
+    @property
     def creature_manager(self) -> EcologyManager:
         """Compatibility facade: region ecology now owns individual creatures."""
         return self._ecology
@@ -336,6 +344,7 @@ class World:
         ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
         ecology_clock: Callable[[], float] | None = None,
         ecology_registry: EcologyRegistry | None = None,
+        entity_registry: EntityRegistry | None = None,
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
@@ -350,6 +359,7 @@ class World:
             ecology_config=ecology_config,
             ecology_clock=ecology_clock,
             ecology_registry=ecology_registry,
+            entity_registry=entity_registry,
             interest_ttl_seconds=interest_ttl_seconds,
             max_active_local_regions=max_active_local_regions,
             raspberry_regrow_seconds=raspberry_regrow_seconds,
@@ -376,6 +386,7 @@ class World:
         ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
         ecology_clock: Callable[[], float] | None = None,
         ecology_registry: EcologyRegistry | None = None,
+        entity_registry: EntityRegistry | None = None,
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
@@ -388,6 +399,7 @@ class World:
                 ecology_config=ecology_config,
                 ecology_clock=ecology_clock,
                 ecology_registry=ecology_registry,
+                entity_registry=entity_registry,
                 interest_ttl_seconds=interest_ttl_seconds,
                 max_active_local_regions=max_active_local_regions,
                 raspberry_regrow_seconds=raspberry_regrow_seconds,
@@ -397,6 +409,7 @@ class World:
             ecology_config=ecology_config,
             ecology_clock=ecology_clock,
             ecology_registry=ecology_registry,
+            entity_registry=entity_registry,
             interest_ttl_seconds=interest_ttl_seconds,
             max_active_local_regions=max_active_local_regions,
             raspberry_regrow_seconds=raspberry_regrow_seconds,
@@ -410,6 +423,7 @@ class World:
         ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
         ecology_clock: Callable[[], float] | None = None,
         ecology_registry: EcologyRegistry | None = None,
+        entity_registry: EntityRegistry | None = None,
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
@@ -525,6 +539,7 @@ class World:
                 inventories=inventories,
                 flower_regrowth=flower_regrowth,
                 entities=payload.get("entities"),
+                entity_registry=entity_registry,
                 ecology=payload.get("ecology"),
                 ecology_config=ecology_config,
                 ecology_clock=ecology_clock,
@@ -873,8 +888,12 @@ class World:
         if not isinstance(source, Mapping):
             raise ValueError("harvest_entity_at source must be an object")
         normalized_source = dict(source)
-        if normalized_source.get("kind") in {"raspberry_bush", "tree"}:
-            normalized_source["type"] = normalized_source["kind"]
+        source_kind = normalized_source.get("kind")
+        if (
+            isinstance(source_kind, str)
+            and source_kind in self._entity_manager.registry
+        ):
+            normalized_source["type"] = source_kind
             normalized_source["kind"] = "entity"
         else:
             normalized_source.setdefault("kind", "entity")
@@ -968,7 +987,7 @@ class World:
             return self._entity_manager.entities_at(x, y)
 
     def blocking_entity_at(self, x: int, y: int) -> Entity | None:
-        """Return a tree blocking one cell, or None (bushes do not block)."""
+        """Return a blocking entity on one cell, or None."""
         with self._lock:
             self.ensure_rect(x, y, 1, 1, save=False)
             return self._entity_manager.blocking_at(x, y)
@@ -984,12 +1003,12 @@ class World:
         *,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Pick the first mature raspberry bush on the actor's cell or a neighbor.
+        """Pick the first mature harvestable entity on the actor's cell or a neighbor.
 
         The return payload is ``{"item": "raspberry", "count": 1, "source": {...}}``
-        where ``source`` is the updated bush payload, or ``None`` when no mature
-        bush is reachable or the actor's inventory cannot store a raspberry.
-        The inventory layer owns adding the returned item.
+        where ``source`` is the updated entity payload, or ``None`` when no
+        mature harvestable entity is reachable or the actor's inventory cannot
+        store its item.  The inventory layer owns adding the returned item.
         """
         current = time.time() if now is None else _coerce_timestamp(now)
         with self._lock:
@@ -1002,7 +1021,6 @@ class World:
                 actor.x,
                 actor.y,
                 current,
-                self._entity_manager.regrow_seconds,
             )
             if harvested is None:
                 if self.revision != revision_before:
@@ -1013,7 +1031,7 @@ class World:
             self._dirty = True
             self.save()
             return {
-                "item": HARVEST_ITEM_ID,
+                "item": harvested.spec.harvest_item or HARVEST_ITEM_ID,
                 "count": 1,
                 "source": harvested.to_dict(),
             }
@@ -1026,12 +1044,12 @@ class World:
         *,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Pick a mature raspberry bush on one exact cell (interaction wiring).
+        """Pick a mature harvestable entity on one exact cell (interaction wiring).
 
         The inventory layer's interact loop can call this once per candidate
         cell; the return shape matches :meth:`harvest_for_actor`, or ``None``
-        when the cell has no mature raspberry bush.  The actor must exist, but
-        the cell is not required to be the actor's own or adjacent cell.
+        when the cell has no mature harvestable entity.  The actor must exist,
+        but the cell is not required to be the actor's own or adjacent cell.
         """
         current = time.time() if now is None else _coerce_timestamp(now)
         with self._lock:
@@ -1044,7 +1062,6 @@ class World:
                 x,
                 y,
                 current,
-                self._entity_manager.regrow_seconds,
             )
             if harvested is None:
                 if self.revision != revision_before:
@@ -1055,7 +1072,7 @@ class World:
             self._dirty = True
             self.save()
             return {
-                "item": HARVEST_ITEM_ID,
+                "item": harvested.spec.harvest_item or HARVEST_ITEM_ID,
                 "count": 1,
                 "source": harvested.to_dict(),
             }
