@@ -11,13 +11,14 @@
 ```text
 SeedTree -> PlateField -> ElevationField -> ClimateField
                                         \-> HydrologyField
+SeedTree -> LatitudeLayout ----------------> ClimateField
 ```
 
 规则如下：
 
 - `SeedTree` 由世界种子和 generator ID 构造。generator ID 参与根键，因此同一种子在不同 generator 下会得到不同的世界。
-- **空间根熵唯一归属 `PlateField`。** 在字段图中，`SeedTree` 只传给 `PlateField`；板块位置、板块属性、板块 ID 和板块对 ID 都由它派生。`ElevationField` 不接收 `SeedTree`，它的内部细节噪声和边界细节噪声分别使用 `PlateSample.plate_key` 与 `boundary_key` 派生的键，而不是世界根。
-- `ClimateField` 只接收高程场，`HydrologyField` 只接收高程场以及可选的 source/retention 回调。二者都不接收种子，也不使用独立噪声。
+- **空间根熵唯一归属 `PlateField`。** 在字段图中，`SeedTree` 只传给 `PlateField` 来派生板块位置、板块属性、板块 ID 和板块对 ID；`ElevationField` 不接收 `SeedTree`，它的内部细节噪声和边界细节噪声分别使用 `PlateSample.plate_key` 与 `boundary_key` 派生的键，而不是世界根。
+- `WorldModel` 另外从同一个 `SeedTree` 派生一次 `LatitudeLayout`：五个纬度带的宽度和赤道位置是世界级配置，不是空间场、没有逐样本随机。`ClimateField` 接收高程场和这个预计算的布局；`HydrologyField` 接收高程场以及可选的 source/retention 回调。气候和水文都不直接接收种子，也不使用独立噪声。
 - 逐格仲裁的 pair draw 和模块的视觉变体仍使用同一个根种子派生出的确定性 hash（`SeedTree.derive` / `GenerationContext.rand`）。它们用于选择与外观，不构成新的空间场，也没有另一套世界随机源。
 - 每层都是**因果的**：上游决定下游，下游不反向影响上游。高程细节、气候和 D8 汇流都只读上游的纯函数结果，不读取已经生成的区块，也不依赖区块生成顺序。
 - 地图是无限的。板块场按整数格坐标懒惰求值，没有全局板块表；任意坐标都可以直接采样。区块、D8 瓦片和各种采样缓存都是有界的纯 memoisation，逐出后重算结果不变。
@@ -29,7 +30,7 @@ SeedTree -> PlateField -> ElevationField -> ClimateField
 | 目录 | 内容 |
 |---|---|
 | `root/` | 根熵派生和板块场：`SeedTree`、`PlateField`、板块样本、板块属性与边界类型。板块场是无限抖动 Voronoi 场。 |
-| `fields/` | 纯字段：`ElevationField`（高程和坡度）、`ClimateField`（温度、湿度、风、有效水分和 retention）、`HydrologyField`（固定瓦片 D8 汇流）、`WorldModel` 与 `FieldSample`。 |
+| `fields/` | 纯字段：`ElevationField`（高程和坡度）、`LatitudeLayout`/`LatitudeBand`（种子派生的五带纬度布局）、`ClimateField`（温度、湿度、风、有效水分和 retention）、`HydrologyField`（固定瓦片 D8 汇流）、`WorldModel` 与 `FieldSample`。 |
 | `modules/` | 地形模块协议和声明：`TerrainSpec`、`FieldBand`、`TerrainModule`，六种地形，以及四个水系统地形共享的 `WaterSystemTerrain` 基类。 |
 | `selection/` | 逐格候选与裁决：字段生境带成员、区块/邻格支持、相合性矩阵、成对共享/排他仲裁，以及 `ChunkGenerator`。 |
 | `core/` | 区块存储与生成基础设施：`Chunk` 与 tile 编码、生成上下文和 hash/噪声原语、地形注册表、generator 注册、`ChunkManager`（懒惰生成、可走性、出生点）。 |
@@ -87,7 +88,9 @@ SeedTree -> PlateField -> ElevationField -> ClimateField
 
 ### 气候：温度、湿度、风
 
-- **温度**：只依赖 `y` 的纬度，赤道在 `y = 0`，南北对称。`|y| <= 1024` 是热带，温度为 1；`1024 < |y| < 3072` 线性降到 0.05；`|y| >= 3072` 保持 0.05。海平面以上再按饱和递减 `0.65 * elevation / (elevation + 1)` 降温，最终限制在 `0..1`。没有经度项或环绕。
+- **温度**：只依赖 `y` 和世界级 `LatitudeLayout`，没有经度项或环绕。从赤道向南北两侧对称分为五带，顺序为热带 → 温带 → 寒带 → 极地 → 遥远之地；前四带宽度独立地在基准 `1024 × 16 = 16384` 格附近按 `±2%` 随机，每带一个独立 draw，遥远之地无限延伸。赤道 `c` 是热带带中心，在世界 y 上均匀取 `[0, 5 × 热带带宽)`；`y = 0` 不再是特殊点，可以落在任一带。海平面平台温度集中定义在 `latitude.py` 的 `PLATEAU_TEMPERATURES`，目前为暂定 v1 值，后续校准只需改这一处常量。相邻带的边界两侧做 smoothstep 过渡：半宽 = `TRANSITION_FRACTION × min(相邻两带宽度)`（极地/遥远之地边界取极地宽度）；`TRANSITION_FRACTION` 默认 0.15（建议可用 0.12–0.18，是游戏可读性参数而非观测常数），带内约保留 70% 平台，校验限制为不超过 0.25 以避免过渡重叠。海平面以上再按饱和递减 `0.65 * elevation / (elevation + 1)` 降温，最终限制在 `0..1`。
+- `LatitudeLayout` 由 `SeedTree` 的 generator-aware 根键经四个独立宽度标签和中心标签一次性派生；`WorldModel.latitude_layout` 与 `ClimateField.latitude_layout` 持有同一不可变对象，采样时只做 O(1) 算术，不重新随机。`LatitudeBand` 提供 band key、中文显示名、平台温度和宽度，`band_at(y)` / `band_key_at(y)` / `temperature_at(y)` / `north_boundaries` / `south_boundaries` / `boundary_distances` 可查询带与边界。band key 是稳定的 `tropical`、`temperate`、`cold`、`polar`、`remote_lands`。
+- **terrain-v2 兼容边界**：本次直接在 `terrain-v2` 上更新温度规则，不新增 `terrain-v3`，`SAVE_FORMAT` 和区块编码不变。已经生成的区块保留原 tile，不因本改动重算；旧世界之后新生成的区块使用新温度。当前六种地形模块的生境带不直接读取 `temperature`，但 `HydrologyField` 的 source 使用温度，因此新生成区域的 flow/河网可能与旧代码重新生成同一区块的结果不同。
 - **风**：风沿大范围高程梯度由低处吹向高处。梯度用半径 512 格的中央差分，在 64 格世界对齐格点上预计算并插值；方向为单位向量。坡度降低风速（`slope = 1` 时保留 `1 - 0.75`）但不改变方向；梯度为零时风为 `(0, 0)`。风已进入 `FieldSample`，当前六种地形的生境带没有使用风。
 - **湿度**：海洋格（`elevation < 0`）湿度为 1。陆地从采样点逆风回溯寻找海洋，每步 24 格，最多 64 步（共 1536 格）；每移动一格损失 `0.00035`，逆风回退时若相当于向前爬升则每单位爬升额外损失 `0.60`。回溯到达海洋时按累计损失返回，超出范围或遇到零风时用 `0.05` 的干燥回退值。湿度在 8 格世界对齐格点上计算，再双线性插值。
 
@@ -212,7 +215,7 @@ python -m unittest discover -s adventure/tests -v
 .\scripts\test-adventure.ps1
 ```
 
-地形测试覆盖：板块场的确定性、无限坐标、边界邻居和边界类型、熵所有权；高程的板块内部/边界连续性和噪声键；气候的温度、风、湿度、source/retention 以及无区块依赖；D8 的洼地填平、汇流相加、source 不再平方、retention、瓦片交叉淡化、缓存、海平面以下输出为零且不调用 source；模块契约、生境、相合性和变体；逐格 claim、支持采样和仲裁顺序无关；显示元数据与迁移工具。
+地形测试覆盖：纬度布局的种子确定性、带宽范围与独立性、赤道范围和南北对称、五带顺序、无限遥远之地与 `y=0` 不特殊；板块场的确定性、无限坐标、边界邻居和边界类型、熵所有权；高程的板块内部/边界连续性和噪声键；气候的五带平台/连续边界/对称性、高程递减、风、湿度、source/retention 以及无区块依赖；D8 的洼地填平、汇流相加、source 不再平方、retention、瓦片交叉淡化、缓存、海平面以下输出为零且不调用 source；模块契约、生境、相合性和变体；逐格 claim、支持采样和仲裁顺序无关；显示元数据与迁移工具。
 
 ## 已知限制
 
@@ -224,7 +227,7 @@ python -m unittest discover -s adventure/tests -v
 - **priority-flood 会填平封闭洼地。** 封闭盆地湖泊/湿地可能在汇流场中消失；当前没有保存原始洼地掩膜。
 - **高程是静态父场。** 河网是在已有地形上路由出来的，没有 stream-power 侵蚀或长期地貌反馈；不能说这些河谷是长期侵蚀形成的。
 - **source 不是校准过的径流。** `H**2 - 0.30*T` 是有效水分的代理，只保证“更湿产流更多、更暖产流更少、极干为零”的方向性；flow 的归一化参考值、三档阈值和 `great_river` 的范围是按目标密度校准的游戏参数，不是物理常数。改动 source、retention 或归一化参数后，河网密度会整体漂移。
-- **气候也是简化模型。** 温度只有纬度和高程递减，湿度只有逆风回溯和雨影近似，风是大范围高程梯度；没有季节、土壤、地下水或降水显式场。湿地生境是“低地 + 缓坡 + 高湿 + 中低 flow”的游戏化组合，不等于真实湿地分类；TWI、原始洼地掩膜和河道邻近性尚未实现。
+- **气候也是简化模型。** 温度是种子派生的五带台阶（边界 smoothstep 过渡）加高程递减，湿度只有逆风回溯和雨影近似，风是大范围高程梯度；没有季节、土壤、地下水或降水显式场。湿地生境是“低地 + 缓坡 + 高湿 + 中低 flow”的游戏化组合，不等于真实湿地分类；TWI、原始洼地掩膜和河道邻近性尚未实现。
 - **河宽是离散档位。** 当前用小溪/河流/江的 flow 阈值分档，不按原始流量做连续水力几何河宽；`LITERATURE.md` §7 给出了 `w ∝ Q^0.5` 的建议，但当前没有实现连续宽度。
 
 ## 显示与涉水

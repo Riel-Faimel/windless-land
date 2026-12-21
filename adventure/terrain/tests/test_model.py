@@ -7,10 +7,33 @@ import unittest
 from adventure.seeds import seed_value
 from adventure.terrain.fields import make_world_model
 from adventure.terrain.fields.hydrology import HydrologyField
+from adventure.terrain.fields.latitude import LatitudeLayout
 from adventure.terrain.fields.sample import FIELD_NAMES
+from adventure.terrain.root.derive import SeedTree
 
 
 class WorldModelIntegrationTests(unittest.TestCase):
+    def test_latitude_layout_is_derived_once_and_shared_with_climate(self) -> None:
+        seed_int = seed_value("latitude-wiring")
+        model = make_world_model(seed_int, "terrain-v2")
+        expected = LatitudeLayout.from_seed_tree(
+            SeedTree(seed_int, "terrain-v2")
+        )
+        self.assertEqual(model.latitude_layout, expected)
+        self.assertIs(model.latitude, model.latitude_layout)
+        self.assertIs(model.climate.latitude_layout, model.latitude_layout)
+        for x, y in ((-700.0, 200.0), (0.0, 0.0), (123.0, 100_000.0)):
+            with self.subTest(x=x, y=y):
+                self.assertEqual(
+                    model.climate.temperature(x, y),
+                    model.climate.sample(x, y).temperature,
+                )
+
+        other = make_world_model(seed_int, "terrain-v2")
+        self.assertEqual(model.latitude_layout, other.latitude_layout)
+        different = make_world_model(seed_value("latitude-wiring-other"), "terrain-v2")
+        self.assertNotEqual(model.latitude_layout, different.latitude_layout)
+
     def test_sample_is_the_composition_of_its_field_layers(self) -> None:
         model = make_world_model(seed_value("performance"), "terrain-v2")
         # A land point inside the hydrology tile around (-704, 192).  Sampling
