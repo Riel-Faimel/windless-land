@@ -60,11 +60,13 @@ class WorldGenerationTests(unittest.TestCase):
         )
 
     def test_new_world_saves_no_chunks_and_generates_lazily(self) -> None:
-        world = World.create("lazy-seed", self.save_path)
+        world = World.create("lazy-seed", self.save_path, name="慵懒世界")
         self.assertEqual(world.chunk_count, 0)
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["chunks"], {})
         self.assertEqual(payload["seed"], "lazy-seed")
+        self.assertEqual(payload["name"], "慵懒世界")
+        self.assertEqual(payload["format"], SAVE_FORMAT)
 
         # A 31x17 viewport centered on (0,0) intersects four 16x16 chunks.
         created = world.ensure_view(31, 17)
@@ -270,11 +272,13 @@ class WorldGenerationTests(unittest.TestCase):
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         payload["format"] = 1
         payload.pop("companion", None)
+        payload.pop("name", None)
         self.save_path.write_text(json.dumps(payload), encoding="utf-8")
 
         loaded = World.load(self.save_path)
         self.assertIsNone(loaded.companion)
         self.assertEqual(loaded.seed, "legacy")
+        self.assertEqual(loaded.name, "legacy")
         self.assertEqual(loaded.chunk_count, 4)
 
         joined, created = loaded.join_companion()
@@ -283,6 +287,42 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(data["format"], SAVE_FORMAT)
         self.assertEqual(data["companion"]["name"], "DeepSeek")
         self.assertEqual((joined.x, joined.y), (1, 0))
+
+    def test_older_save_without_a_name_uses_the_seed_as_name(self) -> None:
+        world = World.create("old-name-seed", self.save_path)
+        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload["format"] = 2
+        payload.pop("name", None)
+        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        loaded = World.load(self.save_path)
+        self.assertEqual(loaded.name, "old-name-seed")
+        loaded.save()
+        self.assertEqual(
+            json.loads(self.save_path.read_text(encoding="utf-8"))["name"],
+            "old-name-seed",
+        )
+
+    def test_very_long_seed_gets_a_bounded_default_world_name(self) -> None:
+        seed = "seed-" + "x" * 80
+        world = World.create(seed, self.save_path)
+        self.assertEqual(world.name, "seed-" + "x" * 42 + "…")
+        self.assertEqual(len(world.name), 48)
+
+        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload["format"] = 2
+        payload.pop("name", None)
+        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        self.assertEqual(World.load(self.save_path).name, world.name)
+
+    def test_world_name_validation_and_round_trip(self) -> None:
+        world = World.create("named-seed", self.save_path, name="  北境营地  ")
+        self.assertEqual(world.name, "北境营地")
+        self.assertEqual(World.load(self.save_path).name, "北境营地")
+        for invalid in ("", "   ", "x" * 49, "bad\nname", 42):
+            with self.subTest(name=invalid):
+                with self.assertRaises(ValueError):
+                    World.create("named-seed", self.save_path, name=invalid)
 
     def test_companion_speech_is_ephemeral(self) -> None:
         world = World.create("speech", self.save_path)
@@ -320,6 +360,42 @@ class WorldGenerationTests(unittest.TestCase):
             world.api_snapshot(0, 11)
         with self.assertRaises(ValueError):
             world.api_snapshot(21, 11.5)
+
+    def test_client_snapshot_is_human_centered_and_includes_speech(self) -> None:
+        world = World.create("client-seed", self.save_path, name="客户端世界")
+        snapshot = world.client_snapshot(15, 9)
+        self.assertEqual(snapshot["name"], "客户端世界")
+        self.assertEqual((snapshot["view"]["width"], snapshot["view"]["height"]), (15, 9))
+        self.assertEqual((snapshot["view"]["x0"], snapshot["view"]["y0"]), (-7, -4))
+        self.assertEqual((snapshot["human"]["x"], snapshot["human"]["y"]), (0, 0))
+        self.assertEqual(snapshot["human"]["chunkX"], 0)
+        self.assertIsNone(snapshot["speech"])
+        self.assertGreater(snapshot["lastViewGenerated"], 0)
+        self.assertEqual(snapshot["savePath"], str(self.save_path))
+
+        world.join_companion("ClientAI")
+        world.set_companion_speech("你好", duration=5)
+        world.move_player(0, 1, view=(15, 9))
+        snapshot = world.client_snapshot(15, 9)
+        self.assertEqual(snapshot["companion"]["name"], "ClientAI")
+        self.assertEqual(snapshot["speech"], "你好")
+        self.assertEqual(snapshot["humanOffset"], {"dx": -1, "dy": 1})
+        # The view follows the human rather than the companion.
+        self.assertEqual(snapshot["view"]["x0"], world.x - 7)
+        self.assertEqual(snapshot["view"]["y0"], world.y - 4)
+        for width, height in ((0, 9), (15, 0), (162, 9), (15, 102), (True, 9)):
+            with self.subTest(width=width, height=height):
+                with self.assertRaises(ValueError):
+                    world.client_snapshot(width, height)
+
+    def test_move_player_result_reports_why_the_human_is_blocked(self) -> None:
+        world = World.create("move-result", self.save_path)
+        world.join_companion("BlockingAI")
+        blocked = world.move_player_result(1, 0)
+        self.assertEqual(blocked.moved, 0)
+        self.assertEqual(blocked.blocked, "companion")
+        self.assertTrue(world.move_player_result(0, 1).moved == 1)
+        self.assertEqual((world.x, world.y), (0, 1))
 
     def test_companion_name_validation(self) -> None:
         self.assertEqual(normalize_companion_name("  DeepSeek  "), "DeepSeek")

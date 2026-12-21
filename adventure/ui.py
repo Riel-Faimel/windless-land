@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -38,11 +37,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .world import CHUNK_SIZE, EMPTY_VARIANTS, World, WorldError, random_seed
+from .world import CHUNK_SIZE, EMPTY_VARIANTS, World, WorldError
 
 CELL_SIZE = 30
-WINDOW_TITLE = "世界生成原型"
-HINT_TEXT = "方向键 移动   ·   C 区块边界   ·   Ctrl+N 新世界   ·   F1 帮助"
+WINDOW_TITLE = "冒险世界"
+HINT_TEXT = "方向键 移动   ·   C 区块边界   ·   F1 帮助"
 WALK_ANIM_BASE_SECONDS = 0.12
 WALK_ANIM_SECONDS_PER_CELL = 0.035
 WALK_ANIM_MAX_SECONDS = 0.55
@@ -950,10 +949,12 @@ class GameCanvas(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, world: World) -> None:
+    connectionLost = Signal(str)
+
+    def __init__(self, world: World, *, persist_on_close: bool = True) -> None:
         super().__init__()
         self.world = world
-        self._new_world_action: QAction | None = None
+        self.persist_on_close = persist_on_close
         self._quit_action: QAction | None = None
         self._help_action: QAction | None = None
         self._known_revision = world.revision
@@ -1092,11 +1093,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(LogoWidget(topbar))
         brand = QVBoxLayout()
         brand.setSpacing(0)
-        title = QLabel("世界生成原型", topbar)
-        title.setObjectName("brand")
-        subtitle = QLabel("空地 · 种子驱动区块", topbar)
+        self.brand_label = QLabel(WINDOW_TITLE, topbar)
+        self.brand_label.setObjectName("brand")
+        self.brand_label.setTextFormat(Qt.TextFormat.PlainText)
+        subtitle = QLabel("世界客户端 · 空地 · 种子驱动区块", topbar)
         subtitle.setObjectName("subtitle")
-        brand.addWidget(title)
+        brand.addWidget(self.brand_label)
         brand.addWidget(subtitle)
         layout.addLayout(brand)
         layout.addSpacing(8)
@@ -1124,15 +1126,6 @@ class MainWindow(QMainWindow):
         self.chunk_button.toggled.connect(self.canvas.set_show_chunk_borders)
         self.chunk_button.clicked.connect(self.canvas.setFocus)
         layout.addWidget(self.chunk_button)
-
-        new_button = QPushButton("新世界", topbar)
-        new_button.setObjectName("primaryButton")
-        new_button.setAccessibleName("新世界")
-        new_button.setToolTip("输入种子创建新世界（Ctrl+N）")
-        new_button.setAutoDefault(False)
-        new_button.setDefault(False)
-        new_button.clicked.connect(self._prompt_new_world)
-        layout.addWidget(new_button)
 
         help_button = QPushButton("?")
         help_button.setObjectName("iconButton")
@@ -1165,11 +1158,6 @@ class MainWindow(QMainWindow):
         return bottombar
 
     def _install_shortcuts(self) -> None:
-        self._new_world_action = QAction(self)
-        self._new_world_action.setShortcut(QKeySequence("Ctrl+N"))
-        self._new_world_action.triggered.connect(self._prompt_new_world)
-        self.addAction(self._new_world_action)
-
         self._quit_action = QAction(self)
         self._quit_action.setShortcut(QKeySequence("Ctrl+Q"))
         self._quit_action.triggered.connect(self.close)
@@ -1204,12 +1192,25 @@ class MainWindow(QMainWindow):
         path_text = self._display_save_path()
         if len(path_text) > 44:
             path_text = "…" + path_text[-43:]
-        self.path_label.setText(f"自动保存  {path_text}")
+        save_label = "自动保存" if self.persist_on_close else "服务端存档"
+        self.path_label.setText(f"{save_label}  {path_text}")
         self.path_label.setToolTip(str(world.save_path))
-        self.setWindowTitle(f"{WINDOW_TITLE} · 种子 {world.seed}")
+        shown_name = world.name if len(world.name) <= 24 else world.name[:23] + "…"
+        self.brand_label.setText(shown_name)
+        self.brand_label.setToolTip(world.name)
+        self.setWindowTitle(f"{WINDOW_TITLE} · {world.name} · 种子 {world.seed}")
         self._known_revision = world.revision
 
     def _poll_world(self) -> None:
+        try:
+            self.world.sync_view(*self.canvas.view_size())
+        except (WorldError, OSError) as error:
+            self._poll_timer.stop()
+            if self.persist_on_close:
+                self._on_world_error(str(error))
+            else:
+                self.connectionLost.emit(str(error))
+            return
         revision = self.world.revision
         if revision != self._known_revision:
             self._known_revision = revision
@@ -1239,56 +1240,17 @@ class MainWindow(QMainWindow):
         self.chunk_button.setChecked(checked)
         self.chunk_button.blockSignals(False)
 
-    def _set_world(self, world: World) -> None:
-        self.world = world
-        self._known_revision = world.revision
-        self._speech_was_active = world.active_companion_speech() is not None
-        self.canvas.set_world(world)
-        self.canvas.setFocus()
-
-    def _prompt_new_world(self) -> None:
-        seed, accepted = QInputDialog.getText(
-            self,
-            "新世界",
-            "输入种子（留空则随机）：",
-            text=random_seed(),
-        )
-        if not accepted:
-            self.canvas.setFocus()
-            return
-        if seed.strip() == "":
-            seed = random_seed()
-        if self.world.save_path.exists():
-            answer = QMessageBox.question(
-                self,
-                "覆盖存档",
-                f"将覆盖当前存档：\n{self.world.save_path}\n\n继续吗？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                self.canvas.setFocus()
-                return
-        try:
-            world = World.create(seed, self.world.save_path)
-        except (WorldError, OSError) as error:
-            QMessageBox.critical(self, "无法创建世界", str(error))
-            self.canvas.setFocus()
-            return
-        self._set_world(world)
-        self.canvas.setFocus()
-
     def _show_help(self) -> None:
         QMessageBox.information(
             self,
             "操作说明",
             "方向键：上下左右移动一格\n"
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
-            "Ctrl+N 或“新世界”：输入种子，创建新世界（会覆盖当前存档）\n"
             "F1 或“?”：操作说明\n\n"
             "AI 同伴：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动和说话。\n"
             "人类和 AI 不能站在同一格；被同伴挡住时底部会短暂提示。\n"
-            "每次移动、AI 行动或新生成区块后都会自动保存。",
+            "每次移动、AI 行动或新生成区块后，服务端都会自动保存。\n"
+            "退出客户端后，在管理界面可以选择其他世界或新建世界。",
         )
         self.canvas.setFocus()
 
@@ -1298,40 +1260,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         self._poll_timer.stop()
-        try:
-            self.world.save()
-        except (WorldError, OSError) as error:
-            print(f"[adventure] could not save on close: {error}", file=sys.stderr)
+        if self.persist_on_close:
+            try:
+                self.world.save()
+            except (WorldError, OSError) as error:
+                print(f"[adventure] could not save on close: {error}", file=sys.stderr)
         super().closeEvent(event)
-
-
-def run_app(world: World) -> int:
-    app = QApplication.instance() or QApplication([])
-    app.setApplicationName("Adventure Worldgen")
-    apply_dark_theme(app)
-
-    window = MainWindow(world)
-    window.show()
-    window.raise_()
-    window.activateWindow()
-    window.canvas.setFocus()
-
-    from .api import GameApiServer
-
-    api_error: Exception | None = None
-    try:
-        # Resolve through the window so 新世界 also retargets the API to the
-        # replacement world instead of leaving it attached to the old save.
-        api_server = GameApiServer(lambda: window.world)
-        api_server.start()
-    except (OSError, ValueError) as error:
-        api_error = error
-    else:
-        app.aboutToQuit.connect(api_server.stop)
-    if api_error is not None:
-        QTimer.singleShot(0, lambda: QMessageBox.warning(
-            window,
-            "AI 接口未启动",
-            f"无法启动本地 AI 接口：{api_error}",
-        ))
-    return app.exec()

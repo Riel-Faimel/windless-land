@@ -53,7 +53,7 @@ def main() -> int:
     apply_dark_theme(app)
     world = World.create(args.seed, save_path)
     try:
-        window = MainWindow(world)
+        window = MainWindow(world, persist_on_close=False)
         window.resize(1000, 720)
         window.show()
         app.processEvents()

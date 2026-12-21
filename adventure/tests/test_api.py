@@ -56,11 +56,17 @@ class GameApiTests(unittest.TestCase):
         payload = json.loads(self.session_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["app"], "yam-adventure")
         self.assertEqual(payload["apiVersion"], 2)
+        self.assertEqual(payload["clientApiVersion"], 1)
         self.assertIn("observe.compact", payload["capabilities"])
         self.assertIn("observe.long-poll", payload["capabilities"])
+        self.assertIn("client.view", payload["capabilities"])
+        self.assertIn("client.move", payload["capabilities"])
+        self.assertIn("control.shutdown", payload["capabilities"])
         self.assertEqual(payload["port"], self.server.port)
         self.assertEqual(payload["token"], self.server.token)
         self.assertEqual(payload["seed"], "api-test")
+        self.assertEqual(payload["name"], "api-test")
+        self.assertEqual(payload["savePath"], str(self.save_path))
 
         status, result = self.request("GET", "/api/state", token="")
         self.assertEqual(status, 401)
@@ -153,6 +159,80 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(unchanged["changed"])
         self.assertEqual(unchanged["observation"]["revision"], changed["observation"]["revision"])
+
+    def test_client_state_and_move_use_the_human_view(self) -> None:
+        status, result = self.request("GET", "/api/client/state?width=31&height=17")
+        self.assertEqual(status, 200)
+        state = result["state"]
+        self.assertEqual(state["name"], "api-test")
+        self.assertEqual((state["view"]["width"], state["view"]["height"]), (31, 17))
+        self.assertEqual((state["view"]["x0"], state["view"]["y0"]), (-15, -8))
+        self.assertEqual((state["human"]["x"], state["human"]["y"]), (0, 0))
+        self.assertIsNone(state["speech"])
+        self.assertIn("lastViewGenerated", state)
+
+        status, moved = self.request(
+            "POST",
+            "/api/client/move",
+            {"dx": 0, "dy": 1, "width": 31, "height": 17},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(moved["moved"], 1)
+        self.assertIsNone(moved["blocked"])
+        self.assertEqual((moved["state"]["human"]["x"], moved["state"]["human"]["y"]), (0, 1))
+        self.assertEqual((self.world.x, self.world.y, self.world.steps), (0, 1, 1))
+
+        self.request("POST", "/api/join", {"name": "BlockingClientAI"})
+        companion = self.world.companion
+        self.assertIsNotNone(companion)
+        # The companion spawns beside the human; moving into it reports the
+        # precise block reason to the UI.
+        direction = (companion.x - self.world.x, companion.y - self.world.y)
+        status, blocked = self.request(
+            "POST",
+            "/api/client/move",
+            {"dx": direction[0], "dy": direction[1], "width": 31, "height": 17},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(blocked["moved"], 0)
+        self.assertEqual(blocked["blocked"], "companion")
+
+        for query in ("width=0&height=17", "width=162&height=17", "height=102", "width=no"):
+            with self.subTest(query=query):
+                status, result = self.request("GET", f"/api/client/state?{query}")
+                self.assertEqual(status, 400)
+        status, result = self.request("POST", "/api/client/move", {"dx": 0, "dy": 1, "width": 0})
+        self.assertEqual(status, 400)
+        status, result = self.request("POST", "/api/client/move", {"dx": 2, "dy": 0})
+        self.assertEqual(status, 400)
+
+    def test_shutdown_route_is_only_enabled_by_the_host(self) -> None:
+        status, result = self.request("POST", "/api/shutdown", {})
+        self.assertEqual(status, 404)
+        self.assertFalse(result["ok"])
+
+        calls = []
+        callback_file = Path(self.temp.name) / "callback-session.json"
+        callback_server = GameApiServer(
+            self.world,
+            callback_file,
+            shutdown_callback=lambda: calls.append("shutdown"),
+        )
+        callback_server.start()
+        self.addCleanup(callback_server.stop)
+        status, result = self._call(
+            f"http://127.0.0.1:{callback_server.port}",
+            callback_server.token,
+            "POST",
+            "/api/shutdown",
+            {},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["shuttingDown"])
+        deadline = time.monotonic() + 2.0
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(calls, ["shutdown"])
 
     def test_validation_and_unknown_routes(self) -> None:
         status, result = self.request("POST", "/api/join", {"name": "x" * 25})

@@ -1,4 +1,4 @@
-"""Loopback HTTP API exposed by the running Adventure game for AI tools."""
+"""Loopback HTTP API exposed by the Adventure server for AI tools and clients."""
 
 from __future__ import annotations
 
@@ -16,17 +16,30 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .world import (
+    CLIENT_VIEW_MAX_HEIGHT,
+    CLIENT_VIEW_MAX_WIDTH,
     SaveError,
     World,
     WorldError,
 )
 
 APP_NAME = "yam-adventure"
+# The AI-facing protocol stays at v2. Desktop-client routes are additive and
+# advertised as capabilities, so the companion plugin keeps working unchanged.
 API_VERSION = 2
-API_CAPABILITIES = ("observe.compact", "observe.long-poll")
+CLIENT_PROTOCOL_VERSION = 1
+API_CAPABILITIES = (
+    "observe.compact",
+    "observe.long-poll",
+    "client.view",
+    "client.move",
+    "control.shutdown",
+)
 DEFAULT_SESSION_FILE = Path(__file__).resolve().parents[1] / "saves" / "session.json"
 DEFAULT_VIEW_WIDTH = 21
 DEFAULT_VIEW_HEIGHT = 11
+DEFAULT_CLIENT_VIEW_WIDTH = 33
+DEFAULT_CLIENT_VIEW_HEIGHT = 20
 DEFAULT_SPEECH_SECONDS = 8.0
 MAX_BODY_BYTES = 16 * 1024
 OBSERVE_MAX_WAIT_MS = 10_000
@@ -71,9 +84,33 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         expected = f"Bearer {self.server.token}"
         provided = self.headers.get("Authorization", "")
         if not isinstance(provided, str) or not hmac.compare_digest(provided, expected):
+            if self.command == "POST":
+                self._discard_body()
             self._send_error_json(401, "UNAUTHORIZED", "Missing or invalid session token.")
             return False
         return True
+
+    def _discard_body(self) -> None:
+        """Consume a request body before replying so closing the socket is clean.
+
+        The server uses HTTP/1.0-style connection-per-request handling. Closing
+        a connection with unread request bytes can turn the close into a TCP
+        reset on Windows, making the client lose the response.
+        """
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return
+        try:
+            length = int(raw_length)
+        except ValueError:
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            return
+        self.rfile.read(length)
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_length = self.headers.get("Content-Length")
@@ -111,13 +148,20 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/observe":
             self._dispatch(self._observe)
             return
+        if path == "/api/client/state":
+            self._dispatch(self._client_state)
+            return
         self._send_error_json(404, "NOT_FOUND", "Unknown API path.")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib API name
         if not self._require_auth():
             return
         path = urlparse(self.path).path
-        if path not in ("/api/join", "/api/move", "/api/say"):
+        if path == "/api/shutdown":
+            self._dispatch(self._shutdown)
+            return
+        if path not in ("/api/join", "/api/move", "/api/say", "/api/client/move"):
+            self._discard_body()
             self._send_error_json(404, "NOT_FOUND", "Unknown API path.")
             return
         self._dispatch(lambda: self._post_action(path))
@@ -144,6 +188,33 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     def _state(self) -> None:
         state = self.server.world.api_snapshot(DEFAULT_VIEW_WIDTH, DEFAULT_VIEW_HEIGHT)
         self._send_json(200, {"ok": True, "state": state})
+
+    def _client_state(self) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        width = self._query_integer(
+            query,
+            "width",
+            DEFAULT_CLIENT_VIEW_WIDTH,
+            1,
+            CLIENT_VIEW_MAX_WIDTH,
+        )
+        height = self._query_integer(
+            query,
+            "height",
+            DEFAULT_CLIENT_VIEW_HEIGHT,
+            1,
+            CLIENT_VIEW_MAX_HEIGHT,
+        )
+        state = self.server.world.client_snapshot(width, height)
+        self._send_json(200, {"ok": True, "state": state})
+
+    def _shutdown(self) -> None:
+        self._read_json_body()
+        callback = self.server.shutdown_callback
+        if callback is None:
+            raise _HttpError(404, "NOT_FOUND", "This server does not allow remote shutdown.")
+        self._send_json(200, {"ok": True, "shuttingDown": True})
+        callback()
 
     def _query_integer(
         self,
@@ -195,9 +266,36 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             "observation": observation,
         })
 
+    def _client_view_size(self, body: dict[str, Any]) -> tuple[int, int]:
+        width = body.get("width", DEFAULT_CLIENT_VIEW_WIDTH)
+        height = body.get("height", DEFAULT_CLIENT_VIEW_HEIGHT)
+        for label, value, maximum in (
+            ("width", width, CLIENT_VIEW_MAX_WIDTH),
+            ("height", height, CLIENT_VIEW_MAX_HEIGHT),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _HttpError(400, "INVALID_REQUEST", f"{label} must be an integer.")
+            if value < 1 or value > maximum:
+                raise _HttpError(400, "INVALID_REQUEST", f"{label} must be between 1 and {maximum}.")
+        return width, height
+
     def _post_action(self, path: str) -> None:
         body = self._read_json_body()
         world: World = self.server.world
+        if path == "/api/client/move":
+            width, height = self._client_view_size(body)
+            outcome = world.move_player_result(body.get("dx"), body.get("dy"), view=(width, height))
+            state = world.client_snapshot(width, height)
+            if outcome.generated > state["lastViewGenerated"]:
+                state["lastViewGenerated"] = outcome.generated
+            self._send_json(200, {
+                "ok": True,
+                "moved": outcome.moved,
+                "blocked": outcome.blocked,
+                "generated": outcome.generated,
+                "state": state,
+            })
+            return
         if path == "/api/join":
             name = body.get("name")
             if name is not None and not isinstance(name, str):
@@ -244,9 +342,11 @@ class _AdventureHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         world_provider: Callable[[], World],
         token: str,
+        shutdown_callback: Callable[[], None] | None = None,
     ) -> None:
         self._world_provider = world_provider
         self.token = token
+        self.shutdown_callback = shutdown_callback
         super().__init__(server_address, _AdventureRequestHandler)
 
     @property
@@ -257,8 +357,10 @@ class _AdventureHTTPServer(ThreadingHTTPServer):
 class GameApiServer:
     """A loopback API guarded by a session token.
 
-    The world may be a live provider. The desktop UI uses that to retarget the
-    API when the player replaces the world with 新世界.
+    The world may be a live provider (used by tests and embedders). The desktop
+    client connects over the client routes, while the companion plugin keeps
+    using the AI routes. A host process can pass ``shutdown_callback`` to let
+    its manager request a clean stop.
     """
 
     def __init__(
@@ -268,11 +370,13 @@ class GameApiServer:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
+        shutdown_callback: Callable[[], None] | None = None,
     ) -> None:
         self._world_source = world
         self.session_file = Path(session_file)
         self.host = host
         self.requested_port = port
+        self.shutdown_callback = shutdown_callback
         self.token = secrets.token_urlsafe(32)
         self._server: _AdventureHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -289,7 +393,12 @@ class GameApiServer:
             return
         if not (0 <= self.requested_port <= 65535):
             raise ValueError("port must be between 0 and 65535")
-        server = _AdventureHTTPServer((self.host, self.requested_port), lambda: self.world, self.token)
+        server = _AdventureHTTPServer(
+            (self.host, self.requested_port),
+            lambda: self.world,
+            self.token,
+            self.shutdown_callback,
+        )
         self._server = server
         self.port = int(server.server_address[1])
         self.started_at = time.time()
@@ -323,6 +432,7 @@ class GameApiServer:
         payload = {
             "app": APP_NAME,
             "apiVersion": API_VERSION,
+            "clientApiVersion": CLIENT_PROTOCOL_VERSION,
             "capabilities": list(API_CAPABILITIES),
             "host": self.host,
             "port": self.port,
@@ -330,6 +440,7 @@ class GameApiServer:
             "pid": os.getpid(),
             "startedAt": self.started_at,
             "savePath": str(self.world.save_path),
+            "name": self.world.name,
             "seed": self.world.seed,
         }
         temp_path = self.session_file.with_name(self.session_file.name + f".{os.getpid()}.tmp")

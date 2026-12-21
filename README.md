@@ -1,6 +1,6 @@
 # 弈 · 在线五子棋
 
-> 本仓库现在另有一个新的冒险游戏原型：`adventure/`，使用 Python + PySide6 桌面窗口（不是网页），并配有可以让 AI 加入游戏、接收角色操作提示词、按事件等级处理附近变化并执行固定动作的同伴插件 `adventure-plugin/`；插件-服务端使用 API v2 紧凑观察和长轮询。说明见 [adventure/README.md](adventure/README.md)、[adventure/ARCHITECTURE.md](adventure/ARCHITECTURE.md) 和 [adventure-plugin/README.md](adventure-plugin/README.md)。下面仍是已冻结的在线五子棋版本说明。
+> 本仓库现在另有一个新的冒险游戏原型：`adventure/`，已经按“世界管理界面 / 独立服务端 / PySide6 客户端”拆分。运行 `python -m adventure` 会打开类似 Minecraft 的世界列表；选中世界并点击“启动世界”后才会拉起服务端和客户端。游戏配有可以让 AI 加入、接收角色操作提示词、按事件等级处理附近变化并执行固定动作的同伴插件 `adventure-plugin/`；插件-服务端继续使用 API v2 紧凑观察和长轮询。说明见 [adventure/README.md](adventure/README.md)、[adventure/ARCHITECTURE.md](adventure/ARCHITECTURE.md) 和 [adventure-plugin/README.md](adventure-plugin/README.md)。下面仍是已冻结的在线五子棋版本说明。
 
 一个给 DeepSeek Harness（DSH）使用的**在线五子棋插件**，以及配套的**本地游戏服务 + 浏览器对局界面**。
 
