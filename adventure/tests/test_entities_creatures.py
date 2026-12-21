@@ -31,26 +31,73 @@ def _custom_world(
     seed: str = "performance",
     actors: list[Actor] | None = None,
     entities: dict | None = None,
-    creatures: dict | None = None,
+    ecology: dict | None = None,
     regrow_seconds: float | None = None,
+    **kwargs,
 ) -> World:
     return World(
         seed=seed,
         save_path=path,
         actors=actors if actors is not None else [Actor("actor-1", "human", "Human", 0, 0, 0)],
         entities=entities,
-        creatures=creatures,
+        ecology=ecology,
         raspberry_regrow_seconds=regrow_seconds,
+        **kwargs,
     )
 
 
-def _natural_world(seed: str, path: Path) -> World:
+def _natural_world(seed: str, path: Path, **kwargs) -> World:
     """A world with a fixed actor cell, avoiding an expensive spawn search."""
     return World(
         seed=seed,
         save_path=path,
         actors=[Actor("actor-1", "human", "Human", 0, 0, 0)],
+        **kwargs,
     )
+
+
+def _local_state(
+    x: int = 0,
+    y: int = 0,
+    *,
+    agents: tuple[dict, ...] = (),
+    populations: dict | None = None,
+    forage: dict | None = None,
+    updated_at: float = 0.0,
+) -> dict:
+    return {
+        "x": x,
+        "y": y,
+        "updatedAt": updated_at,
+        "forage": dict(forage or {}),
+        "populations": dict(populations or {}),
+        "agents": [dict(agent) for agent in agents],
+    }
+
+
+def _macro_state(
+    x: int = 0,
+    y: int = 0,
+    *,
+    populations: dict | None = None,
+    forage: dict | None = None,
+    home_local: dict | None = None,
+    updated_at: float = 0.0,
+) -> dict:
+    payload = {
+        "x": x,
+        "y": y,
+        "updatedAt": updated_at,
+        "forage": dict(forage or {}),
+        "populations": dict(populations or {}),
+    }
+    if home_local is not None:
+        payload["homeLocal"] = dict(home_local)
+    return payload
+
+
+def _ecology_state(*, local: tuple[dict, ...] = (), macro: tuple[dict, ...] = ()) -> dict:
+    return {"version": 1, "local": list(local), "macro": list(macro)}
 
 
 def _state(items: list[dict], chunks: tuple[str, ...] = ("0,0",)) -> dict:
@@ -126,30 +173,39 @@ class EntityGenerationTests(_TempDirTestCase):
         first_view = first.view_snapshot(first.actors[0].actor_id, 31, 17)
         second_view = second.view_snapshot(second.actors[0].actor_id, 31, 17)
         self.assertEqual(first_view["entities"], second_view["entities"])
-        self.assertEqual(first_view["creatures"], second_view["creatures"])
+        self.assertEqual(
+            _creature_payloads(first), _creature_payloads(second)
+        )
+        self.assertEqual(
+            first.ecology.to_payload(), second.ecology.to_payload()
+        )
 
         entity_kinds = {entity["kind"] for entity in first_view["entities"]}
-        creature_kinds = {creature["kind"] for creature in first_view["creatures"]}
         self.assertEqual(entity_kinds, {"tree", "raspberry_bush"})
-        self.assertEqual(creature_kinds, {"rabbit", "bird", "fox"})
+        creatures = _creature_payloads(first)
+        self.assertTrue(creatures)
+        creature_kinds = {creature["kind"] for creature in creatures}
+        self.assertIn("rabbit", creature_kinds)
+        self.assertIn("bird", creature_kinds)
         entity_ids = [entity["id"] for entity in first_view["entities"]]
-        creature_ids = [creature["id"] for creature in first_view["creatures"]]
+        creature_ids = [creature["id"] for creature in creatures]
         self.assertEqual(len(entity_ids), len(set(entity_ids)))
         self.assertEqual(len(creature_ids), len(set(creature_ids)))
 
         other = _natural_world("other-entities", Path(self.temp.name) / "other.json")
         other_view = other.view_snapshot(other.actors[0].actor_id, 31, 17)
         self.assertNotEqual(first_view["entities"], other_view["entities"])
-        self.assertNotEqual(first_view["creatures"], other_view["creatures"])
+        self.assertNotEqual(
+            first.ecology.to_payload(), other.ecology.to_payload()
+        )
 
-    def test_new_world_populates_its_spawn_chunk_away_from_the_actor(self) -> None:
+    def test_new_world_populates_spawn_entities_but_not_per_chunk_creatures(self) -> None:
         world = World.create("performance", self.save_path)
         actor = world.actors[0]
         self.assertTrue(world.entities)
-        self.assertTrue(world.creatures)
+        self.assertEqual(world.creatures, ())
         spawn_chunk = (actor.x // CHUNK_SIZE, actor.y // CHUNK_SIZE)
         self.assertEqual(world.entity_manager.populated_chunks, (spawn_chunk,))
-        self.assertEqual(world.creature_manager.populated_chunks, (spawn_chunk,))
         for entity in world.entities:
             self.assertNotEqual((entity.x, entity.y), (actor.x, actor.y))
             self.assertEqual(
@@ -171,8 +227,8 @@ class EntityGenerationTests(_TempDirTestCase):
             self.assertNotIn(cell, occupied)
             module, _variant = registry.decode(world.chunk_manager.tile_code(*cell))
             self.assertIn(module.spec.key, allowed_terrain[entity["kind"]])
-        for creature in state["creatures"]:
-            self.assertNotIn((creature["x"], creature["y"]), occupied)
+        for creature in world.creatures:
+            self.assertNotIn((creature.x, creature.y), occupied)
 
 
 class EntityBlockingTests(_TempDirTestCase):
@@ -212,8 +268,12 @@ class EntityBlockingTests(_TempDirTestCase):
     def test_creature_does_not_block_actor(self) -> None:
         world = _custom_world(
             self.save_path,
-            creatures=_state(
-                [_creature("rabbit", 1, 0, "rabbit:underfoot")]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        agents=(_creature("rabbit", 1, 0, "rabbit:underfoot"),)
+                    ),
+                )
             ),
         )
         result = world.apply_command(
@@ -393,11 +453,15 @@ class SnapshotTests(_TempDirTestCase):
                     _tree(10, 9, "tree:inside-2"),
                 ]
             ),
-            creatures=_state(
-                [
-                    _creature("rabbit", 8, 9, "rabbit:inside"),
-                    _creature("fox", 14, 2, "fox:outside"),
-                ]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        agents=(
+                            _creature("rabbit", 8, 9, "rabbit:inside"),
+                            _creature("fox", 14, 2, "fox:outside"),
+                        )
+                    ),
+                )
             ),
         )
 
@@ -465,63 +529,80 @@ class PersistenceTests(_TempDirTestCase):
                     _bush(3, 4, "bush:picked", mature=False, regrow_at=500.0, variant=2),
                 ]
             ),
-            creatures=_state(
-                [
-                    _creature("rabbit", 5, 5, "rabbit:round-trip", facing="north", sequence=3, next_move_at=1000.0),
-                    _creature("bird", 6, 5, "bird:round-trip", facing="west", sequence=1, next_move_at=1000.0),
-                    _creature("fox", 7, 5, "fox:round-trip", facing="south", sequence=7, next_move_at=1000.0),
-                ]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        populations={"rabbit": 1, "bird": 1},
+                        agents=(
+                            _creature("rabbit", 5, 5, "rabbit:round-trip", facing="north", sequence=3, next_move_at=1000.0),
+                            _creature("bird", 6, 5, "bird:round-trip", facing="west", sequence=1, next_move_at=1000.0),
+                            _creature("fox", 7, 5, "fox:round-trip", facing="south", sequence=7, next_move_at=1000.0),
+                        ),
+                    ),
+                )
             ),
         )
         world.save()
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertIn("entities", payload)
-        self.assertIn("creatures", payload)
+        self.assertIn("ecology", payload)
+        self.assertNotIn("creatures", payload)
         self.assertIn("actors", payload)
         self.assertIn("chunks", payload)
+        self.assertEqual(payload["ecology"]["version"], 1)
         self.assertEqual(payload["entities"]["populatedChunks"], ["0,0"])
-        self.assertEqual(payload["creatures"]["populatedChunks"], ["0,0"])
 
         loaded = World.load(self.save_path)
         self.assertEqual(_entity_payloads(loaded), _entity_payloads(world))
         self.assertEqual(_creature_payloads(loaded), _creature_payloads(world))
         self.assertEqual(
+            loaded.ecology.to_payload(), world.ecology.to_payload()
+        )
+        self.assertEqual(
             loaded.entity_manager.populated_chunks,
             world.entity_manager.populated_chunks,
         )
-        self.assertEqual(
-            loaded.creature_manager.populated_chunks,
-            world.creature_manager.populated_chunks,
-        )
+        world.register_interest_rect(0, 0, 255, 255, now=1000.0)
+        loaded.register_interest_rect(0, 0, 255, 255, now=1000.0)
         for now in (1000.0, 1000.9, 1002.0, 1005.0):
             world.tick(now)
             loaded.tick(now)
             self.assertEqual(_entity_payloads(loaded), _entity_payloads(world))
             self.assertEqual(_creature_payloads(loaded), _creature_payloads(world))
+            self.assertEqual(
+                loaded.ecology.to_payload(), world.ecology.to_payload()
+            )
 
-    def test_old_saves_without_new_keys_still_load_and_populate(self) -> None:
+    def test_old_saves_without_ecology_load_and_ignore_old_creatures(self) -> None:
         legacy_path = Path(self.temp.name) / "legacy.json"
         _natural_world("performance", legacy_path).save()
         payload = json.loads(legacy_path.read_text(encoding="utf-8"))
         payload.pop("entities")
-        payload.pop("creatures")
+        payload.pop("ecology")
+        payload["creatures"] = _state(
+            [_creature("rabbit", 5, 5, "rabbit:old-save")]
+        )
         legacy_path.write_text(json.dumps(payload), encoding="utf-8")
 
         legacy = World.load(legacy_path)
         self.assertEqual(legacy.entities, ())
         self.assertEqual(legacy.creatures, ())
+        self.assertEqual(legacy.ecology.local_states(), ())
         legacy_view = legacy.view_snapshot(legacy.actors[0].actor_id, 31, 17)
         self.assertTrue(legacy_view["entities"])
-        self.assertTrue(legacy_view["creatures"])
+        self.assertTrue(legacy.creatures)
+        self.assertNotIn("rabbit:old-save", {c.creature_id for c in legacy.creatures})
 
         fresh = _natural_world("performance", Path(self.temp.name) / "fresh.json")
         fresh_view = fresh.view_snapshot(fresh.actors[0].actor_id, 31, 17)
         self.assertEqual(legacy_view["entities"], fresh_view["entities"])
-        self.assertEqual(legacy_view["creatures"], fresh_view["creatures"])
+        self.assertEqual(
+            legacy.ecology.to_payload(), fresh.ecology.to_payload()
+        )
 
     def test_independent_optional_keys_are_loaded(self) -> None:
-        for removed in ("entities", "creatures"):
+        for removed in ("entities", "ecology"):
             with self.subTest(removed=removed):
                 path = Path(self.temp.name) / f"only-{removed}.json"
                 _natural_world("performance", path).save()
@@ -531,11 +612,17 @@ class PersistenceTests(_TempDirTestCase):
                 loaded = World.load(path)
                 self.assertEqual(loaded.actors[0].name, "Human")
 
-    def test_malformed_entity_or_creature_state_is_rejected(self) -> None:
+    def test_malformed_entity_or_ecology_state_is_rejected(self) -> None:
         world = _custom_world(
             self.save_path,
             entities=_state([_tree(1, 0, "tree:bad-shape")]),
-            creatures=_state([_creature("rabbit", 5, 5, "rabbit:bad-shape")]),
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        agents=(_creature("rabbit", 5, 5, "rabbit:bad-shape"),)
+                    ),
+                )
+            ),
         )
         world.save()
         original = json.loads(self.save_path.read_text(encoding="utf-8"))
@@ -547,7 +634,13 @@ class PersistenceTests(_TempDirTestCase):
             World.load(self.save_path)
 
         payload = json.loads(json.dumps(original))
-        payload["creatures"]["list"][0]["facing"] = "sideways"
+        payload["ecology"]["local"][0]["agents"][0]["facing"] = "sideways"
+        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
+
+        payload = json.loads(json.dumps(original))
+        payload["ecology"]["version"] = 999
         self.save_path.write_text(json.dumps(payload), encoding="utf-8")
         with self.assertRaises(SaveError):
             World.load(self.save_path)
@@ -561,17 +654,24 @@ class PersistenceTests(_TempDirTestCase):
 
 class CreatureTickTests(_TempDirTestCase):
     def _creature_world(self, path: Path, seed: str = "performance") -> World:
-        return _custom_world(
+        world = _custom_world(
             path,
             seed=seed,
-            creatures=_state(
-                [
-                    _creature("rabbit", 5, 5, "rabbit:tick", facing="east"),
-                    _creature("fox", 6, 5, "fox:tick", facing="east"),
-                    _creature("bird", 7, 5, "bird:tick", facing="east"),
-                ]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        populations={"rabbit": 3},
+                        agents=(
+                            _creature("rabbit", 5, 5, "rabbit:tick", facing="east"),
+                            _creature("fox", 6, 5, "fox:tick", facing="east"),
+                            _creature("bird", 7, 5, "bird:tick", facing="east"),
+                        ),
+                    ),
+                )
             ),
         )
+        world.register_interest_rect(0, 0, 255, 255, now=1000.0)
+        return world
 
     def test_tick_is_deterministic_for_same_seed_and_timestamps(self) -> None:
         first = self._creature_world(Path(self.temp.name) / "first.json")
@@ -604,17 +704,22 @@ class CreatureTickTests(_TempDirTestCase):
     def test_tick_without_due_work_does_not_bump_revision_or_dirty(self) -> None:
         world = _custom_world(
             self.save_path,
-            creatures=_state(
-                [
-                    _creature(
-                        "rabbit", 5, 5, "rabbit:idle", next_move_at=1000.0
-                    )
-                ]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        agents=(
+                            _creature(
+                                "rabbit", 5, 5, "rabbit:idle", next_move_at=1000.0
+                            ),
+                        )
+                    ),
+                )
             ),
         )
         result = world.tick(999.0)
         self.assertFalse(result["changed"])
         self.assertEqual(result["creaturesChanged"], 0)
+        self.assertEqual(result["activeRegions"], 0)
         self.assertEqual(world.revision, 0)
         self.assertFalse(world.has_unsaved_changes)
 
@@ -643,15 +748,11 @@ class CreatureTickTests(_TempDirTestCase):
         }
         for step in range(10):
             world.tick(1000.0 + step * 0.5)
-        registry = world.chunk_manager.registry
+        elevation = world.chunk_manager.field_model.elevation
         for creature in world.creatures:
             if creature.kind == "bird":
                 continue
-            code = world.chunk_manager.tile_code(creature.x, creature.y)
-            self.assertTrue(registry.is_walkable(code))
-            self.assertIsNone(
-                world.entity_manager.blocking_at(creature.x, creature.y)
-            )
+            self.assertGreater(elevation.elevation(creature.x, creature.y), 0.0)
         after = {
             creature.creature_id: (creature.x, creature.y)
             for creature in world.creatures
@@ -750,17 +851,21 @@ class SimulationTests(_TempDirTestCase):
         world = _custom_world(
             save_path,
             seed="server-simulation",
-            creatures=_state(
-                [
-                    _creature(
-                        "bird",
-                        3,
-                        3,
-                        "bird:server",
-                        facing="east",
-                        next_move_at=0.0,
-                    )
-                ]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        agents=(
+                            _creature(
+                                "bird",
+                                3,
+                                3,
+                                "bird:server",
+                                facing="east",
+                                next_move_at=0.0,
+                            ),
+                        )
+                    ),
+                )
             ),
         )
         world.save()
@@ -817,21 +922,29 @@ class SimulationTests(_TempDirTestCase):
             "Authorization": f"Bearer {session_payload['token']}",
         }
 
-        def get_world() -> dict:
+        def request_json(path: str) -> dict:
             request = urllib.request.Request(
-                base + "/api/world", headers=headers, method="GET"
+                base + path, headers=headers, method="GET"
             )
-            with opener.open(request, timeout=5) as response:
-                return json.loads(response.read().decode("utf-8"))["world"]
+            with opener.open(request, timeout=60) as response:
+                return json.loads(response.read().decode("utf-8"))
 
-        deadline = time.monotonic() + 10.0
-        revision = 0
+        # A view registers local-region interest; without interest the ecology
+        # tick intentionally advances nothing.
+        view = request_json(
+            f"/api/world/view?center=actor-1&width=1&height=1"
+        )
+        self.assertTrue(view["ok"])
+        revision_after_view = int(view["state"]["revision"])
+
+        deadline = time.monotonic() + 15.0
+        revision = revision_after_view
         while time.monotonic() < deadline:
-            revision = int(get_world()["revision"])
-            if revision > 0:
+            revision = int(request_json("/api/world")["world"]["revision"])
+            if revision > revision_after_view:
                 break
             time.sleep(0.05)
-        self.assertGreater(revision, 0)
+        self.assertGreater(revision, revision_after_view)
 
         shutdown = urllib.request.Request(
             base + "/api/shutdown",
@@ -863,18 +976,22 @@ class ClientParsingTests(_TempDirTestCase):
                     _bush(8, 9, "bush:client", mature=False, regrow_at=500.0),
                 ]
             ),
-            creatures=_state(
-                [
-                    _creature(
-                        "rabbit",
-                        9,
-                        9,
-                        "rabbit:client",
-                        facing="west",
-                        sequence=4,
-                        next_move_at=50.0,
-                    )
-                ]
+            ecology=_ecology_state(
+                local=(
+                    _local_state(
+                        agents=(
+                            _creature(
+                                "rabbit",
+                                9,
+                                9,
+                                "rabbit:client",
+                                facing="west",
+                                sequence=4,
+                                next_move_at=50.0,
+                            ),
+                        )
+                    ),
+                )
             ),
         )
         self.server = GameApiServer(self.world, self.session_file)

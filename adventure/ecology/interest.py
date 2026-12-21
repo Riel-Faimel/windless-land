@@ -1,0 +1,167 @@
+"""Active-interest union, TTL and deterministic active-region cap for P2.
+
+``view``/``observe`` rectangles register every local region they intersect.
+Repeated requests refresh a region's TTL; different requests therefore form a
+union of active local regions.  Expired regions are frozen.  When more than
+the configured maximum are active, the least-recently-interested regions are
+evicted deterministically (oldest interest first, then insertion sequence and
+region key).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from .core.region import LOCAL_REGION_SIZE, RegionKey
+
+DEFAULT_INTEREST_TTL_SECONDS = 60.0
+DEFAULT_MAX_ACTIVE_LOCAL_REGIONS = 16
+
+
+def _positive_finite(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0.0:
+        raise ValueError(f"{label} must be finite and positive")
+    return number
+
+
+@dataclass(frozen=True, slots=True)
+class InterestRecord:
+    last_at: float
+    sequence: int
+
+
+class InterestTracker:
+    """Tracks recent interest for local regions."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_INTEREST_TTL_SECONDS,
+        max_active_local_regions: int = DEFAULT_MAX_ACTIVE_LOCAL_REGIONS,
+    ) -> None:
+        self._ttl_seconds = _positive_finite(ttl_seconds, "interest ttl_seconds")
+        self._max_active = self._validate_max(max_active_local_regions)
+        self._records: dict[RegionKey, InterestRecord] = {}
+        self._sequence = 0
+
+    @staticmethod
+    def _validate_max(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("max active local regions must be a positive integer")
+        return value
+
+    # -------------------------------------------------------------- configuration
+
+    @property
+    def ttl_seconds(self) -> float:
+        return self._ttl_seconds
+
+    @ttl_seconds.setter
+    def ttl_seconds(self, value: object) -> None:
+        self._ttl_seconds = _positive_finite(value, "interest ttl_seconds")
+
+    @property
+    def max_active_local_regions(self) -> int:
+        return self._max_active
+
+    @max_active_local_regions.setter
+    def max_active_local_regions(self, value: object) -> None:
+        self._max_active = self._validate_max(value)
+        while len(self._records) > self._max_active:
+            self._evict_oldest()
+
+    # -------------------------------------------------------------- queries
+
+    @staticmethod
+    def _order(key: RegionKey) -> tuple[str, int, int]:
+        return (key.scale, key.x, key.y)
+
+    def active_keys(self, now: float) -> tuple[RegionKey, ...]:
+        self.prune(now)
+        return tuple(sorted(self._records, key=self._order))
+
+    def records(self, now: float) -> dict[RegionKey, InterestRecord]:
+        self.prune(now)
+        return dict(self._records)
+
+    def is_active(self, key: RegionKey, now: float) -> bool:
+        if self._records.get(key) is None:
+            return False
+        self.prune(now)
+        return key in self._records
+
+    def prune(self, now: float) -> tuple[RegionKey, ...]:
+        """Remove expired interest records at *now* and return them."""
+        removed: list[RegionKey] = []
+        for key, record in list(self._records.items()):
+            if now >= record.last_at + self._ttl_seconds:
+                del self._records[key]
+                removed.append(key)
+        return tuple(sorted(removed, key=self._order))
+
+    def _evict_oldest(self) -> RegionKey | None:
+        if not self._records:
+            return None
+        oldest = min(
+            self._records.items(),
+            key=lambda item: (
+                item[1].last_at,
+                item[1].sequence,
+                item[0].x,
+                item[0].y,
+            ),
+        )[0]
+        del self._records[oldest]
+        return oldest
+
+    # -------------------------------------------------------------- updates
+
+    def touch(self, keys: object, now: float) -> tuple[RegionKey, ...]:
+        """Refresh *keys* at *now*; return the deterministic evicted keys."""
+        if isinstance(keys, (str, bytes)):
+            raise TypeError("interest keys must be an iterable of RegionKey")
+        unique: set[RegionKey] = set()
+        for key in keys:
+            if not isinstance(key, RegionKey) or key.scale != "local":
+                raise ValueError("interest records only accept local RegionKey values")
+            unique.add(key)
+        ordered = sorted(unique, key=self._order)
+        for key in ordered:
+            self._sequence += 1
+            self._records[key] = InterestRecord(now, self._sequence)
+        evicted: list[RegionKey] = []
+        while len(self._records) > self._max_active:
+            removed = self._evict_oldest()
+            if removed is None:
+                break
+            evicted.append(removed)
+        return tuple(evicted)
+
+    def interest_rect_keys(
+        self, x0: int, y0: int, x1: int, y1: int
+    ) -> tuple[RegionKey, ...]:
+        """Return all local regions intersecting an inclusive cell rectangle."""
+        for label, value in (("x0", x0), ("y0", y0), ("x1", x1), ("y1", y1)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{label} must be an integer")
+        if x1 < x0 or y1 < y0:
+            raise ValueError("interest rectangle must not be inverted")
+        rx0, ry0 = x0 // LOCAL_REGION_SIZE, y0 // LOCAL_REGION_SIZE
+        rx1, ry1 = x1 // LOCAL_REGION_SIZE, y1 // LOCAL_REGION_SIZE
+        return tuple(
+            RegionKey("local", rx, ry)
+            for ry in range(ry0, ry1 + 1)
+            for rx in range(rx0, rx1 + 1)
+        )
+
+
+__all__ = [
+    "DEFAULT_INTEREST_TTL_SECONDS",
+    "DEFAULT_MAX_ACTIVE_LOCAL_REGIONS",
+    "InterestRecord",
+    "InterestTracker",
+]

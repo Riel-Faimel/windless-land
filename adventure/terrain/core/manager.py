@@ -72,6 +72,11 @@ class ChunkManager:
         return self._generator.registry
 
     @property
+    def field_model(self):
+        """Pure field model for this world seed (no chunks are materialized)."""
+        return self._chunk_generator.field_model
+
+    @property
     def seed(self) -> str:
         return self._seed
 
