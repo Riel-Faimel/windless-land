@@ -41,10 +41,10 @@ function actorKind(actor) {
  * One-glyph-per-cell map legend. The original terrain/actor meanings are kept
  * as a prefix so older prompts and readers keep working.
  */
-export const MAP_LEGEND = 'A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature'
+export const MAP_LEGEND = 'A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, R=rock, S=stump, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature'
 
 /** Higher-ranked objects win a shared map cell; every object is still detailed. */
-export const MAP_CELL_PRIORITY = 'A > H > C > T > B > b > f > r > v > E > ?'
+export const MAP_CELL_PRIORITY = 'A > H > C > T > R > S > B > b > f > r > v > E > ?'
 
 /** Caps that keep move/join/get_state output bounded on a busy map. */
 export const VISIBLE_DETAIL_LIMIT = 16
@@ -55,6 +55,8 @@ const MARKER_PRIORITY = Object.freeze({
   H: 100,
   C: 90,
   T: 80,
+  R: 78,
+  S: 76,
   B: 70,
   b: 60,
   f: 50,
@@ -84,6 +86,24 @@ function classifyEntity(entity) {
       label: 'tree',
       glyph: 'T',
       priority: MARKER_PRIORITY.T,
+    }
+  }
+  if (kind === 'rock') {
+    return {
+      family: 'entity',
+      kindKey: 'rock',
+      label: 'rock',
+      glyph: 'R',
+      priority: MARKER_PRIORITY.R,
+    }
+  }
+  if (kind === 'stump') {
+    return {
+      family: 'entity',
+      kindKey: 'stump',
+      label: 'stump',
+      glyph: 'S',
+      priority: MARKER_PRIORITY.S,
     }
   }
   if (kind === 'raspberry_bush') {

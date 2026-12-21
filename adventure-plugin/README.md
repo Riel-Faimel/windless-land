@@ -32,7 +32,7 @@
 | 工具 | 作用 |
 |---|---|
 | `adventure_join` | 创建或 reclaim 当前世界里的 AI 角色，并绑定当前智能体。同一世界已有自己的角色时复用；换世界创建新角色。可选 `name`、`nearActorId`。返回状态含局部地图、图例和可见实体/生物摘要。 |
-| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离和局部地图；地图含树/树莓丛/兔/鸟/狐等标记、legend 和优先级，并附带可见实体/生物的计数、每种最近项与按距离排序的详情。 |
+| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离和局部地图；地图含树/碎石/木桩/树莓丛/兔/鸟/狐等标记、legend 和优先级，并附带可见实体/生物的计数、每种最近项与按距离排序的详情。 |
 | `adventure_move` | 移动自己的角色。`dx`、`dy` 为 -1/0/1，`steps` 为 1–30；遇到地形或任何其他角色提前停下。返回状态同样含地图 legend 与可见实体/生物摘要。 |
 | `adventure_say` | 让自己的角色在窗口里显示一条对话气泡。最多 160 个字符。 |
 | `adventure_interact` | 采集身边一个目标：与人类按 E 相同，从当前格开始按固定顺序检查相邻 8 格，采到第一个可用的花簇或树莓丛。返回采集结果（`item`/`count`/`source`）和物品栏摘要。 |
@@ -46,9 +46,9 @@
 
 `adventure_get_state`、`adventure_join` 和 `adventure_move` 返回的 state 都带局部地图；服务端在 state 顶层提供 `entities` / `creatures` 时，插件会画出并列出它们（旧服务端缺失这两个数组时仍可正常输出地图）。
 
-- 图例：`A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature`。
-- 一格多对象时只画一个 glyph，优先级：`A > H > C > T > B > b > f > r > v > E > ?`。所有重叠对象仍会出现在详情列表里。
-- 地图上方的 `Visible entities & creatures` 段包含：按 kind 计数、每种 kind 的最近一项（坐标、`dx`/`dy`、切比雪夫距离、可用的 id），以及按距离从近到远排序的逐对象详情。树莓丛标为 `raspberry_bush (mature)` 或 `(immature)`，未成熟时带 `regrowAt`；未知/未来 kind 分别降级为 `E` / `?` 并保留原 kind 名称。
+- 图例：`A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, R=rock, S=stump, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature`。
+- 一格多对象时只画一个 glyph，优先级：`A > H > C > T > R > S > B > b > f > r > v > E > ?`。所有重叠对象仍会出现在详情列表里。
+- 地图上方的 `Visible entities & creatures` 段包含：按 kind 计数、每种 kind 的最近一项（坐标、`dx`/`dy`、切比雪夫距离、可用的 id），以及按距离从近到远排序的逐对象详情。树莓丛标为 `raspberry_bush (mature)` 或 `(immature)`，未成熟时带 `regrowAt`；`rock`/`stump` 是普通结构实体，不显示 mature/regrowAt 字段；未知/未来 kind 分别降级为 `E` / `?` 并保留原 kind 名称。实体 kind 大小写不敏感匹配已知类型，计数/详情使用规范的小写 kind 名称。
 - 为避免 `move` 等结果过长：详情最多 16 条、最近 kind 与计数各最多 8 种；被省略的数量会明确写出（如 `showing 16 of 30, 14 more omitted`）。自动事件不因实体/生物移动而额外唤醒。
 - 未知/未来 kind 不会报错：实体画 `E`、生物画 `?`，并在计数、最近项和详情里保留原 kind 名称。
 
@@ -77,7 +77,7 @@
 每个绑定的智能体会通过 `ctx.systemPrompt.section()` 收到独立的提示词段，包含：
 
 - 当前 `worldId` 和 `actorId`；
-- 可用工具、坐标约定、完整地图 legend（含树/树莓丛/兔/鸟/狐、未知 kind 的 `E`/`?` 降级）和格内优先级；
+- 可用工具、坐标约定、完整地图 legend（含树/碎石/木桩/树莓丛/兔/鸟/狐、未知 kind 的 `E`/`?` 降级）和格内优先级；
 - 当前角色的完整注意力/事件策略（`wakeAt`、旧 per-type 规则、`attentionRules`、`retentionMaxEvents`）；
 - 注意力模型提醒：每个语义事件都会先写入持久化日志，低等级走脚本/记录、高等级才通知、L4 是 `[special]`；所有等级都能用 `adventure_events` 查看；不要把所有事件调成高等级，也不依赖逐次地形唤醒，可用定时器/调度或主动查日志稍后复查；
 - 多角色语义：其他人类和 AI 都是独立 controller，不是自己角色的延伸；

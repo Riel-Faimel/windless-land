@@ -115,10 +115,15 @@ test('map legend and cell priority are explicit and keep the original glyphs', (
   assert.equal(
     MAP_LEGEND,
     'A=you, H=other human, C=other AI, .=walkable, #=blocked, '
-    + 'T=tree, B=raspberry bush (mature), b=raspberry bush (immature), '
+    + 'T=tree, R=rock, S=stump, B=raspberry bush (mature), b=raspberry bush (immature), '
     + 'r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature',
   )
-  assert.equal(MAP_CELL_PRIORITY, 'A > H > C > T > B > b > f > r > v > E > ?')
+  assert.equal(MAP_CELL_PRIORITY, 'A > H > C > T > R > S > B > b > f > r > v > E > ?')
+  // Rock/stump glyphs must not collide with any existing marker.
+  for (const glyph of ['R', 'S']) {
+    assert.equal(MAP_CELL_PRIORITY.split(' > ').filter((item) => item === glyph).length, 1)
+    assert.ok(MAP_LEGEND.includes(`${glyph}=`))
+  }
 
   const text = formatState(baseState())
   assert.ok(text.includes(`Legend: ${MAP_LEGEND}`))
@@ -163,6 +168,41 @@ test('entities and creatures get distinct map glyphs while actors keep A/H/C', (
   const detailText = text.slice(detailStart)
   assert.ok(detailText.indexOf('tree (id tree-1)') < detailText.indexOf('rabbit (id rabbit-1)'))
   assert.ok(detailText.indexOf('rabbit (id rabbit-1)') < detailText.indexOf('raspberry_bush (immature) (id bush-i)'))
+})
+
+test('rock and stump use R/S glyphs case-insensitively and never show raspberry maturity fields', () => {
+  const state = baseState({
+    entities: [
+      // Kind matching is case-insensitive; stray raspberry-only fields on a rock are ignored.
+      { id: 'rock-1', kind: 'Rock', x: -2, y: 0, variant: 2, mature: false, regrowAt: 999 },
+      { id: 'stump-1', kind: 'STUMP', x: 2, y: 0, variant: 1 },
+    ],
+  })
+  const text = formatState(state)
+  const rows = mapBlock(text)
+  // x=-9..11, y=-5..5: rock at (-2,0) is col 7, human/self at cols 9/10, stump at col 11.
+  assert.equal(rows[5][7], 'R')
+  assert.equal(rows[5][8], '.')
+  assert.equal(rows[5][9], 'H')
+  assert.equal(rows[5][10], 'A')
+  assert.equal(rows[5][11], 'S')
+  assert.equal(rows[5].includes('E'), false)
+  assert.equal(text.includes('unknown entity "Rock"'), false)
+  assert.equal(text.includes('unknown entity "STUMP"'), false)
+  assert.ok(text.includes('Legend: A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, R=rock, S=stump,'))
+  assert.match(text, /Visible entities & creatures: 2 entities: rock 1, stump 1; 0 creatures\./)
+  assert.match(text, /- stump: at \(2, 0\), dx=\+1, dy=0, distance 1 \(id stump-1\)\./)
+  assert.match(text, /- rock: at \(-2, 0\), dx=-3, dy=0, distance 3 \(id rock-1\)\./)
+  const lines = text.split('\n')
+  const rockLine = lines.find((line) => line === '- rock (id rock-1) at (-2, 0), dx=-3, dy=0, distance 3')
+  const stumpLine = lines.find((line) => line === '- stump (id stump-1) at (2, 0), dx=+1, dy=0, distance 1')
+  assert.ok(rockLine, 'rock detail line must use the canonical lowercase kind and R priority data')
+  assert.ok(stumpLine, 'stump detail line must use the canonical lowercase kind')
+  for (const line of lines.filter((line) => /(?:^|\s)(rock|stump)(?:\s|$)/.test(line) || /\(id (?:rock|stump)-/.test(line))) {
+    assert.equal(line.includes('mature'), false, `rock/stump lines must not show maturity: ${line}`)
+    assert.equal(line.includes('regrowAt'), false, `rock/stump lines must not show regrowAt: ${line}`)
+    assert.equal(line.includes('immature'), false, `rock/stump lines must not show raspberry maturity: ${line}`)
+  }
 })
 
 test('unknown and malformed visible kinds degrade gracefully without NaN or crashes', () => {
@@ -222,8 +262,8 @@ test('one glyph per cell follows the documented overlap priority while details k
     bush('bm-4', 4, 0, true),
     bush('bi-4', 4, 0, false, 10),
     bush('bi-5', 5, 0, false, 10),
-    { id: 'ue-8', kind: 'rock', x: 8, y: 0 },
-    { id: 'ue-9', kind: 'rock', x: 9, y: 0 },
+    { id: 'ue-8', kind: 'crystal', x: 8, y: 0 },
+    { id: 'ue-9', kind: 'crystal', x: 9, y: 0 },
   ]
   const creatures = [
     creature('rabbit-6', 'rabbit', 6, 0),
@@ -251,7 +291,7 @@ test('one glyph per cell follows the documented overlap priority while details k
   const text = formatState(state)
   const rows = mapBlock(text)
   assert.equal(rows.length, 3)
-  // A > H > C > T > B > b > f > r > v > E > ?
+  // A > H > C > T > R > S > B > b > f > r > v > E > ?  (R/S are absent from this map)
   assert.equal(rows[1], 'AHCTBbfrvE?....')
 
   // 8 entities and 8 creatures: all 16 valid objects fit the detail limit.
@@ -267,6 +307,52 @@ test('one glyph per cell follows the documented overlap priority while details k
   // Even though the human/AI actors share cells with entities, all entities show.
   assert.ok(text.includes('tree (id t-2) at (2, 0)'))
   assert.ok(text.includes('raspberry_bush (mature) (id bm-3) at (3, 0)'))
+  assert.ok(text.includes('unknown entity "crystal"'))
+})
+
+test('rock/stump overlap actors, tree and bushes using the documented priority', () => {
+  const self = { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 0, y: 0, steps: 0 }
+  const state = baseState({
+    selfActorId: 'ai-1',
+    self,
+    actors: [
+      self,
+      { actorId: 'human-1', kind: 'human', name: 'Human', x: 1, y: 0, steps: 0 },
+      { actorId: 'ai-2', kind: 'ai', name: 'Other', x: 2, y: 0, steps: 0 },
+    ],
+    entities: [
+      // cell 0: A beats rock, stump and tree
+      tree('t-0', 0, 0), { id: 'r-0', kind: 'rock', x: 0, y: 0, variant: 0 }, { id: 's-0', kind: 'stump', x: 0, y: 0, variant: 0 },
+      // cell 1: H beats rock and tree
+      { id: 'r-1', kind: 'rock', x: 1, y: 0, variant: 1 }, tree('t-1', 1, 0),
+      // cell 2: C beats stump and mature bush
+      { id: 's-2', kind: 'stump', x: 2, y: 0, variant: 1 }, bush('b-2', 2, 0, true),
+      // cell 3: tree beats rock
+      tree('t-3', 3, 0), { id: 'r-3', kind: 'rock', x: 3, y: 0, variant: 2 },
+      // cell 4: rock beats stump
+      { id: 'r-4', kind: 'rock', x: 4, y: 0, variant: 3 }, { id: 's-4', kind: 'stump', x: 4, y: 0, variant: 2 },
+      // cell 5: stump beats mature bush
+      { id: 's-5', kind: 'stump', x: 5, y: 0, variant: 0 }, bush('b-5', 5, 0, true),
+    ],
+    creatures: [],
+    view: makeView({ x0: 0, y0: -1, width: 8, height: 3 }),
+  })
+  const text = formatState(state)
+  const rows = mapBlock(text)
+  // A > H > C > T > R > S > B > b > f > r > v > E > ?
+  assert.equal(rows[1], 'AHCTRS..')
+  assert.match(text, /Visible entities & creatures: 13 entities: rock 4, stump 4, tree 3, raspberry_bush \(mature\) 2; 0 creatures\./)
+  assert.equal(text.includes('more omitted'), false)
+  for (const id of [
+    't-0', 'r-0', 's-0', 'r-1', 't-1', 's-2', 'b-2',
+    't-3', 'r-3', 'r-4', 's-4', 's-5', 'b-5',
+  ]) {
+    assert.ok(text.includes(`(id ${id})`), `detail list must include overlapping object ${id}`)
+  }
+  assert.ok(text.includes('rock (id r-0) at (0, 0)'))
+  assert.ok(text.includes('stump (id s-0) at (0, 0)'))
+  assert.ok(text.includes('tree (id t-3) at (3, 0)'))
+  assert.ok(text.includes('raspberry_bush (mature) (id b-2) at (2, 0)'))
 })
 
 test('detail list is distance-sorted and capped with an omitted count', () => {
