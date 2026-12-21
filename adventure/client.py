@@ -22,7 +22,11 @@ from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
 from .terrain import AppearanceError, get_generator_appearance
 
-DEFAULT_TIMEOUT_SECONDS = 3.0
+#: Default HTTP timeout.  Slow terrain generation can take many seconds, so
+#: avoid treating a normal cold-tile build as a broken connection.  The desktop
+#: client performs its requests on a worker thread and therefore can afford
+#: this generous timeout without freezing the UI.
+DEFAULT_TIMEOUT_SECONDS = 30.0
 VIEW_MARGIN = 2
 
 
@@ -46,6 +50,77 @@ class SessionInfo:
     world_name: str
     generator: str
     seed: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionInfo:
+    """Immutable credentials used by the background client transport."""
+
+    base_url: str
+    world_id: str
+    host_token: str
+    controller_token: str
+    actor_id: str
+    timeout: float
+
+
+def _request_json(
+    base_url: str,
+    opener: urllib.request.OpenerDirector,
+    method: str,
+    path: str,
+    *,
+    token: str,
+    world_id: str | None = None,
+    body: dict[str, Any] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Perform one JSON request and return the decoded response envelope."""
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    if world_id:
+        headers["X-Adventure-World"] = world_id
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        base_url + path,
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as error:
+        message = f"服务端返回 HTTP {error.code}。"
+        code = None
+        try:
+            payload = json.loads(error.read().decode("utf-8"))
+            info = payload.get("error") or {}
+            message = info.get("message") or message
+            code = info.get("code")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            pass
+        raise RemoteWorldError(message, code=code, status=error.code) from error
+    except (urllib.error.URLError, OSError, TimeoutError) as error:
+        raise RemoteWorldError(
+            f"无法连接冒险世界服务端 {base_url}：{error}"
+        ) from error
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RemoteWorldError("服务端返回了无效的 JSON。") from error
+    if not isinstance(payload, dict):
+        raise RemoteWorldError("服务端返回了无效的响应。")
+    if payload.get("ok") is not True:
+        info = payload.get("error")
+        message = info.get("message") if isinstance(info, dict) else None
+        raise RemoteWorldError(message or "服务端拒绝了请求。")
+    return payload
 
 
 def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo:
@@ -155,51 +230,30 @@ class RemoteWorld:
         expected_world: bool = False,
     ) -> dict[str, Any]:
         used_token = token if token is not None else self._session.token
-        headers = {
-            "Accept": "application/json",
-            "Authorization": f"Bearer {used_token}",
-        }
-        if expected_world and self.world_id:
-            headers["X-Adventure-World"] = self.world_id
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(
-            self.base_url + path,
-            data=data,
-            headers=headers,
-            method=method,
+        return _request_json(
+            self.base_url,
+            self._opener,
+            method,
+            path,
+            token=used_token,
+            world_id=self.world_id if expected_world else None,
+            body=body,
+            timeout=self.timeout,
         )
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as error:
-            message = f"服务端返回 HTTP {error.code}。"
-            code = None
-            try:
-                payload = json.loads(error.read().decode("utf-8"))
-                info = payload.get("error") or {}
-                message = info.get("message") or message
-                code = info.get("code")
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-                pass
-            raise RemoteWorldError(message, code=code, status=error.code) from error
-        except (urllib.error.URLError, OSError, TimeoutError) as error:
-            raise RemoteWorldError(
-                f"无法连接冒险世界服务端 {self.base_url}：{error}"
-            ) from error
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise RemoteWorldError("服务端返回了无效的 JSON。") from error
-        if not isinstance(payload, dict):
-            raise RemoteWorldError("服务端返回了无效的响应。")
-        if payload.get("ok") is not True:
-            info = payload.get("error")
-            message = info.get("message") if isinstance(info, dict) else None
-            raise RemoteWorldError(message or "服务端拒绝了请求。")
-        return payload
+
+    def connection_info(self) -> ConnectionInfo:
+        """Return the immutable credentials needed by a background worker."""
+        token = self._require_controller()
+        if not self.actor_id:
+            raise RemoteWorldError("尚未加入世界；请先认领一个角色。")
+        return ConnectionInfo(
+            base_url=self.base_url,
+            world_id=self.world_id,
+            host_token=self._session.token,
+            controller_token=token,
+            actor_id=self.actor_id,
+            timeout=self.timeout,
+        )
 
     def _require_controller(self) -> str:
         if not self.actor_id or not self._controller_token:
@@ -406,7 +460,22 @@ def run_client(
         QMessageBox.critical(None, "无法加入世界", str(error))
         return 2
 
-    window = MainWindow(world)
+    # Network traffic after the initial join/view is owned by a background
+    # worker.  The window only sees predicted and corrected snapshots, so a
+    # slow terrain generation request can no longer freeze rendering/input.
+    from .client_session import ClientSession
+    from .remote_worker import RemoteConnection, RemoteWorker
+
+    session: ClientSession | None = None
+    try:
+        connection = RemoteConnection(world.connection_info())
+        worker = RemoteWorker(connection)
+        session = ClientSession(world, worker)
+        window = MainWindow(world, session=session)
+    except (WorldError, OSError) as error:
+        world.release_controller()
+        QMessageBox.critical(None, "无法启动客户端", str(error))
+        return 2
 
     def on_connection_lost(message: str) -> None:
         QMessageBox.critical(
@@ -424,6 +493,8 @@ def run_client(
     try:
         return app.exec()
     finally:
+        if session is not None:
+            session.stop()
         world.release_controller()
 
 

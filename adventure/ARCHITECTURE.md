@@ -69,6 +69,17 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `Client` 先用 host token 调用 `/api/controllers`，以 `{kind: "human", reuse: true}` 领取第一个空闲人类角色（没有则新建），再以自己的 controller token 读取视野和发送命令；退出时释放 controller。多个客户端可以同时领取不同角色。
 - `WorldListWindow` 展示世界列表、启动/停止世界、添加玩家；它不打开世界，只调用 `WorldCatalog` 和 `LocalGameSession`。
 
+## 客户端网络与预测
+
+桌面客户端的正式入口在首次同步加入、取得初始视野后，把后续网络操作交给后台线程：
+
+- `remote_worker.py` 的 `RemoteWorker` 只有一个守护线程，按顺序执行队列中的视野请求和移动命令；所有 HTTP 请求都通过 `_request_json` 发出。UI 线程通过 `poll()` 取回 `ViewEvent` / `MoveEvent`，不会等待服务端。
+- `client_session.py` 的 `ClientSession` 在 UI 线程维护权威自身位置和最多 3 个未确认预测步。每次移动先更新本地预测并排队发送一个单步命令；命令确认后按权威位置重新计算剩余预测，被地形或角色挡住时回滚并记录对应方向的重试冷却。确认顺序由 worker 的单线程队列保证。
+- 视野请求由 `ClientSession` 限频：默认最多约 0.5 秒一次，且始终最多一个在途；后台视野请求比可见视口多取 8 格边距，用来覆盖未确认预测和两次同步之间的移动。每次移动不再顺手请求整张视野，也不会因为按键自动重复发请求。
+- 预测窗口满、处于障碍冷却或正在重同步时只做本地重试计时，不发网络请求。窗口内未确认命令最多为 3 个，worker 一次只发送一个请求。
+- 网络错误不会让客户端退出：视野请求失败后下次限频重试并显示同步状态；移动命令失败（可能服务端已执行，也可能没有）时清空预测并请求一次新视野作为权威纠正，不盲目重发命令。默认单次 HTTP 超时为 30 秒，避免把慢区块生成误判成断线。
+- 没有 background session 时，`MainWindow` 仍可使用同步 `RemoteWorld` 路径（测试和截图脚本）。正式客户端始终通过 `run_client` 创建带 worker 的 `ClientSession`。
+
 ## 服务端和 API v3
 
 - **`GET /api/world`**：世界元数据、`worldId`、`worldName` 和全部角色。
@@ -115,12 +126,14 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`world.py`](world.py) | `World`、format 5、通用命令、view/observe 快照 |
 | [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |
+| [`remote_worker.py`](remote_worker.py) | 后台 HTTP 传输：顺序命令队列、限频视野请求、连接凭据 |
+| [`client_session.py`](client_session.py) | UI 线程预测/纠正状态机：最多 3 个预测步、视野合并、错误重同步 |
 | [`processes.py`](processes.py) | 服务端和多客户端进程管理、冻结构建、进程树关闭 |
 | [`launcher.py`](launcher.py) | 世界列表、启动/停止、添加本机玩家 |
 | [`ui.py`](ui.py) | PySide6 多角色画面、输入、动画和 HUD |
 | [`paths.py`](paths.py) | 源码/冻结版本数据路径 |
 | [`world_store.py`](world_store.py) | 世界目录和摘要 |
 | [`entrypoint.py`](entrypoint.py) | 单文件 exe 的 manager/server/client 分发 |
-| [`tests/`](tests/) | 多角色核心、API、客户端、UI、进程测试 |
+| [`tests/`](tests/) | 多角色核心、API、客户端、后台预测/纠正、UI、进程测试 |
 | [`../packaging/`](../packaging/) | PyInstaller 和 MSIX 资源 |
 | [`../adventure-plugin/`](../adventure-plugin/README.md) | DSH 多智能体角色插件 |

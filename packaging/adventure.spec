@@ -14,6 +14,8 @@ hiddenimports = [
     "adventure.entrypoint",
     "adventure.server",
     "adventure.client",
+    "adventure.client_session",
+    "adventure.remote_worker",
     "adventure.launcher",
     "adventure.ui",
     "adventure.api",

@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import time
 import unittest
 from importlib.util import find_spec
@@ -19,6 +20,8 @@ from PySide6.QtWidgets import QApplication
 
 from adventure.api import GameApiServer
 from adventure.client import RemoteWorld
+from adventure.client_session import ClientSession
+from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.terrain import VARIANTS_PER_TERRAIN, get_generator_appearance
 from adventure.ui import (
     CELL_SIZE,
@@ -553,6 +556,121 @@ class WadingCanvasTests(_QtTestCase):
         self.assertNotAlmostEqual(expected["self"], expected["human-2"])
         self.assertNotAlmostEqual(expected["self"], expected["ai-1"])
         self.assertNotAlmostEqual(expected["human-2"], expected["ai-1"])
+
+
+class _GatedConnection:
+    """Wrap a real connection and hold move responses until the test releases them."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.move_started = threading.Event()
+        self.release_moves = threading.Event()
+        self.move_calls = 0
+        self.view_calls = 0
+
+    def view(self, cols: int, rows: int):
+        self.view_calls += 1
+        return self.inner.view(cols, rows)
+
+    def move(self, request_id: int, dx: int, dy: int, steps: int):
+        self.move_calls += 1
+        self.move_started.set()
+        if not self.release_moves.wait(10.0):
+            raise TimeoutError("test connection gate timed out")
+        return self.inner.move(request_id, dx, dy, steps)
+
+
+class AsyncSessionUiTests(unittest.TestCase):
+    """Exercise the production background-worker/prediction path."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        apply_dark_theme(cls.app)
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.json"
+        self.session_file = Path(self.temp.name) / "session.json"
+        self.world = World.create("performance", self.save_path, name="异步 UI 测试世界")
+        self.server = GameApiServer(self.world, self.session_file)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.remote = RemoteWorld(self.session_file)
+        self.remote.join_as_human()
+        self.remote.refresh_view(33, 20)
+        self.connection = _GatedConnection(
+            RemoteConnection(self.remote.connection_info())
+        )
+        self.worker = RemoteWorker(self.connection)
+        self.session = ClientSession(
+            self.remote,
+            self.worker,
+            max_predicted_steps=3,
+        )
+        self.window = MainWindow(self.remote, session=self.session)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self) -> None:
+        self.connection.release_moves.set()
+        self.window.close()
+        self.app.processEvents()
+        self.remote.release_controller()
+
+    def _server_actor(self):
+        return self.world.require_actor(self.remote.actor_id)
+
+    def _wait_until(self, predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            QTest.qWait(20)
+        return predicate()
+
+    def test_prediction_is_nonblocking_bounded_and_corrected(self) -> None:
+        QTest.keyPress(self.canvas, Qt.Key.Key_Right)
+        self.assertTrue(
+            self._wait_until(self.connection.move_started.is_set),
+            "the worker never started the first move",
+        )
+        self.assertTrue(
+            self._wait_until(lambda: self.session.pending_count == 3),
+            "the client did not reach its prediction window",
+        )
+        # The server response is still gated, but the UI already walked three
+        # predicted cells and kept processing timers/paint events.
+        self.assertEqual(self._server_actor().x, 0)
+        self.assertEqual((self.remote.self_actor.x, self.session.pending_count), (3, 3))
+        self.assertEqual(self.connection.move_calls, 1)
+        QTest.qWait(300)
+        self.assertEqual((self.remote.self_actor.x, self.session.pending_count), (3, 3))
+        self.assertEqual(self._server_actor().x, 0)
+        self.assertEqual(self.connection.move_calls, 1)
+
+        # Release the key first; the three queued steps must still reach the
+        # server, and no extra commands may be created by the hold timer.
+        QTest.keyRelease(self.canvas, Qt.Key.Key_Right)
+        self.connection.release_moves.set()
+        self.assertTrue(
+            self._wait_until(lambda: self._server_actor().x == 3),
+            "queued predicted moves did not reach the server",
+        )
+        self.assertTrue(
+            self._wait_until(lambda: self.session.pending_count == 0),
+            "server acknowledgements did not reconcile the prediction queue",
+        )
+        QTest.qWait(100)
+        self.assertEqual(self.connection.move_calls, 3)
+        self.assertEqual(self.remote.self_actor.x, 3)
+        self.assertEqual(self.session.status, None)
+        self.assertIsNone(self.window._last_session_status)
 
 
 class InputHandlingTests(_QtTestCase):

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from .errors import WorldError
+from .client_session import ClientSession
 from .terrain import CHUNK_SIZE, VARIANTS_PER_TERRAIN, get_generator_appearance
 
 if TYPE_CHECKING:
@@ -318,9 +319,16 @@ class GameCanvas(QWidget):
     chunkBordersChanged = Signal(bool)
     movementBlocked = Signal(str)
 
-    def __init__(self, world: RemoteWorld, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        world: RemoteWorld,
+        parent: QWidget | None = None,
+        *,
+        session: ClientSession | None = None,
+    ) -> None:
         super().__init__(parent)
         self.world = world
+        self.session = session
         self._self_id = world.actor_id
         self.show_chunk_borders = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -362,10 +370,16 @@ class GameCanvas(QWidget):
         if self.world is None:
             return
         cols, rows = self.view_size()
-        try:
-            self.world.refresh_view(cols, rows)
-        except (WorldError, OSError) as error:
-            self.worldError.emit(str(error))
+        if self.session is not None:
+            # The session/worker owns all network traffic; this only asks for
+            # a fresh periodic view and never waits for the server here.
+            self.session.set_view_size(cols, rows)
+            self.session.request_view()
+        else:
+            try:
+                self.world.refresh_view(cols, rows)
+            except (WorldError, OSError) as error:
+                self.worldError.emit(str(error))
         self.update()
         self.worldChanged.emit()
 
@@ -515,6 +529,28 @@ class GameCanvas(QWidget):
             return
         direction = self._held_direction()
         if direction == (0, 0):
+            return
+        if self.session is not None:
+            # Predict locally and let the background worker confirm/correct.
+            # Rejected requests only schedule a local retry; they never touch
+            # the network themselves.
+            decision = self.session.try_step(*direction)
+            if decision.accepted:
+                self._sync_motion_targets(time.monotonic())
+                self.update()
+                self.worldChanged.emit()
+                self._schedule_held_move()
+            elif decision.retry_after_seconds is not None:
+                self._move_repeat_timer.start(
+                    max(
+                        1,
+                        int(
+                            math.ceil(
+                                decision.retry_after_seconds * 1000.0
+                            )
+                        ),
+                    )
+                )
             return
         result = self._send_move(direction)
         if result is None:
@@ -1555,9 +1591,16 @@ class GameCanvas(QWidget):
 class MainWindow(QMainWindow):
     connectionLost = Signal(str)
 
-    def __init__(self, world: RemoteWorld) -> None:
+    def __init__(
+        self,
+        world: RemoteWorld,
+        *,
+        session: ClientSession | None = None,
+    ) -> None:
         super().__init__()
         self.world = world
+        self.session = session
+        self._last_session_status: str | None = None
         self._quit_action: QAction | None = None
         self._help_action: QAction | None = None
         self._known_revision = world.revision
@@ -1569,7 +1612,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.canvas = GameCanvas(world, central)
+        self.canvas = GameCanvas(world, central, session=session)
         self.canvas.worldChanged.connect(self._refresh_hud)
         self.canvas.worldError.connect(self._on_world_error)
         self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
@@ -1578,6 +1621,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.canvas, 1)
         root.addWidget(self._build_bottombar(central))
         self.canvas.movementBlocked.connect(self._on_movement_blocked)
+        if session is not None:
+            session.on_blocked = self._on_movement_blocked
+            session.start()
+            self._last_session_status = session.status
         self._hint_timer = QTimer(self)
         self._hint_timer.setSingleShot(True)
         self._hint_timer.setInterval(1600)
@@ -1590,10 +1637,23 @@ class MainWindow(QMainWindow):
 
         self._install_shortcuts()
         self._refresh_hud()
-        self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(120)
-        self._poll_timer.timeout.connect(self._poll_world)
-        self._poll_timer.start()
+        self._poll_timer: QTimer | None = None
+        self._session_pump_timer: QTimer | None = None
+        self._session_view_timer: QTimer | None = None
+        if session is None:
+            self._poll_timer = QTimer(self)
+            self._poll_timer.setInterval(120)
+            self._poll_timer.timeout.connect(self._poll_world)
+            self._poll_timer.start()
+        else:
+            self._session_pump_timer = QTimer(self)
+            self._session_pump_timer.setInterval(33)
+            self._session_pump_timer.timeout.connect(self._pump_session)
+            self._session_pump_timer.start()
+            self._session_view_timer = QTimer(self)
+            self._session_view_timer.setInterval(120)
+            self._session_view_timer.timeout.connect(self._request_session_view)
+            self._session_view_timer.start()
         self.canvas.setFocus()
 
     # -------------------------------------------------------------- chrome
@@ -1792,10 +1852,13 @@ class MainWindow(QMainWindow):
         generated = f"已生成 {world.chunk_count} 块"
         if world.last_view_generated > 0:
             generated += f"   ·   新增 {world.last_view_generated}"
-        self.stats_label.setText(
+        stats = (
             f"位置  ({px}, {py})   ·   角色 {world.actor_count}   ·   "
             f"区块  ({cx}, {cy})   ·   {generated}"
         )
+        if self.session is not None and self.session.status:
+            stats += f"   ·   网络：{self.session.status}"
+        self.stats_label.setText(stats)
         path_text = self._display_save_path()
         if len(path_text) > 44:
             path_text = "…" + path_text[-43:]
@@ -1824,6 +1887,25 @@ class MainWindow(QMainWindow):
         if speech != self._speech_signature_value:
             self._speech_signature_value = speech
             self.canvas.update()
+
+    def _pump_session(self) -> None:
+        """Apply background network results without blocking the UI thread."""
+        session = self.session
+        if session is None:
+            return
+        changed = session.pump()
+        status = session.status
+        if status != self._last_session_status:
+            self._last_session_status = status
+            changed = True
+        if changed:
+            self._refresh_hud()
+            self._speech_signature_value = self._speech_signature()
+            self.canvas.update()
+
+    def _request_session_view(self) -> None:
+        if self.session is not None:
+            self.session.request_view()
 
     def _speech_signature(self) -> tuple[tuple[str, str], ...]:
         entries: list[tuple[str, str]] = []
@@ -1873,5 +1955,13 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.canvas.setFocus)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
-        self._poll_timer.stop()
+        for timer in (
+            self._poll_timer,
+            self._session_pump_timer,
+            self._session_view_timer,
+        ):
+            if timer is not None:
+                timer.stop()
+        if self.session is not None:
+            self.session.stop()
         super().closeEvent(event)
