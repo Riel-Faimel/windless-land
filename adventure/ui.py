@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 CELL_SIZE = 30
 WINDOW_TITLE = "冒险世界"
-HINT_TEXT = "方向键 移动   ·   C 区块边界   ·   F1 帮助"
+HINT_TEXT = "方向键 / WASD 移动   ·   C 区块边界   ·   F1 帮助"
 WALK_ANIM_BASE_SECONDS = 0.12
 WALK_ANIM_SECONDS_PER_CELL = 0.035
 WALK_ANIM_MAX_SECONDS = 0.55
@@ -67,7 +67,19 @@ DIRECTIONS = {
     Qt.Key.Key_Right: (1, 0),
     Qt.Key.Key_Up: (0, -1),
     Qt.Key.Key_Down: (0, 1),
+    Qt.Key.Key_A: (-1, 0),
+    Qt.Key.Key_D: (1, 0),
+    Qt.Key.Key_W: (0, -1),
+    Qt.Key.Key_S: (0, 1),
 }
+
+_MOVE_BLOCKING_MODIFIERS = (
+    Qt.KeyboardModifier.ControlModifier
+    | Qt.KeyboardModifier.AltModifier
+    | Qt.KeyboardModifier.MetaModifier
+)
+#: Retry period while a held direction is blocked by a movable actor.
+MOVE_BLOCKED_RETRY_MS = 160
 
 
 def _normalize_walk_scale(value: object) -> float:
@@ -328,6 +340,10 @@ class GameCanvas(QWidget):
         self._motion_timer = QTimer(self)
         self._motion_timer.setInterval(WALK_ANIM_FRAME_MS)
         self._motion_timer.timeout.connect(self._on_motion_tick)
+        self._held_move_keys: set[int] = set()
+        self._move_repeat_timer = QTimer(self)
+        self._move_repeat_timer.setSingleShot(True)
+        self._move_repeat_timer.timeout.connect(self._repeat_held_move)
         self._reset_motions()
 
     def sizeHint(self) -> QSize:
@@ -366,6 +382,8 @@ class GameCanvas(QWidget):
             for actor in getattr(self.world, "actors", ())
         }
         self._motion_timer.stop()
+        self._held_move_keys.clear()
+        self._move_repeat_timer.stop()
 
     def _walk_scale_for_path(
         self,
@@ -426,15 +444,20 @@ class GameCanvas(QWidget):
         self.chunkBordersChanged.emit(self.show_chunk_borders)
         self.update()
 
-    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
-        if event.key() == Qt.Key.Key_C and event.modifiers() == Qt.KeyboardModifier.NoModifier:
-            self.toggle_chunk_borders()
-            event.accept()
-            return
-        direction = DIRECTIONS.get(event.key())
-        if direction is None:
-            super().keyPressEvent(event)
-            return
+    def _held_direction(self) -> tuple[int, int]:
+        """Return the combined direction of all currently held keys."""
+        horizontal = 0
+        vertical = 0
+        for key in self._held_move_keys:
+            dx, dy = DIRECTIONS[key]
+            horizontal += dx
+            vertical += dy
+        return (
+            (horizontal > 0) - (horizontal < 0),
+            (vertical > 0) - (vertical < 0),
+        )
+
+    def _send_move(self, direction: tuple[int, int]) -> dict | None:
         cols, rows = self.view_size()
         try:
             response = self.world.command({
@@ -447,15 +470,107 @@ class GameCanvas(QWidget):
         except (WorldError, OSError) as error:
             self.worldError.emit(str(error))
             result = None
-        if result is not None and int(result.get("moved", 0)) == 0:
-            blocked = result.get("blockedBy") or {}
-            if blocked.get("kind") == "actor":
-                self.movementBlocked.emit(f"{blocked.get('name') or '其他角色'} 挡住了去路")
-            elif blocked.get("kind") == "terrain":
-                self.movementBlocked.emit("地形挡住了去路")
+        if result is not None:
+            if int(result.get("moved", 0)) == 0:
+                blocked = result.get("blockedBy") or {}
+                if blocked.get("kind") == "actor":
+                    self.movementBlocked.emit(
+                        f"{blocked.get('name') or '其他角色'} 挡住了去路"
+                    )
+                elif blocked.get("kind") == "terrain":
+                    self.movementBlocked.emit("地形挡住了去路")
+            self._sync_motion_targets(time.monotonic())
         self.update()
         self.worldChanged.emit()
-        event.accept()
+        return result
+
+    def _schedule_held_move(self) -> None:
+        """Schedule the next held-key step for when this step finishes."""
+        if not self._held_move_keys:
+            return
+        now = time.monotonic()
+        motion = self._motions.get(self._self_id)
+        remaining = 0.0
+        if motion is not None:
+            remaining = motion.started_at + motion.duration - now
+        if remaining <= 0.0:
+            # No pending motion was observed; wait for a normal single-cell
+            # animation rather than sending a burst of commands.
+            remaining = WALK_ANIM_BASE_SECONDS + WALK_ANIM_SECONDS_PER_CELL
+        self._move_repeat_timer.start(
+            max(1, int(math.ceil(remaining * 1000.0)))
+        )
+
+    def _repeat_held_move(self) -> None:
+        """Send one step for the currently held direction keys.
+
+        The OS key auto-repeat is deliberately ignored.  Repeating is driven
+        by a single-shot timer scheduled from the visual step duration, so a
+        held key dispatches one command per completed (or nearly completed)
+        animation instead of flooding the client with commands that retarget
+        the motion every few milliseconds.
+        """
+        self._move_repeat_timer.stop()
+        if not self._held_move_keys:
+            return
+        direction = self._held_direction()
+        if direction == (0, 0):
+            return
+        result = self._send_move(direction)
+        if result is None:
+            return
+        if int(result.get("moved", 0)) > 0:
+            self._schedule_held_move()
+            return
+        blocked = result.get("blockedBy") or {}
+        if blocked.get("kind") == "actor":
+            # A movable actor may clear the cell; retry at a low rate.
+            self._move_repeat_timer.start(MOVE_BLOCKED_RETRY_MS)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        key = event.key()
+        modifiers = event.modifiers()
+        if key == Qt.Key.Key_C and modifiers == Qt.KeyboardModifier.NoModifier:
+            if not event.isAutoRepeat():
+                self.toggle_chunk_borders()
+            event.accept()
+            return
+        if key in DIRECTIONS:
+            if modifiers & _MOVE_BLOCKING_MODIFIERS:
+                super().keyPressEvent(event)
+                return
+            event.accept()
+            if event.isAutoRepeat():
+                # The repeat timer owns held-key movement; Qt's platform key
+                # repeat would otherwise queue commands much faster than the
+                # walk animation can consume them.
+                return
+            self._held_move_keys.add(key)
+            if self._held_direction() == (0, 0):
+                self._move_repeat_timer.stop()
+            else:
+                self._repeat_held_move()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.key() in DIRECTIONS:
+            event.accept()
+            if event.isAutoRepeat():
+                return
+            self._held_move_keys.discard(event.key())
+            if self._held_direction() != (0, 0):
+                if not self._move_repeat_timer.isActive():
+                    self._repeat_held_move()
+            else:
+                self._move_repeat_timer.stop()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._held_move_keys.clear()
+        self._move_repeat_timer.stop()
+        super().focusOutEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
@@ -1742,7 +1857,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "操作说明",
-            "方向键：上下左右移动一格\n"
+            "方向键或 WASD：移动一格；按住可连续移动，同时按住两个方向可斜向移动\n"
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "F1 或“?”：操作说明\n\n"
             "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"

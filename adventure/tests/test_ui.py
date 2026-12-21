@@ -12,8 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
     os.environ["QT_QPA_FONTDIR"] = r"C:\Windows\Fonts"
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QImage, QKeyEvent, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -96,6 +96,39 @@ class WorldUiTests(unittest.TestCase):
         loaded_actor = loaded.require_actor(self.remote.actor_id)
         self.assertEqual((loaded_actor.x, loaded_actor.y, loaded_actor.steps), (2, -1, 3))
 
+    def test_wasd_keys_move_and_the_server_persists(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_D)
+        QTest.keyClick(self.canvas, Qt.Key.Key_A)
+        QTest.keyClick(self.canvas, Qt.Key.Key_W)
+        QTest.keyClick(self.canvas, Qt.Key.Key_S)
+        self.app.processEvents()
+
+        actor = self._actor()
+        self.assertEqual((actor.x, actor.y, actor.steps), (0, 0, 4))
+        loaded = World.load(self.save_path)
+        loaded_actor = loaded.require_actor(self.remote.actor_id)
+        self.assertEqual(
+            (loaded_actor.x, loaded_actor.y, loaded_actor.steps),
+            (0, 0, 4),
+        )
+
+    def test_holding_a_direction_key_repeats_at_walk_cadence(self) -> None:
+        QTest.keyPress(self.canvas, Qt.Key.Key_Right)
+        self.app.processEvents()
+        self.assertEqual(self._actor().x, 1)
+        self.assertGreaterEqual(self.canvas._move_repeat_timer.interval(), 100)
+        QTest.qWait(240)
+        moved_while_held = self._actor().x
+        # The old OS key-repeat path produced dozens of moves in this window.
+        self.assertGreaterEqual(moved_while_held, 2)
+        self.assertLessEqual(moved_while_held, 5)
+        QTest.keyRelease(self.canvas, Qt.Key.Key_Right)
+        self.app.processEvents()
+        released_x = self._actor().x
+        QTest.qWait(280)
+        self.assertEqual(self._actor().x, released_x)
+        self.assertFalse(self.canvas._move_repeat_timer.isActive())
+
     def test_walking_generates_new_chunks_and_persists_them(self) -> None:
         initial_chunks = self.world.chunk_count
         for _ in range(60):
@@ -153,7 +186,7 @@ class WorldUiTests(unittest.TestCase):
         self.assertEqual((actor.x, actor.y), (0, 0))
         self.assertIn("DeepSeek", self.window.hint_label.text())
         self.window._restore_hint()
-        self.assertIn("方向键 移动", self.window.hint_label.text())
+        self.assertIn("方向键 / WASD 移动", self.window.hint_label.text())
 
     def test_actor_motion_interpolates_and_finishes(self) -> None:
         motion = _ActorMotion(0, 0, 100.0)
@@ -217,6 +250,7 @@ class _FakeWorld:
         self.actors = tuple(actors)
         self._tiles = dict(tiles or {})
         self.tile_reads: list[tuple[int, int]] = []
+        self.commands: list[dict] = []
 
     @property
     def self_actor(self):
@@ -234,6 +268,28 @@ class _FakeWorld:
 
     def refresh_view(self, cols: int, rows: int) -> int:
         return 0
+
+    def command(self, command: dict) -> dict:
+        self.commands.append(dict(command))
+        actor = self.self_actor
+        if actor is None or command.get("action") != "move":
+            return {
+                "actorId": self.actor_id,
+                "result": {"moved": 0, "blockedBy": None, "generated": 0},
+            }
+        dx = int(command.get("dx", 0))
+        dy = int(command.get("dy", 0))
+        steps = int(command.get("steps", 1))
+        moved = 0
+        for _ in range(steps):
+            actor.x += dx
+            actor.y += dy
+            actor.steps += 1
+            moved += 1
+        return {
+            "actorId": actor.actor_id,
+            "result": {"moved": moved, "blockedBy": None, "generated": 0},
+        }
 
 
 def _actor(
@@ -497,6 +553,89 @@ class WadingCanvasTests(_QtTestCase):
         self.assertNotAlmostEqual(expected["self"], expected["human-2"])
         self.assertNotAlmostEqual(expected["self"], expected["ai-1"])
         self.assertNotAlmostEqual(expected["human-2"], expected["ai-1"])
+
+
+class InputHandlingTests(_QtTestCase):
+    """Keyboard control behavior for arrow keys and WASD."""
+
+    def setUp(self) -> None:
+        self.actor = _actor("self", x=0, y=0)
+        self.world = _FakeWorld([self.actor])
+        self.canvas = GameCanvas(self.world)
+        self.canvas.resize(330, 210)
+
+    def tearDown(self) -> None:
+        self.canvas._move_repeat_timer.stop()
+        self.canvas._motion_timer.stop()
+        self.canvas.close()
+
+    def _send(
+        self,
+        event_type: QEvent.Type,
+        key: Qt.Key,
+        *,
+        autorepeat: bool = False,
+    ) -> None:
+        QApplication.sendEvent(
+            self.canvas,
+            QKeyEvent(
+                event_type,
+                key,
+                Qt.KeyboardModifier.NoModifier,
+                "",
+                autorepeat,
+                1,
+            ),
+        )
+
+    def test_autorepeat_does_not_flood_commands(self) -> None:
+        self._send(QEvent.Type.KeyPress, Qt.Key.Key_Right)
+        self.assertEqual(len(self.world.commands), 1)
+        self.assertEqual(self.actor.x, 1)
+        for _ in range(10):
+            self._send(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Right,
+                autorepeat=True,
+            )
+        self.assertEqual(len(self.world.commands), 1)
+        self.assertEqual(self.actor.x, 1)
+        self.assertTrue(self.canvas._move_repeat_timer.isActive())
+
+        self._send(QEvent.Type.KeyRelease, Qt.Key.Key_Right)
+        self.assertFalse(self.canvas._move_repeat_timer.isActive())
+        self.assertFalse(self.canvas._held_move_keys)
+
+    def test_arrow_and_wasd_keys_combine_into_diagonal(self) -> None:
+        self._send(QEvent.Type.KeyPress, Qt.Key.Key_Left)
+        self._send(QEvent.Type.KeyPress, Qt.Key.Key_W)
+        self.assertEqual(self.canvas._held_direction(), (-1, -1))
+        directions = [
+            (command.get("dx"), command.get("dy"))
+            for command in self.world.commands
+        ]
+        self.assertIn((-1, -1), directions)
+        self.assertEqual((self.actor.x, self.actor.y), (-2, -1))
+        self._send(QEvent.Type.KeyRelease, Qt.Key.Key_Left)
+        self._send(QEvent.Type.KeyRelease, Qt.Key.Key_W)
+        self.assertFalse(self.canvas._move_repeat_timer.isActive())
+
+    def test_held_key_repeats_after_the_visual_step(self) -> None:
+        self._send(QEvent.Type.KeyPress, Qt.Key.Key_Right)
+        motion = self.canvas._motions["self"]
+        self.assertGreater(motion.duration, 0.0)
+        self.assertTrue(self.canvas._move_repeat_timer.isActive())
+        interval = self.canvas._move_repeat_timer.interval()
+        self.assertGreaterEqual(interval, int(motion.duration * 500))
+        self.assertLessEqual(interval, int(motion.duration * 1000) + 1)
+
+        QTest.qWait(240)
+        self.assertGreaterEqual(len(self.world.commands), 2)
+        self._send(QEvent.Type.KeyRelease, Qt.Key.Key_Right)
+        count = len(self.world.commands)
+        QTest.qWait(280)
+        self.assertEqual(len(self.world.commands), count)
+        self.assertFalse(self.canvas._move_repeat_timer.isActive())
 
 
 if __name__ == "__main__":
