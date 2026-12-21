@@ -984,6 +984,8 @@ class LocalMapUiTests(_QtTestCase):
                 "regrowAt": 123.0,
             },
             {"id": "boulder:1", "kind": "boulder", "x": 9, "y": 5, "variant": 0},
+            {"id": "rock:1", "kind": "rock", "x": 10, "y": 5, "variant": 3},
+            {"id": "stump:1", "kind": "stump", "x": 11, "y": 5, "variant": 2},
         ]
         creatures = [
             {
@@ -1045,7 +1047,7 @@ class LocalMapUiTests(_QtTestCase):
             "x -75…85",
             "y -46…54",
             "角色 4",
-            "实体 4",
+            "实体 6",
             "生物 4",
             "版本 42",
         ):
@@ -1067,6 +1069,8 @@ class LocalMapUiTests(_QtTestCase):
                 "树",
                 "树莓丛（成熟）",
                 "树莓丛（未成熟）",
+                "岩石",
+                "树桩",
                 "兔",
                 "鸟",
                 "狐",
@@ -1089,6 +1093,8 @@ class LocalMapUiTests(_QtTestCase):
             "tree",
             "bush_mature",
             "bush_immature",
+            "rock",
+            "stump",
             "rabbit",
             "bird",
             "fox",
@@ -1098,6 +1104,13 @@ class LocalMapUiTests(_QtTestCase):
                 self.assertIn(marker, recorded)
         self.assertGreaterEqual(recorded.count("unknown"), 3)
         self.assertEqual(recorded.count("self"), 1)
+        # Map layers: rock/stump < bushes < trees < creatures < actors < self.
+        self.assertLess(recorded.index("rock"), recorded.index("bush_mature"))
+        self.assertLess(recorded.index("stump"), recorded.index("bush_immature"))
+        self.assertLess(recorded.index("bush_mature"), recorded.index("tree"))
+        self.assertLess(recorded.index("tree"), recorded.index("rabbit"))
+        self.assertLess(recorded.index("rabbit"), recorded.index("actor_human"))
+        self.assertLess(recorded.index("actor_ai"), recorded.index("self"))
 
     def test_every_legend_symbol_paints_pixels(self) -> None:
         for marker, label in _MAP_LEGEND_MARKERS:

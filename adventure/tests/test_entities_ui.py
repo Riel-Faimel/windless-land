@@ -173,6 +173,90 @@ class EntitySpriteTests(unittest.TestCase):
         )
         self.assertNotEqual(first, later)
 
+    def test_rock_and_stump_variants_render_distinctly(self) -> None:
+        rock_images: list[bytes] = []
+        for variant in range(4):
+            rock = SimpleNamespace(
+                entity_id=f"rock:{variant}",
+                kind="rock",
+                x=3,
+                y=4,
+                variant=variant,
+            )
+            image = self._render(
+                lambda painter, now, rock=rock: self.canvas._draw_rock(
+                    painter, 60.0, 70.0, rock, now
+                ),
+                10.0,
+            )
+            self.assertTrue(any(image))
+            rock_images.append(image)
+        self.assertEqual(len(set(rock_images)), 4)
+
+        stump_images: list[bytes] = []
+        for variant in range(3):
+            stump = SimpleNamespace(
+                entity_id=f"stump:{variant}",
+                kind="stump",
+                x=3,
+                y=4,
+                variant=variant,
+            )
+            image = self._render(
+                lambda painter, now, stump=stump: self.canvas._draw_stump(
+                    painter, 60.0, 70.0, stump, now
+                ),
+                10.0,
+            )
+            self.assertTrue(any(image))
+            stump_images.append(image)
+        self.assertEqual(len(set(stump_images)), 3)
+        self.assertTrue(set(rock_images).isdisjoint(set(stump_images)))
+
+    def test_scenery_draws_rocks_and_stumps_below_bushes_and_trees(self) -> None:
+        entities = (
+            SimpleNamespace(entity_id="tree:order", kind="tree", x=1, y=4, variant=0),
+            SimpleNamespace(
+                entity_id="bush:order",
+                kind="raspberry_bush",
+                x=2,
+                y=4,
+                variant=0,
+                mature=True,
+                regrow_at=None,
+            ),
+            SimpleNamespace(entity_id="rock:order", kind="rock", x=3, y=4, variant=2),
+            SimpleNamespace(entity_id="stump:order", kind="stump", x=4, y=4, variant=1),
+        )
+        canvas = GameCanvas(_FakeWorld(entities=entities))
+        calls: list[tuple[str, int]] = []
+        canvas._draw_rock = lambda painter, cx, cy, entity, now: calls.append(
+            ("rock", int(entity.variant))
+        )
+        canvas._draw_stump = lambda painter, cx, cy, entity, now: calls.append(
+            ("stump", int(entity.variant))
+        )
+        canvas._draw_raspberry_bush = lambda painter, cx, cy, entity, now: calls.append(
+            ("bush", int(entity.variant))
+        )
+        canvas._draw_tree = lambda painter, cx, cy, entity, now: calls.append(
+            ("tree", int(entity.variant))
+        )
+        image = QImage(120, 120, QImage.Format.Format_ARGB32)
+        image.fill(0)
+        painter = QPainter(image)
+        try:
+            canvas._draw_scenery(painter, 10.0, -2.0, -1.0, 0, 0, 8, 6)
+        finally:
+            painter.end()
+        self.assertEqual(
+            calls,
+            [("rock", 2), ("stump", 1), ("bush", 0), ("tree", 0)],
+        )
+        canvas._motion_timer.stop()
+        canvas._ambient_timer.stop()
+        canvas.close()
+
     def test_rabbit_bird_and_fox_sprites_render_and_animate(self) -> None:
         draw_functions = {
             "rabbit": self.canvas._draw_rabbit,
@@ -260,6 +344,8 @@ class EntityCanvasIntegrationTests(unittest.TestCase):
                     "mature": True,
                     "regrowAt": None,
                 },
+                {"id": "rock:ui", "kind": "rock", "x": 10, "y": 8, "variant": 3},
+                {"id": "stump:ui", "kind": "stump", "x": 11, "y": 9, "variant": 2},
             ],
         }
         ecology = {
@@ -333,7 +419,8 @@ class EntityCanvasIntegrationTests(unittest.TestCase):
         self.remote.release_controller()
 
     def test_real_world_entities_and_creatures_render_with_ambient_animation(self) -> None:
-        self.assertGreaterEqual(self.remote.entity_count, 2)
+        self.assertGreaterEqual(self.remote.entity_count, 4)
+        self.assertTrue({"rock", "stump"}.issubset({entity.kind for entity in self.remote.entities}))
         self.assertGreaterEqual(self.remote.creature_count, 3)
         self.assertIn("rabbit:ui", self.canvas._creature_motions)
         self.assertIn("bird:ui", self.canvas._creature_motions)
