@@ -47,10 +47,12 @@ class RemoteWorldTests(unittest.TestCase):
         self.assertEqual(session.world_name, "客户端测试世界")
         self.assertEqual(session.seed, "client-seed")
         self.assertEqual(session.world_id, self.world.world_id)
+        self.assertEqual(session.generator, self.world.generator_id)
         self.assertEqual(session.port, self.server.port)
 
         remote = RemoteWorld(self.session_file)
         self.assertEqual(remote.name, "客户端测试世界")
+        self.assertEqual(remote.generator, self.world.generator_id)
         with self.assertRaises(RemoteWorldError):
             remote.refresh_view(20, 10)
         claim = remote.join_as_human()
@@ -152,6 +154,21 @@ class RemoteWorldTests(unittest.TestCase):
         )
         with self.assertRaises(RemoteWorldError):
             read_session(wrong_version)
+
+        missing_generator = Path(self.temp.name) / "missing-generator.json"
+        missing_generator.write_text(json.dumps({
+            "app": "yam-adventure",
+            "apiVersion": API_VERSION,
+            "host": "127.0.0.1",
+            "port": 1,
+            "token": "token",
+            "savePath": str(self.save_path),
+            "worldId": "world",
+            "worldName": "World",
+            "seed": "seed",
+        }), encoding="utf-8")
+        with self.assertRaises(RemoteWorldError):
+            read_session(missing_generator)
 
     def test_child_commands_switch_to_modes_when_running_as_a_frozen_exe(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

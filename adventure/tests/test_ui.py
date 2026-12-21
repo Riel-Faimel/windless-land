@@ -84,6 +84,11 @@ class WorldUiTests(unittest.TestCase):
         self.assertEqual((loaded.require_actor(self.remote.actor_id).x, loaded.require_actor(self.remote.actor_id).y), (60, 0))
         self.assertEqual(set(loaded.chunks), set(self.world.chunks))
 
+    def test_all_grass_and_river_variants_are_rendered(self) -> None:
+        self.assertEqual(self.remote.generator, "terrain-v1")
+        self.assertTrue({0, 1, 2, 3, 16, 17, 18, 19}.issubset(self.canvas._tile_pixmaps))
+        self.assertTrue(all(not pixmap.isNull() for pixmap in self.canvas._tile_pixmaps.values()))
+
     def test_chunk_boundary_button_and_c_key_toggle_overlay(self) -> None:
         self.assertFalse(self.canvas.show_chunk_borders)
         self.window.chunk_button.click()

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .actors import Actor, normalize_actor_id
+from .actors import normalize_actor_id
 from .controllers import (
     Controller,
     ControllerError,
@@ -412,6 +412,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             "reclaimed": outcome.reclaimed,
             "worldId": world.world_id,
             "worldName": world.name,
+            "generator": world.generator_id,
             "revision": world.revision,
         })
 
@@ -568,6 +569,7 @@ class GameApiServer:
             "savePath": str(self.world.save_path),
             "worldId": self.world.world_id,
             "worldName": self.world.name,
+            "generator": self.world.generator_id,
             "seed": self.world.seed,
             "controllerTtlSeconds": self.controllers.ttl_seconds,
         }

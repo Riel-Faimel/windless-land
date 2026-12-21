@@ -66,6 +66,7 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(payload["token"], self.host)
         self.assertEqual(payload["worldName"], self.world.name)
         self.assertEqual(payload["worldId"], self.world.world_id)
+        self.assertEqual(payload["generator"], self.world.generator_id)
         self.assertNotIn("primaryActorId", payload)
 
         status, result = self.request("GET", "/api/world", token="")
@@ -75,6 +76,7 @@ class GameApiTests(unittest.TestCase):
         status, result = self.request("GET", "/api/world")
         self.assertEqual(status, 200)
         self.assertEqual(result["world"]["worldName"], self.world.name)
+        self.assertEqual(result["world"]["generator"], self.world.generator_id)
         self.assertNotIn("primaryActorId", result["world"])
         self.assertEqual(len(result["world"]["actors"]), 1)
 
@@ -84,10 +86,12 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(joined["actor"]["actorId"], self.actor_id)
         controller = joined["token"]
         self.assertEqual(joined["worldId"], self.world.world_id)
+        self.assertEqual(joined["generator"], self.world.generator_id)
 
         status, view = self.request("GET", f"/api/world/view?center={self.actor_id}", token=controller)
         self.assertEqual(status, 200)
         self.assertEqual(view["state"]["selfActorId"], self.actor_id)
+        self.assertEqual(view["state"]["generator"], self.world.generator_id)
         self.assertEqual(len(view["state"]["actors"]), 1)
 
         status, result = self.request("POST", f"/api/actors/{self.actor_id}/commands", {

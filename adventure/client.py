@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode
 
 from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
+from .terrain import AppearanceError, get_generator_appearance
 
 DEFAULT_TIMEOUT_SECONDS = 3.0
 VIEW_MARGIN = 2
@@ -43,6 +44,7 @@ class SessionInfo:
     save_path: str
     world_id: str
     world_name: str
+    generator: str
     seed: str
 
 
@@ -79,7 +81,14 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
     seed = payload.get("seed")
     world_id = payload.get("worldId")
     world_name = payload.get("worldName")
-    for label, value in (("savePath", save_path), ("seed", seed), ("worldId", world_id), ("worldName", world_name)):
+    generator = payload.get("generator")
+    for label, value in (
+        ("savePath", save_path),
+        ("seed", seed),
+        ("worldId", world_id),
+        ("worldName", world_name),
+        ("generator", generator),
+    ):
         if not isinstance(value, str) or value == "":
             raise RemoteWorldError(f"服务端会话文件缺少 {label}。")
     return SessionInfo(
@@ -90,6 +99,7 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
         save_path=save_path,
         world_id=world_id,
         world_name=world_name,
+        generator=generator,
         seed=seed,
     )
 
@@ -114,6 +124,7 @@ class RemoteWorld:
 
         self.name = self._session.world_name
         self.world_id = self._session.world_id
+        self.generator = self._session.generator
         self.seed = self._session.seed
         self.save_path = Path(self._session.save_path)
         self.revision = -1
@@ -211,6 +222,7 @@ class RemoteWorld:
                 raise ValueError(f"server returned a different self actor {self_id}")
             self.name = str(state["worldName"])
             self.world_id = str(state.get("worldId") or self.world_id)
+            self.generator = str(state["generator"])
             self.seed = str(state["seed"])
             self.revision = int(state["revision"])
             self.chunk_count = int(state["generatedChunks"])
@@ -284,6 +296,8 @@ class RemoteWorld:
         self._controller_id = response.get("controllerId") if isinstance(response.get("controllerId"), str) else None
         self.actor_id = str(actor["actorId"])
         self.world_id = str(response.get("worldId") or self.world_id)
+        if isinstance(response.get("generator"), str) and response["generator"]:
+            self.generator = response["generator"]
         return response
 
     def release_controller(self) -> None:
@@ -385,7 +399,8 @@ def run_client(
     try:
         world.join_as_human(name)
         world.refresh_view(33, 20)
-    except (WorldError, OSError) as error:
+        get_generator_appearance(world.generator)
+    except (WorldError, OSError, AppearanceError) as error:
         print(f"[adventure] 无法加入服务端：{error}", file=sys.stderr)
         world.release_controller()
         QMessageBox.critical(None, "无法加入世界", str(error))

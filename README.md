@@ -1,6 +1,6 @@
 # 弈 · 在线五子棋
 
-> 本仓库现在另有一个新的冒险游戏原型：`adventure/`，已经按“世界管理界面 / 独立服务端 / PySide6 客户端”拆分。运行 `python -m adventure` 会打开类似 Minecraft 的世界列表；选中世界并点击“启动世界”后才会拉起服务端和客户端。世界现在使用通用的 Actor/Controller/Command 模型：多个真人和多个 AI 智能体可以各有自己的角色，人类客户端和 AI 工具共用同一套角色命令接口。AI 绑定到 `{agentId → worldId, actorId}`，同一世界重启自动续接、换世界需重新加入；事件策略也按角色保存。管理界面可以“添加玩家”打开更多本机人类客户端，每个客户端领取一个空闲人类角色，没有时新建。游戏配有支持多 AI 的角色控制插件 `adventure-plugin/`；插件-服务端使用 API v3 紧凑观察和长轮询。发布时可构建单文件 exe，仓库还提供 `packaging/msix/AppxManifest.xml` 和图标资源。说明见 [adventure/README.md](adventure/README.md)、[adventure/ARCHITECTURE.md](adventure/ARCHITECTURE.md)、[adventure-plugin/README.md](adventure-plugin/README.md) 和 [packaging/README.md](packaging/README.md)。下面仍是已冻结的在线五子棋版本说明。
+> 本仓库现在另有一个新的冒险游戏原型：`adventure/`，已经按“世界管理界面 / 独立服务端 / PySide6 客户端”拆分。运行 `python -m adventure` 会打开类似 Minecraft 的世界列表；选中世界并点击“启动世界”后才会拉起服务端和客户端。世界现在使用通用的 Actor/Controller/Command 模型：多个真人和多个 AI 智能体可以各有自己的角色，人类客户端和 AI 工具共用同一套角色命令接口。地形按区块模块化生成，当前包含草地和河流；区块组成由整体性与相合性决定。AI 绑定到 `{agentId → worldId, actorId}`，同一世界重启自动续接、换世界需重新加入；事件策略也按角色保存。管理界面可以“添加玩家”打开更多本机人类客户端，每个客户端领取一个空闲人类角色，没有时新建。游戏配有支持多 AI 的角色控制插件 `adventure-plugin/`；插件-服务端使用 API v3 紧凑观察和长轮询。发布时可构建单文件 exe，仓库还提供 `packaging/msix/AppxManifest.xml` 和图标资源。说明见 [adventure/README.md](adventure/README.md)、[adventure/ARCHITECTURE.md](adventure/ARCHITECTURE.md)、[adventure-plugin/README.md](adventure-plugin/README.md) 和 [packaging/README.md](packaging/README.md)。下面仍是已冻结的在线五子棋版本说明。
 
 一个给 DeepSeek Harness（DSH）使用的**在线五子棋插件**，以及配套的**本地游戏服务 + 浏览器对局界面**。
 

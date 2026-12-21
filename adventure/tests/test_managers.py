@@ -13,7 +13,7 @@ from adventure.actors import (
 from adventure.controllers import ControllerError, ControllerManager
 from adventure.errors import WorldError
 from adventure.managed import ManagedObject
-from adventure.terrain import CHUNK_SIZE, Chunk, ChunkManager, is_walkable
+from adventure.terrain import CHUNK_SIZE, Chunk, ChunkManager
 from adventure.world import World
 
 
@@ -82,7 +82,7 @@ class ChunkManagerTests(unittest.TestCase):
         self.assertEqual(created, 3)
         self.assertEqual(manager.count, 4)
         self.assertIn("0,0", manager.save_payload())
-        self.assertTrue(is_walkable(manager.tile_code(0, 0)))
+        self.assertTrue(manager.is_walkable(manager.tile_code(0, 0)))
 
 
 class ActorManagerTests(unittest.TestCase):

@@ -39,11 +39,16 @@ def main() -> int:
         default=ROOT / "docs" / "screenshots",
         help="directory for the generated documentation screenshots",
     )
-    parser.add_argument("--seed", default="north-camp")
+    parser.add_argument("--seed", default="river-origin-126")
     args = parser.parse_args()
 
     os.chdir(ROOT)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = (
+        args.out_dir
+        if args.out_dir.is_absolute()
+        else (ROOT / args.out_dir).resolve()
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Adventure Worldgen")
@@ -70,9 +75,9 @@ def main() -> int:
             window.show()
             app.processEvents()
 
-            clean_path = args.out_dir / "adventure-worldgen.png"
-            chunks_path = args.out_dir / "adventure-worldgen-chunks.png"
-            ai_path = args.out_dir / "adventure-worldgen-ai.png"
+            clean_path = out_dir / "adventure-worldgen.png"
+            chunks_path = out_dir / "adventure-worldgen-chunks.png"
+            ai_path = out_dir / "adventure-worldgen-ai.png"
 
             window.chunk_button.setChecked(False)
             app.processEvents()

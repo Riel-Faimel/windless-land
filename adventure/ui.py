@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from .errors import WorldError
-from .terrain import CHUNK_SIZE, EMPTY_VARIANTS
+from .terrain import CHUNK_SIZE, VARIANTS_PER_TERRAIN, get_generator_appearance
 
 if TYPE_CHECKING:
     from .client import RemoteWorld
@@ -57,12 +57,6 @@ WALK_ANIM_CYCLE_RADIANS_PER_SECOND = 2.0 * math.pi * 4.2
 WALK_ANIM_FRAME_MS = 16
 
 CANVAS_BACKGROUND = QColor("#07100b")
-TILE_PALETTE = {
-    0: (QColor("#356046"), QColor("#315940")),
-    1: (QColor("#3a6649"), QColor("#355e43")),
-    2: (QColor("#3f6a4a"), QColor("#395f42")),
-    3: (QColor("#446e4a"), QColor("#3d6442")),
-}
 CHUNK_LINE_COLOR = QColor(170, 220, 190, 55)
 CHUNK_LABEL_BACKGROUND = QColor(7, 14, 10, 190)
 CHUNK_LABEL_BORDER = QColor(170, 220, 190, 55)
@@ -254,6 +248,7 @@ class GameCanvas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
         self._tile_scale = max(1, math.ceil(self.devicePixelRatioF()))
+        self._appearances = get_generator_appearance(world.generator)
         self._tile_pixmaps = self._build_tile_pixmaps()
         self._chunk_label_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self._chunk_label_font.setPixelSize(11)
@@ -383,27 +378,49 @@ class GameCanvas(QWidget):
     def _build_tile_pixmaps(self) -> dict[int, QPixmap]:
         pixmaps: dict[int, QPixmap] = {}
         scale = self._tile_scale
-        for variant in range(EMPTY_VARIANTS):
-            pixmap = QPixmap(CELL_SIZE * scale, CELL_SIZE * scale)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.scale(scale, scale)
-            self._paint_tile(painter, variant)
-            painter.end()
-            pixmaps[variant] = pixmap
+        for terrain_id, appearance in self._appearances.items():
+            for variant, (top_color, bottom_color) in enumerate(appearance.palette):
+                pixmap = QPixmap(CELL_SIZE * scale, CELL_SIZE * scale)
+                pixmap.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.scale(scale, scale)
+                self._paint_tile(
+                    painter,
+                    appearance.style,
+                    variant,
+                    top_color,
+                    bottom_color,
+                )
+                painter.end()
+                code = terrain_id * VARIANTS_PER_TERRAIN + variant
+                pixmaps[code] = pixmap
         return pixmaps
 
-    def _paint_tile(self, painter: QPainter, variant: int) -> None:
+    def _paint_tile(
+        self,
+        painter: QPainter,
+        style: str,
+        variant: int,
+        top_color: str,
+        bottom_color: str,
+    ) -> None:
         rect = QRectF(0, 0, CELL_SIZE, CELL_SIZE)
-        top_color, bottom_color = TILE_PALETTE.get(variant, TILE_PALETTE[0])
         gradient = QLinearGradient(0, 0, 0, CELL_SIZE)
-        gradient.setColorAt(0.0, top_color)
-        gradient.setColorAt(1.0, bottom_color)
+        gradient.setColorAt(0.0, QColor(top_color))
+        gradient.setColorAt(1.0, QColor(bottom_color))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(gradient))
         painter.drawRect(rect)
 
+        if style == "grass":
+            self._paint_grass(painter, variant)
+        elif style == "river":
+            self._paint_river(painter, variant)
+        else:
+            raise ValueError(f"unknown terrain appearance style {style!r}")
+
+    def _paint_grass(self, painter: QPainter, variant: int) -> None:
         if variant == 0:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(18, 37, 25, 58))
@@ -431,6 +448,54 @@ class GameCanvas(QWidget):
             painter.setBrush(QColor(171, 176, 153, 165))
             painter.drawEllipse(QPointF(17.8, 19.5), 1.1, 0.7)
             self._draw_grass_blade(painter, 9.2, 22.0, 8.3, 18.0, 10.2, 15.2)
+
+    def _paint_river(self, painter: QPainter, variant: int) -> None:
+        wave_pen = QPen(
+            QColor(176, 220, 232, 90),
+            1.15,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+        painter.setPen(wave_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if variant == 0:
+            for y, inset in ((10.0, 4.0), (19.0, 6.0)):
+                path = QPainterPath(QPointF(inset, y))
+                path.cubicTo(
+                    QPointF(9.0, y - 1.6),
+                    QPointF(21.0, y + 1.6),
+                    QPointF(CELL_SIZE - inset, y),
+                )
+                painter.drawPath(path)
+        elif variant == 1:
+            for y, start, end in ((8.0, 8.0, 22.0), (17.0, 4.0, 18.0), (23.0, 12.0, 26.0)):
+                path = QPainterPath(QPointF(start, y))
+                path.quadTo(QPointF((start + end) / 2.0, y - 1.4), QPointF(end, y))
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(206, 236, 241, 95))
+            painter.drawEllipse(QPointF(20.0, 11.5), 1.2, 0.8)
+        elif variant == 2:
+            painter.setBrush(QColor(25, 63, 82, 65))
+            painter.drawEllipse(QPointF(15.0, 17.0), 6.0, 3.6)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for y, start, end in ((10.0, 5.0, 17.0), (20.0, 14.0, 26.0)):
+                path = QPainterPath(QPointF(start, y))
+                path.quadTo(QPointF((start + end) / 2.0, y + 1.2), QPointF(end, y))
+                painter.drawPath(path)
+        else:
+            for y, start, end in ((7.0, 10.0, 24.0), (14.0, 4.0, 15.0), (21.0, 13.0, 27.0)):
+                path = QPainterPath(QPointF(start, y))
+                path.cubicTo(
+                    QPointF(start + 4.0, y - 1.8),
+                    QPointF(end - 4.0, y + 1.8),
+                    QPointF(end, y),
+                )
+                painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(214, 239, 244, 80))
+            for px, py in ((18.0, 10.0), (8.0, 18.0), (22.0, 23.0)):
+                painter.drawEllipse(QPointF(px, py), 0.9, 0.6)
 
     @staticmethod
     def _draw_grass_blade(

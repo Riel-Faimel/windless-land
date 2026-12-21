@@ -95,7 +95,7 @@
 
 ## 连接方式
 
-独立服务端启动后把端口、host token、`worldId`、`worldName` 写入 `saves/session.json`。插件在每次工具调用和事件轮询时读取会话文件，只连接本机 `127.0.0.1`。关闭游戏后会话文件被移除，工具和 watcher 会进入等待或报错。
+独立服务端启动后把端口、host token、`worldId`、`worldName`、`generator` 写入 `saves/session.json`。插件在每次工具调用和事件轮询时读取会话文件，只连接本机 `127.0.0.1`。关闭游戏后会话文件被移除，工具和 watcher 会进入等待或报错。
 
 打包/冻结版本默认把数据放在 `Documents\YamAdventure\saves\`。插件在源码会话不存在时会回退该目录（以及 OneDrive 下的 Documents 候选）；可用 `YAM_ADVENTURE_DATA_DIR` 或 `YAM_ADVENTURE_SESSION_FILE` 指定自定义位置。
 

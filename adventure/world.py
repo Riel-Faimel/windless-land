@@ -25,26 +25,16 @@ from .actors import (
     ActorManager,
     SpawnOutcome,
     normalize_actor_kind,
-    normalize_actor_name,
 )
 from .errors import SaveError, WorldError
-from .seeds import normalize_seed, random_seed, seed_value
+from .seeds import normalize_seed, random_seed
 from .terrain import (
     CHUNK_SIZE,
-    EMPTY_VARIANTS,
-    GENERATOR_ID,
-    TERRAIN_EMPTY,
-    VARIANTS_PER_TERRAIN,
+    DEFAULT_GENERATOR_ID,
     Chunk,
     ChunkManager,
-    chunk_key,
-    generate_chunk,
-    ground_variant,
-    is_walkable,
+    get_generator,
     parse_chunk_key,
-    terrain_name,
-    tile_terrain,
-    tile_variant,
 )
 
 SAVE_FORMAT = 5
@@ -107,14 +97,27 @@ class World:
         world_id: str | None = None,
         chunks: dict[tuple[int, int], Chunk] | None = None,
         actors: Iterable[Actor] | None = None,
+        generator_id: str | None = None,
         created_at: str | None = None,
         updated_at: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._revision_condition = threading.Condition(self._lock)
-        self._chunk_manager = ChunkManager(seed=seed, chunks=chunks)
+        self._generator = get_generator(
+            DEFAULT_GENERATOR_ID if generator_id is None else generator_id
+        )
+        self._chunk_manager = ChunkManager(
+            seed=seed,
+            chunks=chunks,
+            generator=self._generator,
+        )
         if actors is None:
-            default_actors = [Actor(str(uuid.uuid4()), "human", DEFAULT_HUMAN_NAME, 0, 0, 0)]
+            spawn = self._chunk_manager.find_walkable_near(0, 0)
+            if spawn is None:
+                raise WorldError("Unable to find a walkable starting cell near the world origin.")
+            default_actors = [
+                Actor(str(uuid.uuid4()), "human", DEFAULT_HUMAN_NAME, spawn[0], spawn[1], 0)
+            ]
         else:
             default_actors = list(actors)
         self._actor_manager = ActorManager(default_actors, terrain=self._chunk_manager)
@@ -158,6 +161,7 @@ class World:
         *,
         name: str | None = None,
         world_id: str | None = None,
+        generator_id: str | None = None,
     ) -> "World":
         seed_text = random_seed() if seed is None else normalize_seed(seed)
         world = cls(
@@ -165,6 +169,7 @@ class World:
             save_path=save_path,
             name=name,
             world_id=world_id,
+            generator_id=generator_id,
         )
         world.save()
         return world
@@ -200,10 +205,13 @@ class World:
             raise SaveError(
                 f"不支持的存档格式 {save_format!r}；当前需要 format {SAVE_FORMAT}。"
             )
-        if payload.get("generator") != GENERATOR_ID:
+        raw_generator = payload.get("generator")
+        try:
+            generator = get_generator(raw_generator)
+        except ValueError as error:
             raise SaveError(
-                f"不支持的生成器 {payload.get('generator')!r}；当前需要 {GENERATOR_ID}。"
-            )
+                f"不支持的生成器 {raw_generator!r}：{error}"
+            ) from error
         if payload.get("chunkSize") != CHUNK_SIZE:
             raise SaveError(f"不支持的区块大小；当前需要 {CHUNK_SIZE}。")
         try:
@@ -228,7 +236,9 @@ class World:
         for key, chunk_payload in raw_chunks.items():
             try:
                 cx, cy = parse_chunk_key(key)
-                chunks[(cx, cy)] = Chunk.from_dict(cx, cy, chunk_payload)
+                chunk = Chunk.from_dict(cx, cy, chunk_payload)
+                generator.registry.validate_chunk(chunk)
+                chunks[(cx, cy)] = chunk
             except (TypeError, ValueError) as error:
                 raise SaveError(f"存档中的区块 {key!r} 无效: {error}") from error
 
@@ -255,6 +265,7 @@ class World:
             world_id=world_id,
             chunks=chunks,
             actors=actors,
+            generator_id=generator.id,
             created_at=created_at,
             updated_at=updated_at if isinstance(updated_at, str) else None,
         )
@@ -269,6 +280,14 @@ class World:
     @property
     def seed_int(self) -> int:
         return self._chunk_manager.seed_int
+
+    @property
+    def generator_id(self) -> str:
+        return self._generator.id
+
+    @property
+    def generator(self):
+        return self._generator
 
     @property
     def actors(self) -> tuple[Actor, ...]:
@@ -448,7 +467,7 @@ class World:
             [self._chunk_manager.tile_code(x0 + col, y0 + row) for col in range(width)]
             for row in range(height)
         ]
-        walkable = [[is_walkable(code) for code in row] for row in tiles]
+        walkable = [[self._chunk_manager.is_walkable(code) for code in row] for row in tiles]
         return tiles, walkable
 
     def world_snapshot(self) -> dict[str, Any]:
@@ -456,6 +475,7 @@ class World:
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
+                "generator": self.generator_id,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
@@ -486,6 +506,7 @@ class World:
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
+                "generator": self.generator_id,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
@@ -541,6 +562,7 @@ class World:
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
+                "generator": self.generator_id,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
@@ -560,7 +582,7 @@ class World:
                 "format": SAVE_FORMAT,
                 "worldId": self.world_id,
                 "worldName": self.name,
-                "generator": GENERATOR_ID,
+                "generator": self.generator_id,
                 "seed": self.seed,
                 "chunkSize": CHUNK_SIZE,
                 "actors": [actor.to_dict() for actor in self._actor_manager.actors],

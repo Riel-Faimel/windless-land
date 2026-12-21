@@ -7,22 +7,21 @@ from pathlib import Path
 from unittest import mock
 
 from adventure.errors import InvalidSeedError, SaveError, WorldError
-from adventure.world import (
+from adventure.seeds import normalize_seed, seed_value
+from adventure.terrain import (
     CHUNK_SIZE,
-    EMPTY_VARIANTS,
-    GENERATOR_ID,
-    SAVE_FORMAT,
+    DEFAULT_GENERATOR_ID,
     Chunk,
-    World,
+    ChunkGenerator,
     chunk_key,
-    generate_chunk,
-    is_walkable,
-    normalize_seed,
+    get_generator,
     parse_chunk_key,
-    seed_value,
-    terrain_name,
-    tile_terrain,
 )
+from adventure.world import SAVE_FORMAT, World
+
+
+def make_generator(seed: str) -> ChunkGenerator:
+    return ChunkGenerator(get_generator(DEFAULT_GENERATOR_ID), seed_value(seed))
 
 
 class WorldGenerationTests(unittest.TestCase):
@@ -32,34 +31,45 @@ class WorldGenerationTests(unittest.TestCase):
         self.save_path = Path(self.temp.name) / "world.json"
 
     def test_chunk_generation_is_deterministic_and_seed_dependent(self) -> None:
-        first = generate_chunk("alpha", 2, -3)
-        second = generate_chunk("alpha", 2, -3)
-        other = generate_chunk("beta", 2, -3)
+        generator = get_generator(DEFAULT_GENERATOR_ID)
+        first = make_generator("alpha").generate_chunk(2, -3)
+        second = make_generator("alpha").generate_chunk(2, -3)
+        other = make_generator("beta").generate_chunk(2, -3)
         self.assertEqual(first, second)
         self.assertNotEqual(first.tiles, other.tiles)
         self.assertEqual(len(first.tiles), CHUNK_SIZE)
         self.assertTrue(all(len(row) == CHUNK_SIZE for row in first.tiles))
-        self.assertTrue(
-            all(0 <= code < EMPTY_VARIANTS for row in first.tiles for code in row)
-        )
-        self.assertTrue(
-            all(tile_terrain(code) == 0 and is_walkable(code) and terrain_name(code) == "empty"
-                for row in first.tiles for code in row)
-        )
+        generator.registry.validate_chunk(first)
+        terrain_ids = {
+            generator.registry.decode(code)[0].spec.id
+            for row in first.tiles
+            for code in row
+        }
+        grass_variants = {
+            generator.registry.decode(code)[1]
+            for row in first.tiles
+            for code in row
+            if generator.registry.decode(code)[0].spec.id == 0
+        }
+        self.assertIn(0, terrain_ids)
+        self.assertGreater(len(grass_variants), 1)
 
-    def test_seed_value_and_ground_variant_are_stable(self) -> None:
+    def test_seed_value_is_stable_and_generation_uses_the_same_seed(self) -> None:
         self.assertEqual(seed_value("stable-seed"), seed_value("stable-seed"))
         self.assertEqual(
-            generate_chunk("stable-seed", 0, 0),
-            generate_chunk("stable-seed", 0, 0, seed_int=seed_value("stable-seed")),
+            make_generator("stable-seed").generate_chunk(0, 0),
+            make_generator("stable-seed").generate_chunk(0, 0),
         )
 
     def test_new_world_saves_actor_list_and_generates_chunks_lazily(self) -> None:
         world = World.create("lazy-seed", self.save_path, name="慵懒世界")
-        self.assertEqual(world.chunk_count, 0)
+        self.assertEqual(world.generator_id, DEFAULT_GENERATOR_ID)
+        self.assertEqual(world.chunk_count, 1)
+        self.assertEqual((world.actors[0].x, world.actors[0].y), (0, 0))
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["format"], SAVE_FORMAT)
-        self.assertEqual(payload["chunks"], {})
+        self.assertEqual(payload["generator"], DEFAULT_GENERATOR_ID)
+        self.assertEqual(set(payload["chunks"]), {"0,0"})
         self.assertEqual(payload["seed"], "lazy-seed")
         self.assertEqual(payload["worldName"], "慵懒世界")
         self.assertEqual(payload["worldId"], world.world_id)
@@ -67,10 +77,10 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(payload["actors"][0]["kind"], "human")
         self.assertNotIn("primaryActorId", payload)
 
-        # A 31x17 viewport centered on (0,0) intersects four 16x16 chunks.
+        # A 31x17 viewport centered on (0,0) intersects four chunks; (0,0) already exists.
         center = world.actors[0].actor_id
         created = world.view_snapshot(center, 31, 17)["lastViewGenerated"]
-        self.assertEqual(created, 4)
+        self.assertEqual(created, 3)
         self.assertEqual(world.chunk_count, 4)
         self.assertEqual(world.view_snapshot(center, 31, 17)["lastViewGenerated"], 0)
         expected_chunks = {(cx, cy) for cx in (-1, 0) for cy in (-1, 0)}
@@ -120,9 +130,9 @@ class WorldGenerationTests(unittest.TestCase):
         world = World.create("negative", self.save_path)
         code = world.tile_code(-1, -1)
         self.assertIn((-1, -1), world.chunks)
-        direct = generate_chunk("negative", -1, -1)
+        direct = make_generator("negative").generate_chunk(-1, -1)
         self.assertEqual(code, direct.tile(15, 15))
-        self.assertEqual(world.tile_code(-16, -16), generate_chunk("negative", -1, -1).tile(0, 0))
+        self.assertEqual(world.tile_code(-16, -16), direct.tile(0, 0))
 
     def test_round_trip_preserves_all_actors_and_chunks(self) -> None:
         world = World.create("roundtrip", self.save_path)
@@ -188,11 +198,12 @@ class WorldGenerationTests(unittest.TestCase):
         with self.assertRaises(SaveError):
             World.load(self.save_path)
         payload["format"] = SAVE_FORMAT
-        payload["generator"] = GENERATOR_ID + "-future"
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
-        with self.assertRaises(SaveError):
-            World.load(self.save_path)
-        payload["generator"] = GENERATOR_ID
+        for unsupported in (DEFAULT_GENERATOR_ID + "-future", "empty-v1"):
+            payload["generator"] = unsupported
+            self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(SaveError):
+                World.load(self.save_path)
+        payload["generator"] = DEFAULT_GENERATOR_ID
         payload["chunks"]["0,0"]["tiles"][0][0] = 99
         self.save_path.write_text(json.dumps(payload), encoding="utf-8")
         with self.assertRaises(SaveError):
@@ -267,6 +278,7 @@ class WorldGenerationTests(unittest.TestCase):
         state = world.view_snapshot(ai.actor_id, 21, 11)
         self.assertEqual(state["worldId"], world.world_id)
         self.assertEqual(state["worldName"], "快照世界")
+        self.assertEqual(state["generator"], world.generator_id)
         self.assertEqual(state["selfActorId"], ai.actor_id)
         self.assertEqual(state["self"]["kind"], "ai")
         self.assertEqual(len(state["actors"]), 2)
@@ -278,6 +290,7 @@ class WorldGenerationTests(unittest.TestCase):
         observation = world.observation_snapshot(ai.actor_id, 2)
         self.assertEqual(observation["self"]["name"], "DeepSeek")
         self.assertEqual(observation["selfActorId"], ai.actor_id)
+        self.assertEqual(observation["generator"], world.generator_id)
         self.assertEqual(observation["area"]["width"], 5)
         self.assertEqual(len(observation["area"]["tiles"]), 5)
         self.assertEqual(observation["area"]["x0"], ai.x - 2)
@@ -349,7 +362,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(resumed.chunk_count, first.chunk_count)
         fresh = World.open_or_create(self.save_path, seed="second", force_new=True)
         self.assertEqual(fresh.seed, "second")
-        self.assertEqual(fresh.chunk_count, 0)
+        self.assertEqual(fresh.chunk_count, 1)
         fresh_actor = fresh.require_actor(fresh.actors[0].actor_id)
         self.assertEqual((fresh_actor.x, fresh_actor.y, fresh_actor.steps), (0, 0, 0))
         self.assertEqual(World.load(self.save_path).seed, "second")
