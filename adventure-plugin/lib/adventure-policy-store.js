@@ -3,34 +3,9 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path'
 import { normalizePolicy } from './adventure-policy.js'
 
-/**
- * Read the persisted companion-wide event policy. Missing files return null so
- * the plugin can fall back to its built-in defaults.
- */
-export function readPolicy(file) {
-  let content
-  try {
-    content = readFileSync(file, 'utf8')
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return null
-    throw error
-  }
-  let data
-  try {
-    data = JSON.parse(content)
-  } catch (error) {
-    throw new Error(`Adventure event policy is not valid JSON: ${file}`)
-  }
-  try {
-    return normalizePolicy(data)
-  } catch (error) {
-    throw new Error(`Adventure event policy is invalid: ${error.message}`)
-  }
-}
+export const POLICY_LIBRARY_VERSION = 2
 
-export function writePolicy(file, policy) {
-  const normalized = normalizePolicy(policy)
-  const content = `${JSON.stringify(normalized, null, 2)}\n`
+function writeAtomically(file, content) {
   mkdirSync(dirname(file), { recursive: true })
   const tempFile = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
@@ -54,5 +29,51 @@ export function writePolicy(file, policy) {
     }
     throw error
   }
+}
+
+/**
+ * Read event policies keyed by binding (worldId + actorId).
+ * @param {string} file
+ * @returns {Record<string, object>}
+ */
+export function readPolicyLibrary(file) {
+  let content
+  try {
+    content = readFileSync(file, 'utf8')
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return {}
+    throw error
+  }
+  let data
+  try {
+    data = JSON.parse(content)
+  } catch (error) {
+    throw new Error(`Adventure event policy is not valid JSON: ${file}`)
+  }
+  if (!data || data.version !== POLICY_LIBRARY_VERSION
+    || !data.policies || typeof data.policies !== 'object' || Array.isArray(data.policies)) {
+    throw new Error(`Adventure event policy is invalid or unsupported: ${file}`)
+  }
+  const policies = {}
+  for (const [key, policy] of Object.entries(data.policies)) {
+    try {
+      policies[key] = normalizePolicy(policy)
+    } catch (error) {
+      // A bad entry should not prevent other agents from loading their policy.
+      continue
+    }
+  }
+  return policies
+}
+
+export function writePolicyLibrary(file, policies) {
+  const normalized = {}
+  for (const [key, policy] of Object.entries(policies || {})) {
+    normalized[key] = normalizePolicy(policy)
+  }
+  writeAtomically(file, `${JSON.stringify({
+    version: POLICY_LIBRARY_VERSION,
+    policies: normalized,
+  }, null, 2)}\n`)
   return normalized
 }

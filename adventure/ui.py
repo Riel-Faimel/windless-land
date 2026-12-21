@@ -6,6 +6,7 @@ import math
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -37,7 +38,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .world import CHUNK_SIZE, EMPTY_VARIANTS, World, WorldError
+from .errors import WorldError
+from .terrain import CHUNK_SIZE, EMPTY_VARIANTS
+
+if TYPE_CHECKING:
+    from .client import RemoteWorld
 
 CELL_SIZE = 30
 WINDOW_TITLE = "冒险世界"
@@ -145,8 +150,8 @@ class _ActorMotion:
     """Visual-only position and walk timeline for one actor.
 
     World state changes immediately; this helper only smooths what the canvas
-    draws. The camera follows the human's visual position, and the companion is
-    drawn relative to that same visual camera.
+    draws. The camera follows the self actor's visual position, and other actors
+    are drawn relative to that same visual camera.
     """
 
     __slots__ = (
@@ -237,11 +242,12 @@ class GameCanvas(QWidget):
     worldChanged = Signal()
     worldError = Signal(str)
     chunkBordersChanged = Signal(bool)
-    movementBlocked = Signal()
+    movementBlocked = Signal(str)
 
-    def __init__(self, world: World, parent: QWidget | None = None) -> None:
+    def __init__(self, world: RemoteWorld, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.world = world
+        self._self_id = world.actor_id
         self.show_chunk_borders = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(CELL_SIZE * 20, CELL_SIZE * 12)
@@ -278,45 +284,41 @@ class GameCanvas(QWidget):
             return
         cols, rows = self.view_size()
         try:
-            self.world.ensure_view(cols, rows)
+            self.world.refresh_view(cols, rows)
         except (WorldError, OSError) as error:
             self.worldError.emit(str(error))
         self.update()
         self.worldChanged.emit()
 
-    def set_world(self, world: World) -> None:
+    def set_world(self, world: RemoteWorld) -> None:
         self.world = world
+        self._self_id = world.actor_id
         self._reset_motions()
         self.ensure_view()
 
     def _reset_motions(self) -> None:
         now = time.monotonic()
-        self._human_motion = _ActorMotion(self.world.x, self.world.y, now)
-        companion = self.world.companion
-        self._companion_motion = (
-            _ActorMotion(companion.x, companion.y, now)
-            if companion is not None
-            else None
-        )
+        self._motions = {
+            actor.actor_id: _ActorMotion(actor.x, actor.y, now)
+            for actor in getattr(self.world, "actors", ())
+        }
         self._motion_timer.stop()
 
     def _sync_motion_targets(self, now: float) -> None:
-        self._human_motion.retarget(self.world.x, self.world.y, now)
-        companion = self.world.companion
-        if companion is None:
-            self._companion_motion = None
-        elif self._companion_motion is None:
-            self._companion_motion = _ActorMotion(companion.x, companion.y, now)
-        else:
-            self._companion_motion.retarget(companion.x, companion.y, now)
+        present: set[str] = set()
+        for actor in getattr(self.world, "actors", ()):
+            present.add(actor.actor_id)
+            motion = self._motions.get(actor.actor_id)
+            if motion is None:
+                self._motions[actor.actor_id] = _ActorMotion(actor.x, actor.y, now)
+            else:
+                motion.retarget(actor.x, actor.y, now)
+        for actor_id in list(self._motions):
+            if actor_id not in present:
+                del self._motions[actor_id]
 
     def _motion_active(self, now: float) -> bool:
-        if self._human_motion.is_animating(now):
-            return True
-        return (
-            self._companion_motion is not None
-            and self._companion_motion.is_animating(now)
-        )
+        return any(motion.is_animating(now) for motion in self._motions.values())
 
     def _on_motion_tick(self) -> None:
         now = time.monotonic()
@@ -343,16 +345,23 @@ class GameCanvas(QWidget):
             super().keyPressEvent(event)
             return
         cols, rows = self.view_size()
-        moved = False
         try:
-            moved = self.world.move_player(direction[0], direction[1], view=(cols, rows))
+            response = self.world.command({
+                "action": "move",
+                "dx": direction[0],
+                "dy": direction[1],
+            })
+            self.world.refresh_view(cols, rows)
+            result = response.get("result") or {}
         except (WorldError, OSError) as error:
             self.worldError.emit(str(error))
-        if not moved:
-            companion = self.world.companion
-            target = (self.world.x + direction[0], self.world.y + direction[1])
-            if companion is not None and target == (companion.x, companion.y):
-                self.movementBlocked.emit()
+            result = None
+        if result is not None and int(result.get("moved", 0)) == 0:
+            blocked = result.get("blockedBy") or {}
+            if blocked.get("kind") == "actor":
+                self.movementBlocked.emit(f"{blocked.get('name') or '其他角色'} 挡住了去路")
+            elif blocked.get("kind") == "terrain":
+                self.movementBlocked.emit("地形挡住了去路")
         self.update()
         self.worldChanged.emit()
         event.accept()
@@ -533,54 +542,63 @@ class GameCanvas(QWidget):
 
         painter.restore()
 
-    def _draw_companion_ui(
+    def _draw_other_actor_ui(
         self,
         painter: QPainter,
+        actor,
         cols: int,
         rows: int,
         offset_x: int,
         offset_y: int,
         grid_rect: QRectF,
-        player_screen_x: int,
-        player_screen_y: int,
+        self_screen_x: int,
+        self_screen_y: int,
         camera_x: float,
         camera_y: float,
-        companion_x: float,
-        companion_y: float,
+        actor_x: float,
+        actor_y: float,
         walk_phase: float,
         walk_amount: float,
+        walk_direction: tuple[float, float],
     ) -> None:
-        companion = self.world.companion
-        if companion is None:
-            return
-        screen_x = companion_x - camera_x
-        screen_y = companion_y - camera_y
+        screen_x = actor_x - camera_x
+        screen_y = actor_y - camera_y
         center_x = offset_x + (screen_x + 0.5) * CELL_SIZE
         center_y = offset_y + (screen_y + 0.5) * CELL_SIZE
-        speech = self.world.active_companion_speech()
-        human_dx = player_screen_x - screen_x
-        human_dy = player_screen_y - screen_y
-        human_close = abs(human_dx) <= 3 and abs(human_dy) <= 2
+        speech = self.world.speech_for(actor.actor_id)
+        self_dx = self_screen_x - screen_x
+        self_dy = self_screen_y - screen_y
+        self_close = abs(self_dx) <= 3 and abs(self_dy) <= 2
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if 0 <= screen_x < cols and 0 <= screen_y < rows:
-            self._draw_companion_token(
-                painter,
-                center_x,
-                center_y,
-                walk_phase=walk_phase,
-                walk_amount=walk_amount,
-            )
+            if getattr(actor, "kind", "") == "human":
+                self._draw_player(
+                    painter,
+                    center_x,
+                    center_y,
+                    walk_phase=walk_phase,
+                    walk_amount=walk_amount,
+                    walk_direction=walk_direction,
+                )
+            else:
+                self._draw_ai_token(
+                    painter,
+                    center_x,
+                    center_y,
+                    walk_phase=walk_phase,
+                    walk_amount=walk_amount,
+                )
             if speech:
                 self._draw_speech_bubble(
                     painter,
                     center_x,
                     center_y,
                     grid_rect,
-                    companion.name,
+                    actor.name,
                     speech,
-                    prefer_below=human_close and human_dy < 0,
+                    prefer_below=self_close and self_dy < 0,
                 )
             else:
                 self._draw_name_tag(
@@ -588,20 +606,20 @@ class GameCanvas(QWidget):
                     center_x,
                     center_y,
                     grid_rect,
-                    companion.name,
-                    prefer_above=human_close and human_dy > 0,
+                    actor.name,
+                    prefer_above=self_close and self_dy > 0,
                 )
         else:
             margin = 24.0
             marker_x = max(grid_rect.left() + margin, min(center_x, grid_rect.right() - margin))
             marker_y = max(grid_rect.top() + margin, min(center_y, grid_rect.bottom() - margin))
             if speech:
-                self._draw_speech_bubble(painter, marker_x, marker_y, grid_rect, companion.name, speech)
+                self._draw_speech_bubble(painter, marker_x, marker_y, grid_rect, actor.name, speech)
             else:
-                self._draw_edge_marker(painter, marker_x, marker_y, grid_rect, companion.name)
+                self._draw_edge_marker(painter, marker_x, marker_y, grid_rect, actor.name)
         painter.restore()
 
-    def _draw_companion_token(
+    def _draw_ai_token(
         self,
         painter: QPainter,
         cx: float,
@@ -857,9 +875,17 @@ class GameCanvas(QWidget):
         cols, rows, offset_x, offset_y = self.grid_metrics()
         grid_rect = QRectF(offset_x, offset_y, cols * CELL_SIZE, rows * CELL_SIZE)
 
-        human_x, human_y = self._human_motion.position(now)
-        camera_x = human_x - cols // 2
-        camera_y = human_y - rows // 2
+        self_actor = self.world.self_actor
+        self_motion = self._motions.get(self._self_id) if self._self_id is not None else None
+        if self_motion is None and self_actor is not None:
+            self_motion = _ActorMotion(self_actor.x, self_actor.y, now)
+            if self._self_id is not None:
+                self._motions[self._self_id] = self_motion
+        if self_motion is None:
+            self_motion = _ActorMotion(0, 0, now)
+        self_x, self_y = self_motion.position(now)
+        camera_x = self_x - cols // 2
+        camera_y = self_y - rows // 2
         base_x = math.floor(camera_x)
         base_y = math.floor(camera_y)
         frac_x = camera_x - base_x
@@ -916,21 +942,19 @@ class GameCanvas(QWidget):
             painter.restore()
 
         walk_phase = (now * WALK_ANIM_CYCLE_RADIANS_PER_SECOND) % (2.0 * math.pi)
-        self._draw_player(
-            painter,
-            player_center_x,
-            player_center_y,
-            walk_phase=walk_phase,
-            walk_amount=self._human_motion.walk_amount(now),
-            walk_direction=(
-                self._human_motion.direction_x,
-                self._human_motion.direction_y,
-            ),
-        )
-        if self.world.companion is not None and self._companion_motion is not None:
-            companion_x, companion_y = self._companion_motion.position(now)
-            self._draw_companion_ui(
+        others = [
+            actor for actor in self.world.actors
+            if actor.actor_id != self._self_id
+        ]
+        others.sort(key=lambda actor: (actor.y, actor.x, actor.name))
+        for actor in others:
+            motion = self._motions.get(actor.actor_id)
+            if motion is None:
+                continue
+            actor_x, actor_y = motion.position(now)
+            self._draw_other_actor_ui(
                 painter,
+                actor,
                 cols,
                 rows,
                 offset_x,
@@ -940,10 +964,28 @@ class GameCanvas(QWidget):
                 player_screen_y,
                 camera_x,
                 camera_y,
-                companion_x,
-                companion_y,
+                actor_x,
+                actor_y,
                 walk_phase,
-                self._companion_motion.walk_amount(now),
+                motion.walk_amount(now),
+                (motion.direction_x, motion.direction_y),
+            )
+        if self_actor is not None and getattr(self_actor, "kind", "") == "human":
+            self._draw_player(
+                painter,
+                player_center_x,
+                player_center_y,
+                walk_phase=walk_phase,
+                walk_amount=self_motion.walk_amount(now),
+                walk_direction=(self_motion.direction_x, self_motion.direction_y),
+            )
+        else:
+            self._draw_ai_token(
+                painter,
+                player_center_x,
+                player_center_y,
+                walk_phase=walk_phase,
+                walk_amount=self_motion.walk_amount(now),
             )
         painter.end()
 
@@ -951,14 +993,13 @@ class GameCanvas(QWidget):
 class MainWindow(QMainWindow):
     connectionLost = Signal(str)
 
-    def __init__(self, world: World, *, persist_on_close: bool = True) -> None:
+    def __init__(self, world: RemoteWorld) -> None:
         super().__init__()
         self.world = world
-        self.persist_on_close = persist_on_close
         self._quit_action: QAction | None = None
         self._help_action: QAction | None = None
         self._known_revision = world.revision
-        self._speech_was_active = world.active_companion_speech() is not None
+        self._speech_signature_value = self._speech_signature()
 
         central = QWidget(self)
         central.setObjectName("appRoot")
@@ -1179,7 +1220,10 @@ class MainWindow(QMainWindow):
 
     def _refresh_hud(self) -> None:
         world = self.world
-        cx, cy = world.player_chunk
+        actor = world.self_actor
+        px = actor.x if actor is not None else 0
+        py = actor.y if actor is not None else 0
+        cx, cy = px // CHUNK_SIZE, py // CHUNK_SIZE
         shown_seed = world.seed if len(world.seed) <= 24 else world.seed[:21] + "…"
         self.seed_label.setText(f"种子  {shown_seed}")
         self.seed_label.setToolTip(world.seed)
@@ -1187,42 +1231,49 @@ class MainWindow(QMainWindow):
         if world.last_view_generated > 0:
             generated += f"   ·   新增 {world.last_view_generated}"
         self.stats_label.setText(
-            f"位置  ({world.x}, {world.y})   ·   区块  ({cx}, {cy})   ·   {generated}"
+            f"位置  ({px}, {py})   ·   角色 {world.actor_count}   ·   "
+            f"区块  ({cx}, {cy})   ·   {generated}"
         )
         path_text = self._display_save_path()
         if len(path_text) > 44:
             path_text = "…" + path_text[-43:]
-        save_label = "自动保存" if self.persist_on_close else "服务端存档"
-        self.path_label.setText(f"{save_label}  {path_text}")
+        self.path_label.setText(f"服务端存档  {path_text}")
         self.path_label.setToolTip(str(world.save_path))
         shown_name = world.name if len(world.name) <= 24 else world.name[:23] + "…"
         self.brand_label.setText(shown_name)
         self.brand_label.setToolTip(world.name)
-        self.setWindowTitle(f"{WINDOW_TITLE} · {world.name} · 种子 {world.seed}")
+        actor_name = actor.name if actor is not None else world.name
+        self.setWindowTitle(f"{WINDOW_TITLE} · {world.name} · {actor_name}")
         self._known_revision = world.revision
 
     def _poll_world(self) -> None:
         try:
-            self.world.sync_view(*self.canvas.view_size())
+            self.world.refresh_view(*self.canvas.view_size())
         except (WorldError, OSError) as error:
             self._poll_timer.stop()
-            if self.persist_on_close:
-                self._on_world_error(str(error))
-            else:
-                self.connectionLost.emit(str(error))
+            self.connectionLost.emit(str(error))
             return
         revision = self.world.revision
         if revision != self._known_revision:
             self._known_revision = revision
             self._refresh_hud()
             self.canvas.update()
-        speech_active = self.world.active_companion_speech() is not None
-        if speech_active != self._speech_was_active:
-            self._speech_was_active = speech_active
+        speech = self._speech_signature()
+        if speech != self._speech_signature_value:
+            self._speech_signature_value = speech
             self.canvas.update()
 
-    def _on_movement_blocked(self) -> None:
-        self.hint_label.setText("同伴挡住了去路")
+    def _speech_signature(self) -> tuple[tuple[str, str], ...]:
+        entries: list[tuple[str, str]] = []
+        for actor in getattr(self.world, "actors", ()):
+            speech = self.world.speech_for(actor.actor_id)
+            if speech:
+                entries.append((actor.actor_id, speech))
+        entries.sort()
+        return tuple(entries)
+
+    def _on_movement_blocked(self, message: str) -> None:
+        self.hint_label.setText(message)
         self.hint_label.setStyleSheet("color: #ffd68a;")
         self._hint_timer.start()
 
@@ -1247,10 +1298,11 @@ class MainWindow(QMainWindow):
             "方向键：上下左右移动一格\n"
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "F1 或“?”：操作说明\n\n"
-            "AI 同伴：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动和说话。\n"
-            "人类和 AI 不能站在同一格；被同伴挡住时底部会短暂提示。\n"
+            "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"
+            "AI 角色：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动和说话。\n"
+            "所有角色都不能站在同一格；被其他角色挡住时底部会短暂提示。\n"
             "每次移动、AI 行动或新生成区块后，服务端都会自动保存。\n"
-            "退出客户端后，在管理界面可以选择其他世界或新建世界。",
+            "关闭所有客户端后，管理界面会停止本地服务端。",
         )
         self.canvas.setFocus()
 
@@ -1260,9 +1312,4 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         self._poll_timer.stop()
-        if self.persist_on_close:
-            try:
-                self.world.save()
-            except (WorldError, OSError) as error:
-                print(f"[adventure] could not save on close: {error}", file=sys.stderr)
         super().closeEvent(event)

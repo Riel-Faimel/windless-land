@@ -4,42 +4,56 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyPolicyPatch, defaultPolicy } from '../lib/adventure-policy.js'
-import { readPolicy, writePolicy } from '../lib/adventure-policy-store.js'
+import { readPolicyLibrary, writePolicyLibrary } from '../lib/adventure-policy-store.js'
 
 const TEST_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.cache', 'adventure-plugin-tests')
 
-test('policy store round-trips, fills defaults and rejects corrupt policies', async () => {
+test('policy store round-trips a policy map keyed by actor binding', async () => {
   await mkdir(TEST_ROOT, { recursive: true })
   const dir = await mkdtemp(join(TEST_ROOT, 'policy-'))
   try {
     const file = join(dir, 'event-policy.json')
-    assert.equal(readPolicy(file), null)
+    assert.deepEqual(readPolicyLibrary(file), {})
 
     const changed = applyPolicyPatch(defaultPolicy(), {
       wakeAt: 1,
-      rules: { human_moved: { action: 'follow', cooldownMs: 250 } },
+      rules: { actor_moved: { action: 'follow', cooldownMs: 250 } },
     })
-    writePolicy(file, changed)
-    const loaded = readPolicy(file)
-    assert.equal(loaded.wakeAt, 1)
-    assert.equal(loaded.events.human_moved.level, 1)
-    assert.deepEqual(loaded.events.human_moved.action, { type: 'follow' })
-    assert.equal(loaded.events.human_moved.cooldownMs, 250)
+    writePolicyLibrary(file, {
+      'world-1/ai-1': changed,
+      'world-1/ai-2': defaultPolicy(),
+    })
+    const loaded = readPolicyLibrary(file)
+    assert.equal(loaded['world-1/ai-1'].wakeAt, 1)
+    assert.equal(loaded['world-1/ai-1'].events.actor_moved.level, 1)
+    assert.deepEqual(loaded['world-1/ai-1'].events.actor_moved.action, { type: 'follow' })
+    assert.equal(loaded['world-1/ai-1'].events.actor_moved.cooldownMs, 250)
+    assert.equal(loaded['world-1/ai-2'].wakeAt, 2)
 
-    const partial = join(dir, 'partial.json')
-    await writeFile(partial, JSON.stringify({ events: { human_entered: { level: 3 } } }), 'utf8')
-    assert.equal(readPolicy(partial).events.human_entered.level, 3)
-    assert.equal(readPolicy(partial).events.human_left.level, 3)
+    const oldVersion = join(dir, 'old-version.json')
+    await writeFile(oldVersion, JSON.stringify({ version: 1, wakeAt: 2 }), 'utf8')
+    assert.throws(() => readPolicyLibrary(oldVersion), /invalid or unsupported/)
 
     const corrupt = join(dir, 'corrupt.json')
     await writeFile(corrupt, '{broken', 'utf8')
-    assert.throws(() => readPolicy(corrupt), /not valid JSON/)
+    assert.throws(() => readPolicyLibrary(corrupt), /not valid JSON/)
 
-    const invalid = join(dir, 'invalid.json')
-    await writeFile(invalid, JSON.stringify({ wakeAt: 99 }), 'utf8')
-    assert.throws(() => readPolicy(invalid), /invalid: wakeAt must be between 0 and 3/)
+    const partiallyInvalid = join(dir, 'invalid.json')
+    await writeFile(partiallyInvalid, JSON.stringify({
+      version: 2,
+      policies: {
+        good: defaultPolicy(),
+        bad: { wakeAt: 99 },
+      },
+    }), 'utf8')
+    const readBack = readPolicyLibrary(partiallyInvalid)
+    assert.ok(readBack.good)
+    assert.equal(readBack.bad, undefined)
 
-    assert.throws(() => writePolicy(file, { wakeAt: 99 }), /wakeAt must be between 0 and 3/)
+    assert.throws(
+      () => writePolicyLibrary(file, { bad: { wakeAt: 99 } }),
+      /wakeAt must be between 0 and 3/,
+    )
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

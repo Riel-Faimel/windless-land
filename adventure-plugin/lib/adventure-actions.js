@@ -3,34 +3,34 @@
  */
 
 /**
- * Move the companion toward the human until adjacent, blocked, or the move
- * budget is spent. Each step uses the latest state; it never lands on the
- * human's tile because the game API stops before it.
+ * Move the controlled actor toward another actor until adjacent, blocked, or
+ * the move budget is spent. Each step uses the latest state; the service is
+ * already bound to the caller's actor.
  *
  * @param {{ move: Function }} service
  * @param {object} state
- * @param {{ maxMoves?: number, signal?: AbortSignal, expectedWorldId?: string }} [options]
+ * @param {string} targetActorId
+ * @param {{ maxMoves?: number, signal?: AbortSignal }} [options]
  */
-export async function followHuman(
+export async function followActor(
   service,
   state,
-  { maxMoves = 16, signal, expectedWorldId } = {},
+  targetActorId,
+  { maxMoves = 16, signal } = {},
 ) {
   let current = state
   let totalMoved = 0
   let moves = 0
-  const worldGuard = typeof expectedWorldId === 'string'
-    ? expectedWorldId
-    : (typeof state?.worldId === 'string' ? state.worldId : undefined)
 
   for (; moves < maxMoves; moves += 1) {
-    const human = current?.human
-    const companion = current?.companion
-    if (!human || !companion) {
+    const self = current?.self
+    const actors = Array.isArray(current?.actors) ? current.actors : []
+    const target = actors.find((actor) => actor && actor.actorId === targetActorId)
+    if (!self || !target) {
       return { moved: totalMoved, moves, stopped: 'missing-actor', state: current }
     }
-    const dx = human.x - companion.x
-    const dy = human.y - companion.y
+    const dx = target.x - self.x
+    const dy = target.y - self.y
     const distance = Math.max(Math.abs(dx), Math.abs(dy))
     if (distance <= 1) {
       return { moved: totalMoved, moves, stopped: null, state: current }
@@ -51,7 +51,6 @@ export async function followHuman(
       dy: directionY,
       steps,
       ...(signal ? { signal } : {}),
-      ...(worldGuard ? { expectedWorldId: worldGuard } : {}),
     })
     const moved = result?.result && Number.isInteger(result.result.moved)
       ? result.result.moved
@@ -62,7 +61,7 @@ export async function followHuman(
       return {
         moved: totalMoved,
         moves: moves + 1,
-        stopped: result?.result?.blocked || null,
+        stopped: result?.result?.blockedBy || null,
         state: current,
       }
     }

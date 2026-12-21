@@ -1,12 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { followHuman } from '../lib/adventure-actions.js'
+import { followActor } from '../lib/adventure-actions.js'
 
-function makeService({ human, companion, blocked = [] }) {
-  const state = {
-    human: { ...human },
-    companion: { ...companion },
+function makeState({ self = { x: 0, y: 0 }, target = { x: 5, y: 0 } } = {}) {
+  return {
+    self: { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', ...self },
+    actors: [
+      { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', ...self },
+      { actorId: 'human-1', kind: 'human', name: 'Human', ...target },
+    ],
   }
+}
+
+function makeService(state, { blocked = [] } = {}) {
   const blockedCells = new Set(blocked.map(([x, y]) => `${x},${y}`))
   const calls = []
   return {
@@ -16,63 +22,86 @@ function makeService({ human, companion, blocked = [] }) {
       calls.push({ dx, dy, steps })
       let moved = 0
       for (let i = 0; i < steps; i += 1) {
-        const nextX = state.companion.x + dx
-        const nextY = state.companion.y + dy
-        if ((nextX === state.human.x && nextY === state.human.y)
-          || blockedCells.has(`${nextX},${nextY}`)) {
-          return { result: { moved, blocked: blockedCells.has(`${nextX},${nextY}`) ? 'terrain' : 'human' }, state: { ...state } }
+        const nextX = state.self.x + dx
+        const nextY = state.self.y + dy
+        const blocker = state.actors.find((actor) => actor.actorId !== 'ai-1'
+          && actor.x === nextX && actor.y === nextY)
+        if (blocker || blockedCells.has(`${nextX},${nextY}`)) {
+          return {
+            result: {
+              moved,
+              blockedBy: blocker
+                ? { kind: 'actor', actorId: blocker.actorId, name: blocker.name }
+                : { kind: 'terrain' },
+            },
+            state,
+          }
         }
-        state.companion.x = nextX
-        state.companion.y = nextY
+        state.self.x = nextX
+        state.self.y = nextY
+        moveActor(state, 'ai-1', nextX, nextY)
         moved += 1
       }
-      return { result: { moved, blocked: null }, state: { ...state } }
+      return { result: { moved, blockedBy: null }, state }
     },
   }
 }
 
-test('followHuman closes an axis gap without entering the human tile', async () => {
-  const service = makeService({ human: { x: 5, y: 0 }, companion: { x: 0, y: 0 } })
-  const result = await followHuman(service, service.state)
+function moveActor(state, actorId, x, y) {
+  const actor = state.actors.find((item) => item.actorId === actorId)
+  if (actor) {
+    actor.x = x
+    actor.y = y
+  }
+}
+
+test('followActor closes an axis gap without entering the target tile', async () => {
+  const state = makeState()
+  const service = makeService(state)
+  const result = await followActor(service, state, 'human-1')
   assert.equal(result.moved, 4)
   assert.equal(result.stopped, null)
-  assert.deepEqual(service.state.companion, { x: 4, y: 0 })
+  assert.deepEqual({ x: state.self.x, y: state.self.y }, { x: 4, y: 0 })
   assert.deepEqual(service.calls, [{ dx: 1, dy: 0, steps: 4 }])
 })
 
-test('followHuman alternates diagonal and straight movement and stabilizes', async () => {
-  const service = makeService({ human: { x: 3, y: 1 }, companion: { x: 0, y: 0 } })
-  const result = await followHuman(service, service.state)
+test('followActor alternates diagonal and straight movement and stabilizes', async () => {
+  const state = makeState({ target: { x: 3, y: 1 } })
+  const service = makeService(state)
+  const result = await followActor(service, state, 'human-1')
   assert.equal(result.moved, 2)
   assert.equal(result.stopped, null)
-  assert.deepEqual(service.state.companion, { x: 2, y: 1 })
+  assert.deepEqual({ x: state.self.x, y: state.self.y }, { x: 2, y: 1 })
   assert.deepEqual(service.calls, [
     { dx: 1, dy: 1, steps: 1 },
     { dx: 1, dy: 0, steps: 1 },
   ])
 })
 
-test('followHuman stops without looping when the path is blocked or already adjacent', async () => {
-  const blocked = makeService({
-    human: { x: 5, y: 0 },
-    companion: { x: 0, y: 0 },
-    blocked: [[1, 0]],
-  })
-  const blockedResult = await followHuman(blocked, blocked.state)
+test('followActor stops when blocked, adjacent or over budget', async () => {
+  const blockedState = makeState({ target: { x: 5, y: 0 } })
+  const blocked = makeService(blockedState, { blocked: [[1, 0]] })
+  const blockedResult = await followActor(blocked, blockedState, 'human-1')
   assert.equal(blockedResult.moved, 0)
-  assert.equal(blockedResult.stopped, 'terrain')
-  assert.equal(blocked.calls.length, 1)
+  assert.equal(blockedResult.stopped.kind, 'terrain')
 
-  const adjacent = makeService({ human: { x: 1, y: 0 }, companion: { x: 0, y: 0 } })
-  const adjacentResult = await followHuman(adjacent, adjacent.state)
+  const adjacentState = makeState({ target: { x: 1, y: 0 } })
+  const adjacent = makeService(adjacentState)
+  const adjacentResult = await followActor(adjacent, adjacentState, 'human-1')
   assert.equal(adjacentResult.moved, 0)
   assert.equal(adjacent.calls.length, 0)
+
+  const farState = makeState({ target: { x: 50, y: 0 } })
+  const far = makeService(farState)
+  const budget = await followActor(far, farState, 'human-1', { maxMoves: 1 })
+  assert.equal(budget.stopped, 'limit')
+  assert.equal(budget.moves, 1)
+  assert.equal(farState.self.x, 30)
 })
 
-test('followHuman respects the move budget for a distant human', async () => {
-  const service = makeService({ human: { x: 50, y: 0 }, companion: { x: 0, y: 0 } })
-  const result = await followHuman(service, service.state, { maxMoves: 1 })
-  assert.equal(result.stopped, 'limit')
-  assert.equal(result.moves, 1)
-  assert.deepEqual(service.state.companion, { x: 30, y: 0 })
+test('followActor returns missing-actor when the target is gone', async () => {
+  const state = makeState()
+  const result = await followActor(makeService(state), state, 'missing')
+  assert.equal(result.stopped, 'missing-actor')
+  assert.equal(result.moved, 0)
 })

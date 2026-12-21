@@ -1,16 +1,20 @@
 /**
- * The stable contract between the Adventure AI tools and a game-session adapter.
+ * The contract between the Adventure plugin and a game-session adapter.
  *
- * Tools call only this interface. Replacing the transport or game API means
- * writing another adapter; the adventure_* tool definitions stay untouched.
+ * The shared adapter manages the current world/session and controller claims.
+ * `bindAdventureService()` narrows it to one actor for tools, the watcher and
+ * fixed actions.
  *
  * @typedef {Object} AdventureActor
+ * @property {string} actorId
+ * @property {'human'|'ai'|string} kind
  * @property {string} [name]
  * @property {number} x
  * @property {number} y
  * @property {number} steps
  * @property {number} chunkX
  * @property {number} chunkY
+ * @property {string | null} [speech]
  *
  * @typedef {Object} AdventureState
  * @property {string} worldId
@@ -18,23 +22,33 @@
  * @property {string} seed
  * @property {number} revision
  * @property {number} generatedChunks
- * @property {AdventureActor} human
- * @property {AdventureActor | null} companion
- * @property {{ dx: number, dy: number } | null} humanOffset
+ * @property {string | null} selfActorId
+ * @property {AdventureActor | null} self
+ * @property {AdventureActor[]} actors
  * @property {{ x0: number, y0: number, width: number, height: number, tiles: number[][], walkable: boolean[][] }} view
  *
  * @typedef {Object} AdventureService
- * @property {(input?: { signal?: AbortSignal, expectedWorldId?: string }) => Promise<AdventureState>} getState
- * @property {(input?: { radius?: number, waitMs?: number, sinceRevision?: number | null, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ observation: object, changed: boolean, longPoll: boolean }>} [observe]
- * @property {(input?: { name?: string, signal?: AbortSignal }) => Promise<{ created: boolean, companion: object, state: AdventureState }>} join
- * @property {(input: { dx: number, dy: number, steps?: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { moved: number, blocked: string | null }, state: AdventureState }>} move
- * @property {(input: { text: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ text: string }>} say
+ * @property {(input?: { signal?: AbortSignal }) => Promise<object>} worldInfo
+ * @property {(input?: { actorId: string, width?: number, height?: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<AdventureState>} getState
+ * @property {(input?: { actorId: string, radius?: number, waitMs?: number, sinceRevision?: number | null, signal?: AbortSignal }) => Promise<{ observation: object, changed: boolean, longPoll: boolean }>} observe
+ * @property {(input?: { kind?: string, name?: string, spawnNearActorId?: string, signal?: AbortSignal }) => Promise<object>} joinNew
+ * @property {(input?: { actorId: string, kind?: string, name?: string, rename?: boolean, force?: boolean, expectedWorldId?: string, signal?: AbortSignal }) => Promise<object>} claimActor
+ * @property {(input: { actorId: string, dx: number, dy: number, steps?: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { moved: number, blockedBy: object | null, generated: number }, state: AdventureState }>} move
+ * @property {(input: { actorId: string, text: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ text: string }>} say
  */
 
-export const ADVENTURE_SERVICE_METHODS = Object.freeze(['getState', 'join', 'move', 'say'])
+export const ADVENTURE_SERVICE_METHODS = Object.freeze([
+  'worldInfo',
+  'getState',
+  'observe',
+  'move',
+  'say',
+  'joinNew',
+  'claimActor',
+])
 
 /**
- * Validate an adapter before its tools are registered.
+ * Validate an adapter before the plugin registers tools or starts watchers.
  * @param {unknown} service
  * @returns {AdventureService}
  */
@@ -46,9 +60,6 @@ export function assertAdventureService(service) {
     if (typeof service[method] !== 'function') {
       throw new TypeError(`AdventureService is missing method "${method}()"`)
     }
-  }
-  if (service.observe !== undefined && typeof service.observe !== 'function') {
-    throw new TypeError('AdventureService observe must be a function when provided')
   }
   return /** @type {AdventureService} */ (service)
 }

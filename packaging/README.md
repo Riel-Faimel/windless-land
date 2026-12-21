@@ -22,12 +22,15 @@ Inside the executable the manager launches the same file as:
 
 ```text
 YamAdventure.exe server --save <world.json> --session-file <session.json>
-YamAdventure.exe client --session <session.json> --stop-server-on-exit
+YamAdventure.exe client --session <session.json> [--name Alice]
 ```
 
 `LocalGameSession` detects a frozen build with `sys.frozen` and switches from
-`python -m ...` to those subcommands. The packaged client/server/log files are
-passed explicitly, so no writable files are required next to the executable.
+`python -m ...` to those subcommands. The manager opens the first client and
+can open additional local client windows with “添加玩家”. Each client claims an
+idle human actor, or creates one when none is free. The packaged
+client/server/log files are passed explicitly, so no writable files are
+required next to the executable.
 
 ## Build requirements
 
@@ -49,12 +52,14 @@ builds use:
 - macOS: `~/Library/Application Support/YamAdventure/saves/`
 
 Override the data root with `YAM_ADVENTURE_DATA_DIR`, or only the discovery file
-with `YAM_ADVENTURE_SESSION_FILE`. The DSH companion plugin searches the source
+with `YAM_ADVENTURE_SESSION_FILE`. The DSH actor plugin searches the source
 checkout's `saves/session.json` and the Windows `Documents\YamAdventure\saves`
 fallback; set `YAM_ADVENTURE_DATA_DIR` or `YAM_ADVENTURE_SESSION_FILE` in the DSH
 process for a custom location.
 
-The manager still controls the lifecycle. On Windows, one-file builds are a
+The manager still controls the lifecycle. Closing a client releases that
+client's controller but leaves the server and other clients running; when all
+clients are gone the manager stops the world. On Windows, one-file builds are a
 bootloader plus an application child process; stopping a packaged client/server
 uses `taskkill /T` so no orphaned GUI/server process remains. The PyInstaller
 bootloader and server use the standard `%TEMP%` extraction unless it is

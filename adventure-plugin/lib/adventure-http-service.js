@@ -1,12 +1,19 @@
 import { readFile } from 'node:fs/promises'
 
 const DEFAULT_TIMEOUT_MS = 8000
-const SUPPORTED_API_VERSIONS = new Set([1, 2])
+const SUPPORTED_API_VERSIONS = new Set([3])
+
+function controllerKey(worldId, actorId) {
+  return `${worldId}\u0000${actorId}`
+}
 
 /**
  * Adapter for the loopback HTTP API exposed by the running Python game.
- * The game writes its port and one-time token to a session file; this class
- * reads that file per call and never binds a port itself.
+ *
+ * World-level operations use the host token from the session file. Actor
+ * operations use a controller token. The adapter caches controller tokens in
+ * memory and transparently reclaims its AI actor after a game restart; it does
+ * not create a new actor unless joinNew() is explicitly called.
  */
 export class AdventureHttpService {
   constructor({ sessionFile, fallbackSessionFiles = [], timeoutMs = DEFAULT_TIMEOUT_MS }) {
@@ -19,6 +26,7 @@ export class AdventureHttpService {
       ...(Array.isArray(fallbackSessionFiles) ? fallbackSessionFiles : []),
     ].filter((file) => typeof file === 'string' && file.trim() !== ''))]
     this.timeoutMs = timeoutMs
+    this._grants = new Map()
   }
 
   _parseSession(text, file) {
@@ -34,7 +42,10 @@ export class AdventureHttpService {
     if (!SUPPORTED_API_VERSIONS.has(info.apiVersion)) {
       throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}).`)
     }
-    if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535 || typeof info.token !== 'string' || info.token === '') {
+    if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535
+      || typeof info.token !== 'string' || info.token === ''
+      || typeof info.worldId !== 'string' || info.worldId === ''
+      || typeof info.worldName !== 'string' || info.worldName === '') {
       throw new Error(`The Adventure session file is invalid: ${file}`)
     }
     return info
@@ -60,11 +71,20 @@ export class AdventureHttpService {
     throw new Error(`No running Adventure game found (missing session file ${this.sessionFile}). Open the world manager with "python -m adventure" and start a world, then try again.`)
   }
 
-  async _request(method, path, { body, signal, timeoutMs = this.timeoutMs, expectedWorldId } = {}) {
+  async _request(method, path, {
+    body,
+    signal,
+    timeoutMs = this.timeoutMs,
+    token,
+    expectedWorldId,
+  } = {}) {
     const session = await this._session()
     const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs))
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const headers = { Accept: 'application/json', Authorization: `Bearer ${session.token}` }
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token || session.token}`,
+    }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
     if (typeof expectedWorldId === 'string' && expectedWorldId !== '') {
       headers['X-Adventure-World'] = expectedWorldId
@@ -97,6 +117,8 @@ export class AdventureHttpService {
       const failure = new Error(info?.message || `Adventure game API returned HTTP ${response.status}.`)
       failure.code = info?.code || 'HTTP_ERROR'
       failure.status = response.status
+      if (info?.currentWorldId) failure.currentWorldId = info.currentWorldId
+      if (info?.currentWorldName) failure.currentWorldName = info.currentWorldName
       throw failure
     }
     if (payload === null) throw new Error('The Adventure game API returned an empty response.')
@@ -110,27 +132,114 @@ export class AdventureHttpService {
     return response.state
   }
 
-  async getState({ signal, expectedWorldId } = {}) {
-    const response = await this._request('GET', '/api/state', { signal, expectedWorldId })
+  _rememberGrant(session, actorId, response) {
+    if (!response || typeof response.token !== 'string' || response.token === '') {
+      throw new Error('The Adventure game did not issue a controller token.')
+    }
+    this._grants.set(controllerKey(session.worldId, actorId), {
+      token: response.token,
+      controllerId: response.controllerId,
+      sessionToken: session.token,
+    })
+  }
+
+  _forgetGrant(session, actorId) {
+    this._grants.delete(controllerKey(session.worldId, actorId))
+  }
+
+  _expectedWorldError(session, expectedWorldId) {
+    if (typeof expectedWorldId !== 'string' || expectedWorldId === '') return null
+    if (session.worldId === expectedWorldId) return null
+    const failure = new Error(
+      `The running world is ${session.worldName || session.worldId} (${session.worldId}), `
+      + `but this actor is bound to world ${expectedWorldId}. Call adventure_join to bind the current world.`,
+    )
+    failure.code = 'WORLD_MISMATCH'
+    failure.currentWorldId = session.worldId
+    failure.currentWorldName = session.worldName
+    return failure
+  }
+
+  async _ensureController(actorId, expectedWorldId, signal) {
+    if (typeof actorId !== 'string' || actorId.trim() === '') {
+      throw new Error('A controller operation requires an actorId.')
+    }
+    const session = await this._session()
+    const mismatch = this._expectedWorldError(session, expectedWorldId)
+    if (mismatch) throw mismatch
+    const key = controllerKey(session.worldId, actorId)
+    const cached = this._grants.get(key)
+    if (cached && cached.sessionToken === session.token) return cached.token
+    this._grants.delete(key)
+    const response = await this._request('POST', '/api/controllers', {
+      body: { kind: 'ai', actorId, force: true },
+      signal,
+      token: session.token,
+      ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+        ? { expectedWorldId }
+        : {}),
+    })
+    this._rememberGrant(session, actorId, response)
+    return response.token
+  }
+
+  async _withController(actorId, expectedWorldId, action, signal) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const token = await this._ensureController(actorId, expectedWorldId, signal)
+      try {
+        return await action(token)
+      } catch (error) {
+        if (error?.status === 401 && attempt === 0) {
+          const session = await this._session()
+          this._forgetGrant(session, actorId)
+          continue
+        }
+        throw error
+      }
+    }
+    throw new Error('The controller token could not be refreshed.')
+  }
+
+  async worldInfo({ signal } = {}) {
+    const response = await this._request('GET', '/api/world', { signal })
+    if (!response || !response.world || typeof response.world !== 'object') {
+      throw new Error('The Adventure game API returned an invalid world response.')
+    }
+    return response.world
+  }
+
+  async getState({
+    actorId,
+    width = 21,
+    height = 11,
+    signal,
+    expectedWorldId,
+  } = {}) {
+    const response = await this._withController(actorId, expectedWorldId, async (token) => {
+      const query = new URLSearchParams({
+        center: actorId,
+        width: String(width),
+        height: String(height),
+      })
+      return this._request('GET', `/api/world/view?${query.toString()}`, {
+        signal,
+        token,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      })
+    }, signal)
     return this._state(response)
   }
 
-  /**
-   * Fetch a compact observation. API v2 can long-poll for a revision change;
-   * an API v1 game has no observe route, so this falls back to legacy polling.
-   */
-  async observe({ radius = 2, waitMs = 4000, sinceRevision, signal } = {}) {
-    const session = await this._session()
-    if (session.apiVersion < 2) {
-      const state = await this.getState({ signal })
-      return { observation: state, changed: true, longPoll: false }
-    }
-
-    const query = new URLSearchParams()
-    query.set('radius', String(radius))
+  async observe({ actorId, radius = 2, waitMs = 4000, sinceRevision, signal } = {}) {
+    const query = new URLSearchParams({
+      center: actorId,
+      radius: String(radius),
+    })
     if (Number.isInteger(waitMs) && waitMs > 0) query.set('waitMs', String(waitMs))
     if (Number.isInteger(sinceRevision)) query.set('since', String(sinceRevision))
-    const response = await this._request('GET', `/api/observe?${query.toString()}`, {
+    const response = await this._request('GET', `/api/world/observe?${query.toString()}`, {
       signal,
       timeoutMs: Math.max(this.timeoutMs, waitMs + 2000),
     })
@@ -145,37 +254,163 @@ export class AdventureHttpService {
     }
   }
 
-  async join({ name, signal } = {}) {
-    const body = {}
+  async joinNew({ kind = 'ai', name, spawnNearActorId, signal } = {}) {
+    const session = await this._session()
+    const body = { kind }
     if (name !== undefined) body.name = name
-    const response = await this._request('POST', '/api/join', { body, signal })
+    if (spawnNearActorId !== undefined) body.spawnNearActorId = spawnNearActorId
+    const response = await this._request('POST', '/api/controllers', {
+      body,
+      signal,
+      token: session.token,
+    })
+    const actor = response.actor
+    if (!actor || typeof actor.actorId !== 'string') {
+      throw new Error('The Adventure game returned an invalid actor claim.')
+    }
+    this._rememberGrant(session, actor.actorId, response)
     return {
+      controllerId: response.controllerId,
+      token: response.token,
+      actor,
       created: Boolean(response.created),
-      companion: response.companion,
-      state: this._state(response),
+      reclaimed: Boolean(response.reclaimed),
+      worldId: response.worldId,
+      worldName: response.worldName,
     }
   }
 
-  async move({ dx, dy, steps, signal, expectedWorldId } = {}) {
-    const response = await this._request('POST', '/api/move', {
-      body: { dx, dy, ...(steps === undefined ? {} : { steps }) },
+  async claimActor({
+    actorId,
+    kind = 'ai',
+    name,
+    rename = false,
+    force = true,
+    expectedWorldId,
+    signal,
+  } = {}) {
+    const session = await this._session()
+    const mismatch = this._expectedWorldError(session, expectedWorldId)
+    if (mismatch) throw mismatch
+    const body = { kind, actorId, force, rename }
+    if (name !== undefined) body.name = name
+    const response = await this._request('POST', '/api/controllers', {
+      body,
       signal,
-      expectedWorldId,
+      token: session.token,
+      ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+        ? { expectedWorldId }
+        : {}),
     })
+    const actor = response.actor
+    if (!actor || typeof actor.actorId !== 'string') {
+      throw new Error('The Adventure game returned an invalid actor claim.')
+    }
+    this._rememberGrant(session, actor.actorId, response)
+    return {
+      controllerId: response.controllerId,
+      token: response.token,
+      actor,
+      created: Boolean(response.created),
+      reclaimed: Boolean(response.reclaimed),
+      worldId: response.worldId,
+      worldName: response.worldName,
+    }
+  }
+
+  async move({
+    actorId,
+    dx,
+    dy,
+    steps,
+    signal,
+    expectedWorldId,
+  } = {}) {
+    const response = await this._withController(actorId, expectedWorldId, (token) => {
+      const body = { action: 'move', dx, dy }
+      if (steps !== undefined) body.steps = steps
+      return this._request('POST', `/api/actors/${encodeURIComponent(actorId)}/commands`, {
+        body,
+        signal,
+        token,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      })
+    }, signal)
+    const state = await this.getState({ actorId, expectedWorldId, signal })
     return {
       result: response.result && typeof response.result === 'object'
         ? response.result
-        : { moved: 0, blocked: null },
-      state: this._state(response),
+        : { moved: 0, blockedBy: null, generated: 0 },
+      state,
     }
   }
 
-  async say({ text, signal, expectedWorldId } = {}) {
-    const response = await this._request('POST', '/api/say', {
-      body: { text },
-      signal,
-      expectedWorldId,
-    })
+  async say({ actorId, text, signal, expectedWorldId } = {}) {
+    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
+      'POST',
+      `/api/actors/${encodeURIComponent(actorId)}/commands`,
+      {
+        body: { action: 'say', text },
+        signal,
+        token,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      },
+    ), signal)
     return { text: typeof response.text === 'string' ? response.text : text }
+  }
+
+  async releaseController({ actorId, signal } = {}) {
+    const session = await this._session()
+    const key = controllerKey(session.worldId, actorId)
+    const cached = this._grants.get(key)
+    if (!cached) return
+    this._grants.delete(key)
+    try {
+      await this._request('POST', '/api/controllers/release', {
+        body: {},
+        signal,
+        token: cached.token,
+      })
+    } catch (error) {
+      // The server may already be gone; releasing is best-effort.
+    }
+  }
+}
+
+/**
+ * Bind a service adapter to one actor. Tools, the watcher and fixed actions then
+ * issue the same operations without repeating actor/world arguments.
+ */
+export function bindAdventureService(service, binding) {
+  if (!service || typeof service.getState !== 'function') {
+    throw new TypeError('bindAdventureService requires an AdventureHttpService')
+  }
+  if (!binding || typeof binding.actorId !== 'string' || typeof binding.worldId !== 'string') {
+    throw new TypeError('bindAdventureService requires an actorId and worldId')
+  }
+  return {
+    getState: (options = {}) => service.getState({
+      ...options,
+      actorId: binding.actorId,
+      expectedWorldId: binding.worldId,
+    }),
+    move: (options = {}) => service.move({
+      ...options,
+      actorId: binding.actorId,
+      expectedWorldId: binding.worldId,
+    }),
+    say: (options = {}) => service.say({
+      ...options,
+      actorId: binding.actorId,
+      expectedWorldId: binding.worldId,
+    }),
+    observe: (options = {}) => service.observe({
+      ...options,
+      actorId: binding.actorId,
+    }),
   }
 }

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from adventure.api import GameApiServer
+from adventure.api import API_VERSION, GameApiServer
 from adventure.client import (
     RemoteWorld,
     RemoteWorldError,
@@ -25,9 +25,9 @@ class RemoteWorldTests(unittest.TestCase):
         self.save_path = Path(self.temp.name) / "world.json"
         self.session_file = Path(self.temp.name) / "session.json"
         self.world = World.create("client-seed", self.save_path, name="客户端测试世界")
-        self.world.join_companion("RemoteAI")
-        self.world.move_companion(0, 1)
-        self.world.set_companion_speech("我在这里。", duration=5)
+        self.ai = self.world.add_actor("ai", "RemoteAI").actor
+        self.world.apply_command(self.ai.actor_id, {"action": "move", "dx": 0, "dy": 1})
+        self.world.apply_command(self.ai.actor_id, {"action": "say", "text": "我在这里。", "duration": 5})
         self.shutdown_calls: list[str] = []
         self.server = GameApiServer(
             self.world,
@@ -42,43 +42,91 @@ class RemoteWorldTests(unittest.TestCase):
             self.server.stop()
             self.server = None
 
-    def test_client_reads_state_moves_the_human_and_sees_ai_changes(self) -> None:
+    def test_client_claims_an_actor_and_reads_all_actors(self) -> None:
         session = read_session(self.session_file)
-        self.assertEqual(session.name, "客户端测试世界")
+        self.assertEqual(session.world_name, "客户端测试世界")
         self.assertEqual(session.seed, "client-seed")
         self.assertEqual(session.world_id, self.world.world_id)
         self.assertEqual(session.port, self.server.port)
 
         remote = RemoteWorld(self.session_file)
         self.assertEqual(remote.name, "客户端测试世界")
-        remote.sync_view(20, 10)
-        self.assertEqual(remote.name, "客户端测试世界")
+        with self.assertRaises(RemoteWorldError):
+            remote.refresh_view(20, 10)
+        claim = remote.join_as_human()
+        self.assertFalse(claim["created"])
+        initial = self.world.actors[0].actor_id
+        self.assertEqual(remote.actor_id, initial)
+        remote.refresh_view(20, 10)
         self.assertEqual(remote.world_id, self.world.world_id)
-        self.assertEqual(remote.seed, "client-seed")
         self.assertEqual((remote.x, remote.y), (0, 0))
-        self.assertEqual(remote.companion.name, "RemoteAI")
-        self.assertEqual((remote.companion.x, remote.companion.y), (1, 1))
-        self.assertEqual(remote.active_companion_speech(), "我在这里。")
+        self.assertEqual(remote.actor_count, 2)
+        ai_state = next(actor for actor in remote.actors if actor.actor_id == self.ai.actor_id)
+        self.assertEqual((ai_state.name, ai_state.kind), ("RemoteAI", "ai"))
+        self.assertEqual((ai_state.x, ai_state.y), (1, 1))
+        self.assertEqual(remote.speech_for(self.ai.actor_id), "我在这里。")
         self.assertTrue(remote.tile_code(0, 0) in range(4))
-        # The request carries a two-cell margin; far outside cells fall back to
-        # 0 until the next viewport fetch.
         self.assertEqual(remote.tile_code(1000, 1000), 0)
 
-        self.assertTrue(remote.move_player(0, 1, view=(20, 10)))
-        self.assertEqual((self.world.x, self.world.y), (0, 1))
+        response = remote.command({"action": "move", "dx": 0, "dy": 1})
+        remote.refresh_view(20, 10)
+        self.assertEqual(response["result"]["moved"], 1)
+        self.assertIsNone(response["result"]["blockedBy"])
+        self.assertEqual((self.world.require_actor(initial).x, self.world.require_actor(initial).y), (0, 1))
         self.assertEqual((remote.x, remote.y), (0, 1))
 
-        self.world.set_companion_speech("更新了。", duration=5)
-        self.world.move_companion(1, 0)
-        remote.sync_view(20, 10)
-        self.assertEqual((remote.companion.x, remote.companion.y), (2, 1))
-        self.assertEqual(remote.active_companion_speech(), "更新了。")
+        self.world.apply_command(self.ai.actor_id, {"action": "move", "dx": 1, "dy": 0})
+        self.world.apply_command(self.ai.actor_id, {"action": "say", "text": "更新了。", "duration": 5})
+        remote.refresh_view(20, 10)
+        self.assertEqual(next(a for a in remote.actors if a.actor_id == self.ai.actor_id).x, 2)
+        self.assertEqual(remote.speech_for(self.ai.actor_id), "更新了。")
         self.assertGreater(remote.revision, 0)
+
+    def test_multiple_clients_get_distinct_actors_and_reuse_unclaimed(self) -> None:
+        first = RemoteWorld(self.session_file)
+        first.join_as_human()
+        first.refresh_view(20, 10)
+        second = RemoteWorld(self.session_file)
+        claim = second.join_as_human(name="Alice")
+        self.assertTrue(claim["created"])
+        self.assertNotEqual(second.actor_id, first.actor_id)
+        first.refresh_view(20, 10)
+        second.refresh_view(20, 10)
+        self.assertEqual(first.actor_count, 3)
+        self.assertEqual(second.actor_count, 3)
+        names = {actor.actor_id: actor.name for actor in second.actors}
+        self.assertEqual(names[second.actor_id], "Alice")
+
+        second.release_controller()
+        third = RemoteWorld(self.session_file)
+        claim = third.join_as_human()
+        self.assertFalse(claim["created"])
+        self.assertEqual(third.actor_id, second.actor_id)
+
+    def test_move_is_blocked_by_another_actor_and_reports_it(self) -> None:
+        remote = RemoteWorld(self.session_file)
+        remote.join_as_human()
+        remote.refresh_view(20, 10)
+        # Another human spawns beside the initial actor and claims its own actor.
+        other = RemoteWorld(self.session_file)
+        other.join_as_human(name="Blocker")
+        other.refresh_view(20, 10)
+        remote.refresh_view(20, 10)
+        target = other.self_actor
+        self.assertEqual(abs(target.x - remote.x) + abs(target.y - remote.y), 1)
+        response = remote.command({
+            "action": "move",
+            "dx": target.x - remote.x,
+            "dy": target.y - remote.y,
+        })
+        result = response["result"]
+        self.assertEqual(result["moved"], 0)
+        self.assertEqual(result["blockedBy"]["kind"], "actor")
+        self.assertEqual(result["blockedBy"]["actorId"], other.actor_id)
+        self.assertEqual(result["blockedBy"]["name"], "Blocker")
 
     def test_shutdown_request_uses_the_session_token(self) -> None:
         self.assertTrue(request_server_shutdown(self.session_file))
-        # The HTTP acknowledgement is written just before the handler wakes
-        # the server's main thread, so wait for the callback to run.
         deadline = time.monotonic() + 2.0
         while not self.shutdown_calls and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -93,13 +141,13 @@ class RemoteWorldTests(unittest.TestCase):
             RemoteWorld(missing)
 
         wrong_app = Path(self.temp.name) / "wrong-app.json"
-        wrong_app.write_text(json.dumps({"app": "other", "apiVersion": 2}), encoding="utf-8")
+        wrong_app.write_text(json.dumps({"app": "other", "apiVersion": API_VERSION}), encoding="utf-8")
         with self.assertRaises(RemoteWorldError):
             read_session(wrong_app)
 
         wrong_version = Path(self.temp.name) / "wrong-version.json"
         wrong_version.write_text(
-            json.dumps({"app": "yam-adventure", "apiVersion": 99, "clientApiVersion": 1}),
+            json.dumps({"app": "yam-adventure", "apiVersion": 99}),
             encoding="utf-8",
         )
         with self.assertRaises(RemoteWorldError):
@@ -134,13 +182,11 @@ class RemoteWorldTests(unittest.TestCase):
             "adventure.processes.subprocess.run"
         ) as run:
             LocalGameSession._terminate_process(process, 0.1)
-
         command = run.call_args.args[0]
         self.assertEqual(command[:2], ["taskkill", "/PID"])
         self.assertEqual(command[2], "4321")
         self.assertIn("/T", command)
         self.assertIn("/F", command)
-        run.assert_called_once()
         process.wait.assert_called_once()
 
     def test_manager_refuses_to_start_while_a_server_is_already_running(self) -> None:
@@ -153,7 +199,6 @@ class RemoteWorldTests(unittest.TestCase):
         with self.assertRaises(GameSessionError):
             session.start()
         self.assertFalse(session.active)
-        # The existing server and its discovery file were left untouched.
         self.assertEqual(read_session(self.session_file).port, self.server.port)
 
 

@@ -1,12 +1,12 @@
 import { classifyNeighborhoodEvent } from './adventure-events.js'
 
-export const POLICY_VERSION = 1
+export const POLICY_VERSION = 2
 export const DEFAULT_WAKE_AT = 2
 export const MAX_COOLDOWN_MS = 60_000
 export const EVENT_TYPES = Object.freeze([
-  'human_entered',
-  'human_left',
-  'human_moved',
+  'actor_entered',
+  'actor_left',
+  'actor_moved',
   'terrain_changed',
 ])
 export const LEVEL_NAMES = Object.freeze({
@@ -17,9 +17,9 @@ export const LEVEL_NAMES = Object.freeze({
 })
 
 const DEFAULT_RULES = Object.freeze({
-  human_entered: Object.freeze({ level: 2, action: null, cooldownMs: 0 }),
-  human_left: Object.freeze({ level: 3, action: null, cooldownMs: 0 }),
-  human_moved: Object.freeze({ level: 1, action: null, cooldownMs: 0 }),
+  actor_entered: Object.freeze({ level: 2, action: null, cooldownMs: 0 }),
+  actor_left: Object.freeze({ level: 3, action: null, cooldownMs: 0 }),
+  actor_moved: Object.freeze({ level: 1, action: null, cooldownMs: 0 }),
   terrain_changed: Object.freeze({ level: 2, action: null, cooldownMs: 0 }),
 })
 

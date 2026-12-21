@@ -10,9 +10,9 @@ function pause(ms, signal) {
 }
 
 /**
- * Polls the running game and turns changes in the companion's 5x5 neighborhood
- * into event callbacks. The watcher owns its polling loop; binding it to a live
- * agent is the caller's responsibility.
+ * Polls the running game and turns changes in one actor's 5x5 neighborhood into
+ * event callbacks. The watcher owns its polling loop; binding it to a live agent
+ * is the caller's responsibility.
  */
 export class AdventureNeighborhoodWatcher {
   constructor({
@@ -26,8 +26,8 @@ export class AdventureNeighborhoodWatcher {
     maxBackoffMs = 5000,
     radius = WATCH_RADIUS,
   }) {
-    if (!service || typeof service.getState !== 'function') {
-      throw new TypeError('AdventureNeighborhoodWatcher requires a state service')
+    if (!service || typeof service.observe !== 'function') {
+      throw new TypeError('AdventureNeighborhoodWatcher requires an observing state service')
     }
     if (typeof onEvent !== 'function') {
       throw new TypeError('AdventureNeighborhoodWatcher requires an onEvent callback')
@@ -45,6 +45,7 @@ export class AdventureNeighborhoodWatcher {
     this.maxBackoffMs = maxBackoffMs
     this.radius = radius
     this._agentId = null
+    this._actorId = null
     this._worldId = null
     this._foreignWorldId = undefined
     this._baseline = null
@@ -59,15 +60,20 @@ export class AdventureNeighborhoodWatcher {
     return this._agentId
   }
 
+  get actorId() {
+    return this._actorId
+  }
+
   /**
-   * Bind the watcher to a live agent and world. When initialState is supplied
-   * it becomes the baseline, so the state the agent just received is not
-   * replayed as an event. On a resume without state, worldId is supplied from
-   * the persisted binding; the first matching observation establishes a fresh
-   * baseline silently.
+   * Bind the watcher to a live agent, one actor and one world. When
+   * initialState is supplied it becomes the baseline, so the state the agent
+   * just received is not replayed as an event. On a resume without state,
+   * worldId and actorId come from the persisted binding; the first matching
+   * observation establishes a fresh baseline silently.
    */
-  setAgent(agentId, initialState = null, worldId = null) {
-    if (typeof agentId !== 'string' || agentId.trim() === '') {
+  setAgent(agentId, actorId, initialState = null, worldId = null) {
+    if (typeof agentId !== 'string' || agentId.trim() === ''
+      || typeof actorId !== 'string' || actorId.trim() === '') {
       this.stop()
       return
     }
@@ -76,11 +82,15 @@ export class AdventureNeighborhoodWatcher {
       ? initialState.worldId
       : null
     this._agentId = agentId
+    this._actorId = actorId
     this._worldId = stateWorldId
       || (typeof worldId === 'string' && worldId.trim() !== '' ? worldId : null)
     this._foreignWorldId = undefined
     const initialStateMatches = !this._worldId
-      || (initialState && initialState.worldId === this._worldId)
+      || (initialState
+        && initialState.worldId === this._worldId
+        && initialState.self
+        && initialState.self.actorId === actorId)
     this._baseline = initialState && initialStateMatches
       ? snapshotNeighborhood(initialState, this.radius)
       : null
@@ -96,11 +106,13 @@ export class AdventureNeighborhoodWatcher {
   /**
    * Update the baseline from state the bound agent has just observed via a tool.
    * Tool results suppress events for changes the agent has already seen. A
-   * state from another world is never allowed to become this watcher's baseline.
+   * state from another world or another actor is never allowed to become this
+   * watcher's baseline.
    */
   observe(agentId, state) {
     if (agentId !== this._agentId) return false
     if (this._worldId && state?.worldId !== this._worldId) return false
+    if (!state?.self || state.self.actorId !== this._actorId) return false
     this._baseline = snapshotNeighborhood(state, this.radius)
     if (state && Number.isInteger(state.revision)) this._lastRevision = state.revision
     this._epoch += 1
@@ -109,6 +121,7 @@ export class AdventureNeighborhoodWatcher {
 
   stop() {
     this._agentId = null
+    this._actorId = null
     this._worldId = null
     this._foreignWorldId = undefined
     this._baseline = null
@@ -148,22 +161,19 @@ export class AdventureNeighborhoodWatcher {
   }
 
   async _nextObservation(signal) {
-    if (typeof this.service.observe === 'function') {
-      const result = await this.service.observe({
-        radius: this.radius,
-        waitMs: this.observeWaitMs,
-        sinceRevision: this._lastRevision,
-        signal,
-      })
-      if (!result
-        || typeof result !== 'object'
-        || !result.observation
-        || typeof result.observation !== 'object') {
-        throw new Error('Adventure state service returned an invalid observation.')
-      }
-      return { state: result.observation, longPoll: Boolean(result.longPoll) }
+    const result = await this.service.observe({
+      radius: this.radius,
+      waitMs: this.observeWaitMs,
+      sinceRevision: this._lastRevision,
+      signal,
+    })
+    if (!result
+      || typeof result !== 'object'
+      || !result.observation
+      || typeof result.observation !== 'object') {
+      throw new Error('Adventure state service returned an invalid observation.')
     }
-    return { state: await this.service.getState({ signal }), longPoll: false }
+    return { state: result.observation, longPoll: Boolean(result.longPoll) }
   }
 
   async _run(controller) {
@@ -207,6 +217,15 @@ export class AdventureNeighborhoodWatcher {
           continue
         }
         this._foreignWorldId = undefined
+        if (this._actorId && (!state.self || state.self.actorId !== this._actorId)) {
+          // Same world, but our bound actor is not present. Do not emit events;
+          // a tool call or adventure_join will surface the missing binding.
+          this._baseline = null
+          this._lastRevision = Number.isInteger(state.revision) ? state.revision : null
+          failures = 0
+          await pause(this.intervalMs, signal)
+          continue
+        }
         if (Number.isInteger(state.revision)) this._lastRevision = state.revision
 
         failures = 0

@@ -2,52 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-const BINDING_VERSION = 2
+const BINDING_VERSION = 3
 
-/**
- * Read the agent and world currently bound to the companion. Version 1 files
- * had no world id, so they are intentionally ignored and require a new join.
- * Returns null when the file does not exist or does not describe a usable
- * binding; corrupt JSON throws so the caller can log it without preventing the
- * plugin from loading.
- */
-export function readBinding(file) {
-  let content
-  try {
-    content = readFileSync(file, 'utf8')
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return null
-    throw error
-  }
-  let data
-  try {
-    data = JSON.parse(content)
-  } catch (error) {
-    throw new Error(`Adventure binding state is not valid JSON: ${file}`)
-  }
-  if (!data
-    || data.version !== BINDING_VERSION
-    || typeof data.agentId !== 'string'
-    || data.agentId.trim() === ''
-    || typeof data.worldId !== 'string'
-    || data.worldId.trim() === '') {
-    return null
-  }
-  return { agentId: data.agentId, worldId: data.worldId }
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== ''
 }
 
-export function writeBinding(file, binding) {
-  if (!binding || typeof binding.agentId !== 'string' || binding.agentId.trim() === '') {
-    throw new TypeError('Adventure binding requires a non-empty agentId')
-  }
-  if (typeof binding.worldId !== 'string' || binding.worldId.trim() === '') {
-    throw new TypeError('Adventure binding requires a non-empty worldId')
-  }
-  const content = `${JSON.stringify({
-    version: BINDING_VERSION,
-    agentId: binding.agentId,
-    worldId: binding.worldId,
-  }, null, 2)}\n`
+function writeAtomically(file, content) {
   mkdirSync(dirname(file), { recursive: true })
   const tempFile = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
@@ -71,4 +32,64 @@ export function writeBinding(file, binding) {
     }
     throw error
   }
+}
+
+/**
+ * Read all agent -> actor bindings.
+ * @param {string} file
+ * @returns {Record<string, { worldId: string, actorId: string }>}
+ */
+export function readBindings(file) {
+  let content
+  try {
+    content = readFileSync(file, 'utf8')
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return {}
+    throw error
+  }
+  let data
+  try {
+    data = JSON.parse(content)
+  } catch (error) {
+    throw new Error(`Adventure binding state is not valid JSON: ${file}`)
+  }
+  if (!data || data.version !== BINDING_VERSION
+    || !data.bindings || typeof data.bindings !== 'object' || Array.isArray(data.bindings)) {
+    throw new Error(`Adventure binding state is invalid or unsupported: ${file}`)
+  }
+  const bindings = {}
+  for (const [agentId, binding] of Object.entries(data.bindings)) {
+    if (!isNonEmptyString(agentId) || !binding || typeof binding !== 'object') continue
+    if (!isNonEmptyString(binding.worldId) || !isNonEmptyString(binding.actorId)) continue
+    bindings[agentId] = {
+      worldId: binding.worldId.trim(),
+      actorId: binding.actorId.trim(),
+    }
+  }
+  return bindings
+}
+
+/**
+ * Persist all bindings. The map is the source of truth for multiple AI agents.
+ * @param {string} file
+ * @param {Record<string, { worldId: string, actorId: string }>} bindings
+ */
+export function writeBindings(file, bindings) {
+  const normalized = {}
+  for (const [agentId, binding] of Object.entries(bindings || {})) {
+    if (!isNonEmptyString(agentId)) {
+      throw new TypeError('Adventure binding requires non-empty agent ids')
+    }
+    if (!binding || !isNonEmptyString(binding.worldId) || !isNonEmptyString(binding.actorId)) {
+      throw new TypeError('Adventure binding requires non-empty worldId and actorId')
+    }
+    normalized[agentId] = {
+      worldId: binding.worldId.trim(),
+      actorId: binding.actorId.trim(),
+    }
+  }
+  writeAtomically(file, `${JSON.stringify({
+    version: BINDING_VERSION,
+    bindings: normalized,
+  }, null, 2)}\n`)
 }

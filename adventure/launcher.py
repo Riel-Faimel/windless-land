@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .actors import normalize_actor_name
 from .api import DEFAULT_SESSION_FILE
 from .errors import WorldError
 from .paths import application_root
@@ -124,7 +126,8 @@ class WorldListDelegate(QStyledItemDelegate):
             width,
         )
         line_two = (
-            f"种子 {summary.seed}   ·   ({summary.x}, {summary.y})   ·   {summary.chunks} 区块"
+            f"种子 {summary.seed}   ·   "
+            f"{summary.actor_count} 个角色   ·   {summary.chunks} 区块"
             if summary.valid
             else "存档无法读取 · 选中可查看错误"
         )
@@ -133,9 +136,9 @@ class WorldListDelegate(QStyledItemDelegate):
             Qt.TextElideMode.ElideRight,
             width,
         )
-        companion = f"   ·   同伴 {summary.companion_name}" if summary.companion_name else ""
+        roles = f"   ·   人类 {summary.human_count}   ·   AI {summary.ai_count}"
         line_three = (
-            f"最后游玩 {_format_moment(summary.updated_at, summary.modified_at)}{companion}"
+            f"最后游玩 {_format_moment(summary.updated_at, summary.modified_at)}{roles}"
             if summary.valid
             else f"文件 {summary.path.name}"
         )
@@ -589,11 +592,20 @@ class WorldListWindow(QMainWindow):
         self.stop_button = QPushButton("停止世界", card)
         self.stop_button.setObjectName("button")
         self.stop_button.setAccessibleName("停止运行中的世界")
-        self.stop_button.setToolTip("停止客户端和服务端")
+        self.stop_button.setToolTip("停止所有客户端和服务端")
         self.stop_button.setAutoDefault(False)
         self.stop_button.clicked.connect(self._stop_session)
         self.stop_button.hide()
         layout.addWidget(self.stop_button)
+
+        self.add_player_button = QPushButton("添加玩家", card)
+        self.add_player_button.setObjectName("button")
+        self.add_player_button.setAccessibleName("添加本机玩家")
+        self.add_player_button.setToolTip("打开另一个本机客户端窗口并领取一个新角色")
+        self.add_player_button.setAutoDefault(False)
+        self.add_player_button.clicked.connect(self._add_player)
+        self.add_player_button.hide()
+        layout.addWidget(self.add_player_button)
 
         self.delete_button = QPushButton("删除世界", card)
         self.delete_button.setObjectName("dangerButton")
@@ -675,7 +687,7 @@ class WorldListWindow(QMainWindow):
             self.detail_title.setText("选择一个世界")
             self.detail_seed.setText("")
             self.detail_body.setText(
-                "世界列表是空的。创建世界后，这里会显示种子、位置、区块数量和上次游玩时间。"
+                "世界列表是空的。创建世界后，这里会显示种子、角色数量、区块数量和上次游玩时间。"
             )
             self.detail_path.setText("")
             self.delete_button.setEnabled(False)
@@ -687,12 +699,11 @@ class WorldListWindow(QMainWindow):
             self.detail_path.setToolTip(str(summary.path))
             self.delete_button.setEnabled(not running)
         else:
-            companion = summary.companion_name or "还没有 AI 同伴"
             self.detail_title.setText(summary.name)
             self.detail_seed.setText(f"种子  {summary.seed}")
             self.detail_body.setText(
-                f"位置  ({summary.x}, {summary.y})   ·   步数 {summary.steps}\n"
-                f"区块  {summary.chunks}   ·   同伴 {companion}\n"
+                f"角色  {summary.actor_count}   ·   人类 {summary.human_count}   ·   AI {summary.ai_count}\n"
+                f"区块  {summary.chunks}\n"
                 f"最后游玩  {_format_moment(summary.updated_at, summary.modified_at)}\n"
                 f"存档大小  {_format_size(summary.size_bytes)}"
             )
@@ -701,22 +712,28 @@ class WorldListWindow(QMainWindow):
             self.delete_button.setEnabled(not running)
 
         if running:
+            state = self._session.poll() if self._session is not None else None
+            running_clients = state.running_clients if state is not None else 0
+            client_count = state.client_count if state is not None else 0
             self.detail_title.setText(self._active_summary.name if self._active_summary else "")
             self.detail_seed.setText("正在运行")
             if self._active_summary is not None:
                 self.detail_body.setText(
                     f"种子  {self._active_summary.seed}\n"
-                    "服务端与客户端由本管理界面统一管理。\n"
-                    "关闭客户端窗口会同时结束这个世界的本地服务端。"
+                    f"客户端  {running_clients} / {client_count} 个运行中\n"
+                    "服务端与所有客户端由本管理界面统一管理。\n"
+                    "关闭所有客户端后，本地服务端会自动停止。"
                 )
                 self.detail_path.setText(_display_path(self._active_summary.path))
                 self.detail_path.setToolTip(str(self._active_summary.path))
             self.start_button.setEnabled(False)
             self.stop_button.setEnabled(True)
+            self.add_player_button.setEnabled(True)
             self.delete_button.setEnabled(False)
         else:
             self.start_button.setEnabled(summary is not None and summary.valid)
             self.stop_button.setEnabled(False)
+            self.add_player_button.setEnabled(False)
             self.start_button.show()
             self.stop_button.hide()
             self._set_status("未启动", "#7a9081")
@@ -731,6 +748,7 @@ class WorldListWindow(QMainWindow):
         self.world_list.setEnabled(can_manage)
         self.start_button.setVisible(not running)
         self.stop_button.setVisible(running)
+        self.add_player_button.setVisible(running)
         if running:
             self._set_status("正在启动世界…", "#8fd5ac")
         self.empty_label.setVisible(self.world_list.count() == 0)
@@ -813,6 +831,38 @@ class WorldListWindow(QMainWindow):
         if self.isVisible():
             self.raise_()
 
+    def _add_player(self) -> None:
+        if self._session is None or self._stopping:
+            return
+        state = self._session.poll()
+        if not state.server_running:
+            return
+        name, accepted = QInputDialog.getText(
+            self,
+            "添加本机玩家",
+            "新角色名称（留空使用默认名称）：",
+            text=f"玩家 {state.client_count + 1}",
+        )
+        if not accepted:
+            return
+        clean = name.strip() or None
+        if clean is not None:
+            try:
+                clean = normalize_actor_name(clean, "human")
+            except ValueError as error:
+                QMessageBox.warning(self, "无法添加玩家", str(error))
+                return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._session.start_client(clean)
+        except (GameSessionError, OSError) as error:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "无法添加玩家", str(error))
+            return
+        QApplication.restoreOverrideCursor()
+        self._update_detail()
+        self._set_status("已打开新的客户端窗口。", "#8fd5ac")
+
     def _stop_session(self) -> None:
         if self._session is None or self._stopping:
             return
@@ -838,7 +888,10 @@ class WorldListWindow(QMainWindow):
         state = self._session.poll()
         if state.server_running and state.client_running:
             self._client_exit_seen_at = None
-            self._set_status("● 服务端运行中   ● 客户端运行中", "#8fd5ac")
+            self._set_status(
+                f"● 服务端运行中   ● 客户端 {state.running_clients}/{state.client_count} 个运行中",
+                "#8fd5ac",
+            )
             return
         if not state.client_running and state.server_running:
             if self._client_exit_seen_at is None:
@@ -847,8 +900,8 @@ class WorldListWindow(QMainWindow):
                 return
             if time.monotonic() - self._client_exit_seen_at < 1.5:
                 return
-            # The client normally sends shutdown on exit. If the server is
-            # still alive after the grace period, ask it to stop ourselves.
+            # Closing the last client stops the server. If it is still alive
+            # after the grace period, stop the session ourselves.
             self._finish_session(show_error=state.client_exit_code not in (0, None))
             return
         if not state.server_running and state.client_running:

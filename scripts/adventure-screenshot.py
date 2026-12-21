@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +17,8 @@ if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from adventure.api import GameApiServer  # noqa: E402
+from adventure.client import RemoteWorld  # noqa: E402
 from adventure.ui import MainWindow, apply_dark_theme  # noqa: E402
 from adventure.world import World  # noqa: E402
 
@@ -36,56 +39,69 @@ def main() -> int:
         default=ROOT / "docs" / "screenshots",
         help="directory for the generated documentation screenshots",
     )
-    parser.add_argument("--seed", default="tongtu")
+    parser.add_argument("--seed", default="north-camp")
     args = parser.parse_args()
 
     os.chdir(ROOT)
-    save_dir = ROOT / "saves"
-    save_dir.mkdir(exist_ok=True)
-    # Use a dedicated demo save so documentation screenshots never touch the
-    # player's real save or interfere with a running game.
-    save_path = save_dir / "adventure-demo.json"
-    save_path.unlink(missing_ok=True)
-    Path(str(save_path) + ".tmp").unlink(missing_ok=True)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
 
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Adventure Worldgen")
     apply_dark_theme(app)
-    world = World.create(args.seed, save_path)
-    try:
-        window = MainWindow(world, persist_on_close=False)
-        window.resize(1000, 720)
-        window.show()
-        app.processEvents()
-        args.out_dir.mkdir(parents=True, exist_ok=True)
 
-        clean_path = args.out_dir / "adventure-worldgen.png"
-        chunks_path = args.out_dir / "adventure-worldgen-chunks.png"
-        ai_path = args.out_dir / "adventure-worldgen-ai.png"
+    # Render through the same server/client path as the desktop client, using a
+    # temporary world so screenshots never touch a live save.
+    with tempfile.TemporaryDirectory() as temp:
+        demo_root = Path(temp)
+        save_path = demo_root / "saves" / "worlds" / "demo" / "world.json"
+        session_file = demo_root / "saves" / "session.json"
+        world = World.create(args.seed, save_path, name="北境营地")
+        server = GameApiServer(world, session_file)
+        server.start()
+        remote = RemoteWorld(session_file)
+        window = None
+        try:
+            remote.join_as_human()
+            remote.refresh_view(33, 20)
+            # Show a concise save path in the screenshot instead of the temp directory.
+            os.chdir(demo_root)
+            window = MainWindow(remote)
+            window.resize(1000, 720)
+            window.show()
+            app.processEvents()
 
-        window.chunk_button.setChecked(False)
-        app.processEvents()
-        if not _save(window, clean_path):
-            return 1
+            clean_path = args.out_dir / "adventure-worldgen.png"
+            chunks_path = args.out_dir / "adventure-worldgen-chunks.png"
+            ai_path = args.out_dir / "adventure-worldgen-ai.png"
 
-        window.chunk_button.setChecked(True)
-        app.processEvents()
-        if not _save(window, chunks_path):
-            return 1
+            window.chunk_button.setChecked(False)
+            app.processEvents()
+            if not _save(window, clean_path):
+                return 1
 
-        window.chunk_button.setChecked(False)
-        world.join_companion("DeepSeek")
-        world.set_companion_speech("我来了，一起走吧。", duration=60)
-        window._poll_world()
-        app.processEvents()
-        if not _save(window, ai_path):
-            return 1
+            window.chunk_button.setChecked(True)
+            app.processEvents()
+            if not _save(window, chunks_path):
+                return 1
 
-        window.close()
-        app.processEvents()
-    finally:
-        save_path.unlink(missing_ok=True)
-        Path(str(save_path) + ".tmp").unlink(missing_ok=True)
+            window.chunk_button.setChecked(False)
+            joined = world.add_actor("ai", "DeepSeek")
+            world.apply_command(joined.actor.actor_id, {
+                "action": "say",
+                "text": "我来了，一起走吧。",
+                "duration": 60,
+            })
+            window._poll_world()
+            app.processEvents()
+            if not _save(window, ai_path):
+                return 1
+        finally:
+            if window is not None:
+                window.close()
+                app.processEvents()
+            remote.release_controller()
+            server.stop()
+            os.chdir(ROOT)
     return 0
 
 

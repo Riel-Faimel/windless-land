@@ -26,21 +26,31 @@ class FakeSession:
         self.world_path = Path(world_path)
         self.started = False
         self.stopped = False
+        self.clients: list[str | None] = []
 
     def start(self) -> None:
         self.started = True
+        self.clients = [None]
+
+    def start_client(self, name: str | None = None):
+        self.clients.append(name)
+        return object()
 
     def poll(self) -> SessionState:
         running = self.started and not self.stopped
+        count = len(self.clients) if running else 0
         return SessionState(
             server_running=running,
-            client_running=running,
+            client_running=count > 0,
             server_exit_code=None,
             client_exit_code=None,
+            client_count=count,
+            running_clients=count,
         )
 
     def stop(self) -> None:
         self.stopped = True
+        self.clients = []
 
     def read_log(self, which: str = "server") -> str:
         return f"{which} log"
@@ -198,7 +208,8 @@ class LauncherUiTests(unittest.TestCase):
         self.assertIn("服务端", self.window.status_label.text())
 
         self.window._tick()
-        self.assertIn("客户端运行中", self.window.status_label.text())
+        self.assertIn("客户端 1/1 个运行中", self.window.status_label.text())
+        self.assertTrue(self.window.add_player_button.isVisible())
         self.window._stop_session()
         self.app.processEvents()
         self.assertTrue(session.stopped)
@@ -207,6 +218,25 @@ class LauncherUiTests(unittest.TestCase):
         self.assertTrue(self.window.world_list.isEnabled())
         self.assertTrue(self.window.start_button.isVisible())
         self.assertFalse(self.window.stop_button.isVisible())
+        self.assertFalse(self.window.add_player_button.isVisible())
+
+    def test_add_player_starts_another_local_client(self) -> None:
+        with mock.patch("adventure.launcher.LocalGameSession", FakeSession):
+            self.window._start_selected()
+        self.app.processEvents()
+        self.window._tick()
+        session = self.window._session
+        self.assertTrue(self.window.add_player_button.isVisible())
+        self.assertTrue(self.window.add_player_button.isEnabled())
+        with mock.patch(
+            "adventure.launcher.QInputDialog.getText",
+            return_value=("Alice", True),
+        ):
+            self.window._add_player()
+        self.app.processEvents()
+        self.assertEqual(session.clients, [None, "Alice"])
+        self.window._tick()
+        self.assertIn("客户端 2/2 个运行中", self.window.status_label.text())
 
 
 if __name__ == "__main__":

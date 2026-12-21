@@ -65,9 +65,10 @@ fallback for its session file; for a custom location, set
 `YAM_ADVENTURE_DATA_DIR` or `YAM_ADVENTURE_SESSION_FILE` for the DSH process.
 
 The executable is a PyInstaller one-file build. The manager, server and client
-are the same file; child processes are invoked as `YamAdventure.exe server ...`
-and `YamAdventure.exe client ...` by the manager. Do not rename the executable
-after packaging unless you also update `Application/@Executable`.
+are the same file; the manager invokes child processes as
+`YamAdventure.exe server ...` and `YamAdventure.exe client ...`, and can open
+additional local player windows. Do not rename the executable after packaging
+unless you also update `Application/@Executable`.
 
 On Windows a one-file PyInstaller executable extracts its runtime under `%TEMP%`.
 If a restricted launcher reports “Could not create temporary directory”, set

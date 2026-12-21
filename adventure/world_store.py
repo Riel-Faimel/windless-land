@@ -1,8 +1,8 @@
 """Discovery and lifecycle for the manager's world list.
 
-The game server owns one world file. The manager scans the legacy single-save
-location plus one directory per world under ``saves/worlds``. This module has
-no Qt or HTTP dependencies, so it can be tested and reused by other launchers.
+The game server owns one world file. The manager scans one directory per world
+under ``saves/worlds``. This module has no Qt or HTTP dependencies, so it can be
+tested and reused by other launchers.
 """
 
 from __future__ import annotations
@@ -30,11 +30,10 @@ class WorldSummary:
     name: str
     seed: str
     path: Path
-    x: int
-    y: int
-    steps: int
+    actor_count: int
+    human_count: int
+    ai_count: int
     chunks: int
-    companion_name: str | None
     created_at: str | None
     updated_at: str | None
     modified_at: float
@@ -52,14 +51,11 @@ class WorldCatalog:
     def __init__(self, saves_dir: str | Path = DEFAULT_SAVES_DIR) -> None:
         self.saves_dir = Path(saves_dir)
         self.worlds_dir = self.saves_dir / "worlds"
-        self.legacy_path = self.saves_dir / "adventure.json"
 
     # -------------------------------------------------------------- list
 
     def _entries(self) -> list[tuple[str, Path]]:
         entries: list[tuple[str, Path]] = []
-        if self.legacy_path.is_file():
-            entries.append(("adventure", self.legacy_path))
         if self.worlds_dir.is_dir():
             for child in sorted(self.worlds_dir.iterdir()):
                 if not child.is_dir():
@@ -97,11 +93,10 @@ class WorldCatalog:
                 name=f"{world_id}（无法读取）",
                 seed="",
                 path=path,
-                x=0,
-                y=0,
-                steps=0,
+                actor_count=0,
+                human_count=0,
+                ai_count=0,
                 chunks=0,
-                companion_name=None,
                 created_at=None,
                 updated_at=None,
                 modified_at=modified_at,
@@ -121,11 +116,10 @@ class WorldCatalog:
             name=world.name,
             seed=world.seed,
             path=path,
-            x=world.x,
-            y=world.y,
-            steps=world.steps,
+            actor_count=world.actor_count,
+            human_count=sum(1 for actor in world.actors if actor.actor_kind == "human"),
+            ai_count=sum(1 for actor in world.actors if actor.actor_kind == "ai"),
             chunks=world.chunk_count,
-            companion_name=world.companion.name if world.companion is not None else None,
             created_at=world.created_at,
             updated_at=world.updated_at,
             modified_at=modified_at,
@@ -178,11 +172,10 @@ class WorldCatalog:
             name=world.name,
             seed=world.seed,
             path=path,
-            x=world.x,
-            y=world.y,
-            steps=world.steps,
+            actor_count=world.actor_count,
+            human_count=sum(1 for actor in world.actors if actor.actor_kind == "human"),
+            ai_count=sum(1 for actor in world.actors if actor.actor_kind == "ai"),
             chunks=world.chunk_count,
-            companion_name=world.companion.name if world.companion is not None else None,
             created_at=world.created_at,
             updated_at=world.updated_at,
             modified_at=stat.st_mtime,
@@ -192,11 +185,7 @@ class WorldCatalog:
     def delete_world(self, summary: WorldSummary) -> None:
         """Delete one world; files outside this catalog are rejected."""
         path = summary.path.resolve()
-        legacy = self.legacy_path.resolve()
         worlds_root = self.worlds_dir.resolve()
-        if path == legacy:
-            path.unlink(missing_ok=True)
-            return
         if path.name != "world.json" or worlds_root not in path.parents:
             raise ValueError("这个存档不在当前世界目录中，拒绝删除。")
         shutil.rmtree(path.parent)

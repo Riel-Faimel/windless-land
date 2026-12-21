@@ -1,11 +1,28 @@
-import { followHuman } from './adventure-actions.js'
+import { followActor } from './adventure-actions.js'
 import { planNeighborhoodEvent } from './adventure-policy.js'
+
+function nearestOtherActor(state) {
+  const self = state?.self
+  if (!self) return null
+  let best = null
+  let bestDistance = Number.POSITIVE_INFINITY
+  for (const actor of Array.isArray(state.actors) ? state.actors : []) {
+    if (!actor || actor.actorId === self.actorId) continue
+    const distance = Math.max(Math.abs(actor.x - self.x), Math.abs(actor.y - self.y))
+    if (distance < bestDistance) {
+      best = actor
+      bestDistance = distance
+    }
+  }
+  return best
+}
 
 /**
  * Turns one raw watcher delta into fixed actions and/or an agent notification.
  *
- * Policy resolution and routine actions happen entirely in the plugin. Only
- * planned "notify" entries are passed to the callback, in one batch.
+ * The service is bound to one controlled actor. Policy resolution and routine
+ * actions happen entirely in the plugin; only planned "notify" entries are
+ * passed to the callback, in one batch.
  */
 export class AdventureEventDispatcher {
   constructor({
@@ -34,18 +51,18 @@ export class AdventureEventDispatcher {
     this._handledAt = new Map()
   }
 
-  _key(agentId, type, worldId) {
-    return `${agentId}\u0000${worldId || ''}\u0000${type}`
+  _key(agentId, item, worldId) {
+    return `${agentId}\u0000${worldId || ''}\u0000${item.type}\u0000${item.actorId || ''}`
   }
 
   _coolingDown(agentId, item, now, worldId) {
     if (!item.cooldownMs) return false
-    const last = this._handledAt.get(this._key(agentId, item.type, worldId))
+    const last = this._handledAt.get(this._key(agentId, item, worldId))
     return typeof last === 'number' && now - last < item.cooldownMs
   }
 
-  _mark(agentId, type, now, worldId) {
-    this._handledAt.set(this._key(agentId, type, worldId), now)
+  _mark(agentId, item, now, worldId) {
+    this._handledAt.set(this._key(agentId, item, worldId), now)
   }
 
   /**
@@ -72,7 +89,7 @@ export class AdventureEventDispatcher {
 
       if (item.mode === 'notify') {
         notifications.push(item)
-        this._mark(agentId, item.type, now, worldId)
+        this._mark(agentId, item, now, worldId)
         continue
       }
 
@@ -81,9 +98,8 @@ export class AdventureEventDispatcher {
           await this.service.say({
             text: item.action.text,
             ...(signal ? { signal } : {}),
-            ...(worldId ? { expectedWorldId: worldId } : {}),
           })
-          this._mark(agentId, item.type, now, worldId)
+          this._mark(agentId, item, now, worldId)
         } catch (error) {
           this.log('Adventure fixed say action failed:', error?.message || error)
         }
@@ -93,14 +109,16 @@ export class AdventureEventDispatcher {
       if (item.mode === 'follow') {
         if (followedThisBatch) continue
         followedThisBatch = true
+        let targetId = item.actorId || null
+        if (!targetId) targetId = nearestOtherActor(state)?.actorId || null
+        if (!targetId) continue
         try {
-          const followed = await followHuman(this.service, state, {
+          const followed = await followActor(this.service, state, targetId, {
             maxMoves: this.maxFollowMoves,
             ...(signal ? { signal } : {}),
-            ...(worldId ? { expectedWorldId: worldId } : {}),
           })
           if (followed?.state) latestState = followed.state
-          this._mark(agentId, item.type, now, worldId)
+          this._mark(agentId, item, now, worldId)
         } catch (error) {
           this.log('Adventure fixed follow action failed:', error?.message || error)
         }

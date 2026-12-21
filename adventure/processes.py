@@ -1,9 +1,8 @@
-"""Process supervisor for a managed server/client pair.
+"""Process supervisor for a local world server and its desktop clients.
 
-The manager keeps the lifecycle rules here and out of Qt code: opening a world
-starts a server subprocess, waits for its discovery file, then starts a client
-subprocess. The client is launched with ``--stop-server-on-exit`` so closing the
-game window also ends the local server.
+The manager starts a server, waits for its discovery file, then opens one or
+more client windows. Clients do not stop the server when they exit; the manager
+does so when all clients are gone (or when the user presses Stop).
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from .api import APP_NAME, DEFAULT_SESSION_FILE
 from .client import request_server_shutdown
@@ -27,7 +27,7 @@ LOG_TAIL_LIMIT = 6000
 
 
 class GameSessionError(RuntimeError):
-    """The managed server/client pair could not be started."""
+    """The managed server/client set could not be started."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,10 +36,12 @@ class SessionState:
     client_running: bool
     server_exit_code: int | None
     client_exit_code: int | None
+    client_count: int = 0
+    running_clients: int = 0
 
 
 class LocalGameSession:
-    """Owns one managed server subprocess and one client subprocess."""
+    """Owns one managed server subprocess and one or more client subprocesses."""
 
     def __init__(
         self,
@@ -63,32 +65,57 @@ class LocalGameSession:
         self.server_log_path = self.log_dir / "server.log"
         self.client_log_path = self.log_dir / "client.log"
         self._server: subprocess.Popen[bytes] | None = None
-        self._client: subprocess.Popen[bytes] | None = None
-        self._server_log = None
-        self._client_log = None
+        self._clients: list[subprocess.Popen[bytes]] = []
+        self._client_log_paths: list[Path] = []
+        self._server_log: BinaryIO | None = None
+        self._client_logs: list[BinaryIO] = []
+        self._client_serial = 0
 
     # -------------------------------------------------------------- state
 
     @property
     def active(self) -> bool:
-        return self._server is not None or self._client is not None
+        return self._server is not None or bool(self._clients)
 
     @property
     def server_pid(self) -> int | None:
         return self._server.pid if self._server is not None else None
 
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
+
+    @property
+    def client_log_paths(self) -> tuple[Path, ...]:
+        return tuple(self._client_log_paths)
+
     def poll(self) -> SessionState:
         server_code = self._server.poll() if self._server is not None else None
-        client_code = self._client.poll() if self._client is not None else None
+        client_codes = [client.poll() for client in self._clients]
+        running_clients = sum(code is None for code in client_codes)
+        first_exit = next((code for code in client_codes if code is not None), None)
         return SessionState(
             server_running=self._server is not None and server_code is None,
-            client_running=self._client is not None and client_code is None,
+            client_running=running_clients > 0,
             server_exit_code=server_code,
-            client_exit_code=client_code,
+            client_exit_code=first_exit,
+            client_count=len(self._clients),
+            running_clients=running_clients,
         )
 
     def read_log(self, which: str = "server", *, limit: int = LOG_TAIL_LIMIT) -> str:
-        path = self.server_log_path if which == "server" else self.client_log_path
+        if which == "server":
+            path = self.server_log_path
+        elif which == "client":
+            path = self._client_log_paths[0] if self._client_log_paths else self.client_log_path
+        elif which.startswith("client-"):
+            try:
+                number = int(which.split("-", 1)[1])
+                path = self._client_log_paths[number - 1]
+            except (ValueError, IndexError):
+                return ""
+        else:
+            return ""
         try:
             data = path.read_bytes()
         except OSError:
@@ -133,24 +160,53 @@ class LocalGameSession:
                 **server_kwargs,
             )
             self._wait_for_server()
-            client_kwargs = {
-                **base_kwargs,
-                "env": {**environment, "YAM_ADVENTURE_STDIO_LOG": str(self.client_log_path)},
-            }
-            self._client_log = open(self.client_log_path, "wb")
-            self._client = subprocess.Popen(
-                self._mode_command(
-                    "client",
-                    "--session",
-                    str(self.session_file),
-                    "--stop-server-on-exit",
-                ),
-                stdout=self._client_log,
-                **client_kwargs,
-            )
+            self._start_client()
         except BaseException:
             self._cleanup_after_failed_start()
             raise
+
+    def start_client(self, name: str | None = None) -> subprocess.Popen[bytes]:
+        """Open another local desktop client for the running world."""
+        if self._server is None or self._server.poll() is not None:
+            raise GameSessionError("世界服务端没有运行，无法添加玩家。")
+        try:
+            return self._start_client(name=name)
+        except OSError as error:
+            raise GameSessionError(f"无法启动客户端：{error}") from error
+
+    def _start_client(self, *, name: str | None = None) -> subprocess.Popen[bytes]:
+        assert self._server is not None
+        self._client_serial += 1
+        if self._client_serial == 1:
+            log_path = self.client_log_path
+        else:
+            log_path = self.log_dir / f"client-{self._client_serial}.log"
+        environment = os.environ.copy()
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["YAM_ADVENTURE_STDIO_LOG"] = str(log_path)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        log_handle = open(log_path, "wb")
+        arguments = ["--session", str(self.session_file)]
+        if name:
+            arguments.extend(["--name", name])
+        try:
+            process = subprocess.Popen(
+                self._mode_command("client", *arguments),
+                cwd=str(self.root),
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                creationflags=creationflags,
+            )
+        except BaseException:
+            log_handle.close()
+            self._client_serial -= 1
+            raise
+        self._clients.append(process)
+        self._client_logs.append(log_handle)
+        self._client_log_paths.append(log_path)
+        return process
 
     def _mode_command(self, mode: str, *arguments: str) -> list[str]:
         """Build a child command for a checkout or a frozen single-file build."""
@@ -227,7 +283,7 @@ class LocalGameSession:
         if host in ("0.0.0.0", "::", "[::]"):
             host = "127.0.0.1"
         request = urllib.request.Request(
-            f"http://{host}:{port}/api/state",
+            f"http://{host}:{port}/api/world",
             headers={
                 "Accept": "application/json",
                 "Authorization": f"Bearer {token}",
@@ -236,8 +292,6 @@ class LocalGameSession:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(request, timeout=0.5):
-                # Any HTTP status returned by /api/state means a server is
-                # listening there; an explicit 200 is not required.
                 return True
         except urllib.error.HTTPError:
             return True
@@ -253,12 +307,11 @@ class LocalGameSession:
     # -------------------------------------------------------------- stop
 
     def stop(self) -> None:
-        """Terminate the client, ask the server to save and exit, then wait."""
-        client = self._client
-        server = self._server
-        if client is not None:
+        """Terminate all clients, ask the server to save and exit, then wait."""
+        for client in self._clients:
             if client.poll() is None:
                 self._terminate_process(client, 2.0)
+        server = self._server
         if server is not None:
             if server.poll() is None:
                 request_server_shutdown(self.session_file)
@@ -267,19 +320,15 @@ class LocalGameSession:
                 except subprocess.TimeoutExpired:
                     self._terminate_process(server, 2.0)
             self._remove_owned_session(server.pid)
-        self._client = None
+        self._clients = []
+        self._client_log_paths = []
+        self._client_serial = 0
         self._server = None
         self._close_logs()
 
     @staticmethod
     def _terminate_process(process: subprocess.Popen[bytes], timeout: float) -> None:
-        """Stop a child process, including a frozen PyInstaller process tree.
-
-        One-file executables are a bootloader process that launches a second
-        process of the same executable. Terminating only the Popen pid leaves
-        the actual Qt window or server running, so packaged Windows builds use
-        taskkill /T to include the bootloader's child.
-        """
+        """Stop a child process, including a frozen PyInstaller process tree."""
         if os.name == "nt" and getattr(sys, "frozen", False):
             try:
                 subprocess.run(
@@ -326,11 +375,15 @@ class LocalGameSession:
             self._close_logs()
 
     def _close_logs(self) -> None:
-        for handle_name in ("_server_log", "_client_log"):
-            handle = getattr(self, handle_name, None)
-            if handle is not None:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
-                setattr(self, handle_name, None)
+        if self._server_log is not None:
+            try:
+                self._server_log.close()
+            except OSError:
+                pass
+            self._server_log = None
+        for handle in self._client_logs:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        self._client_logs = []

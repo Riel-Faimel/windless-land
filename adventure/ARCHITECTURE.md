@@ -1,128 +1,107 @@
-# 代码组织：管理者 / 被管理者与进程边界
+# 代码组织：通用角色、控制者与进程边界
 
-这份文档说明冒险世界（`adventure/`）的对象划分和进程边界。目标是让世界状态、游戏规则、持久化、网络传输和进程生命周期各有明确归属，而不是继续把所有职责堆进一个 `World` 类或一个窗口进程。
+这份文档说明 `adventure/` 的对象划分和进程边界。目标是让世界状态、角色规则、控制权、持久化、网络传输和进程生命周期各有明确归属，不保留历史协议或旧存档的兼容分支。
 
-## 四条规则
+## 五条规则
 
-1. **管理者用组合。** 管理者通过持有其他管理者或子进程完成工作，不继承被管理者，也不通过一个“万能 Manager 基类”互相继承。
-2. **被管理者用接口加继承树。** 被管理者实现 `ManagedObject` 接口；需要共享状态或行为时，从共同的基类继承。
-3. **只有服务端写世界。** 管理界面只发现存档和调度进程，客户端只读快照和发送输入；需要改变世界的请求都进入服务端持有的 `World`。
-4. **身份跟着世界，不跟着服务端进程。** 每个存档有稳定的 `worldId` 和世界名；AI 控制器绑定到 `{agentId, worldId}`。服务端换进程但 `worldId` 不变时可以续接，另一个 `worldId` 则必须重新绑定。
+1. **管理者用组合。** 管理者持有其他管理者或子进程。
+2. **角色是通用对象。** 角色用稳定的 `actorId` 寻址；`kind` 只是 `human` / `ai` 描述性元数据，移动、碰撞、说话和生成走同一套操作。世界没有 `primaryActor` 之类的特殊角色。
+3. **控制权是独立的运行时资源。** 人类客户端和 AI 智能体都通过 controller 获得 actor token；服务端按 controller 授权，不靠“这个角色是人类还是 AI”判断权限。
+4. **只有服务端写世界。** 客户端和插件只通过 HTTP 命令改变世界；管理界面只发现存档和调度进程。
+5. **身份跟着世界，不跟着服务端进程。** 存档有稳定的 `worldId`；每个 AI 绑定到 `{worldId, actorId}`。同一世界重启可以续接，换世界必须重新 join。
 
 ## 结构
 
 ```text
-ManagedObject (interface)
-├── Chunk
-└── Actor (abstract)
-    ├── Human
-    └── Companion
-
 World (manager)
 ├── ChunkManager ── owns ── Chunk
-└── ActorManager ── owns ── Human / Companion
-     └── composes ── TerrainProbe (implemented by ChunkManager)
+└── ActorManager ── owns ── Actor (human / ai)
+     └── composes ── TerrainProbe (ChunkManager)
 
-WorldCatalog (manager) ── owns ── WorldSummary (read-only listing model)
+ControllerManager ── runtime actor claims + tokens
+GameApiServer
+├── host token: controller claims, world reads, shutdown
+├── controller routes: actor view/observe/commands
+├── /api/world/*
+└── Session file
 
-WorldListWindow (Qt view) ── uses ── WorldCatalog
-                           └─ starts/stops ── LocalGameSession (manager)
-                                                  ├── server subprocess: World + GameApiServer
-                                                  └── client subprocess: RemoteWorld + PySide6 UI
-
-RemoteWorld (client-side proxy) ── HTTP /api/client/* ── GameApiServer
-AI plugin ── HTTP /api/* (v2) ── GameApiServer
+WorldCatalog (manager) ── owns ── WorldSummary
+WorldListWindow ── WorldCatalog + LocalGameSession
+LocalGameSession ├── server process: World + GameApiServer
+                  └── N client processes: RemoteWorld + PySide6 UI
+RemoteWorld ── controller token ── commands/view
+AI plugin ── host reads + per-agent controller tokens ── commands/observe
 ```
 
-### 被管理者
+## 被管理者和管理者
 
-- `ManagedObject` 定义两个核心契约：`kind` 和 `to_dict()`。它不负责保存、加锁或调度。
-- `Chunk` 直接实现 `ManagedObject`，保存固定大小的瓦片数据。
-- `Actor` 继承 `ManagedObject`，提供位置、步数、整数校验等共同行为；`Human` 和 `Companion` 再各自实现 `kind` 和持久化形状。
-- 被管理者是不可变的：移动通过管理器调用 `dataclasses.replace` 生成新状态，能避免两个管理者同时修改同一个对象。
+- `Chunk` 实现 `ManagedObject`；`ChunkManager` 负责按种子懒惰生成区块、补齐矩形和返回可走性探测。
+- `Actor` 实现 `ManagedObject`，是所有角色的唯一类型：`actorId`、`kind`、`name`、`x`、`y`、`steps`。`to_dict()` 写 `actorId`/`kind`/`name`/`x`/`y`/`steps`。
+- `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
+- `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。
+- `World` 组合地形和角色管理者，处理锁、revision、保存和新 API 快照。新世界预先创建一个人类角色；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
+- `World.apply_command(actor_id, command)` 是唯一写角色状态的入口，当前支持 `move` 和 `say`。命令返回结构化的结果、生成区块数和 revision；保存与 revision 更新在锁内完成。
+- `ControllerManager` 持有运行时 controller：`controllerId`、随机 token、`actorId`、kind、创建时间和最近活动时间。`claim` 支持显式 actor 恢复、`reuse` 领取第一个空闲同类型角色、创建新角色、强制 reclaim 和改名，并用 TTL 判断过期 controller。
+- controller token 只可读取/命令自己的角色；host token 可以读取任意世界视图和创建 controller，但不能直接命令角色。
 
-### 世界管理者
+## 进程管理者
 
-- `ChunkManager` 拥有区块映射，负责按种子懒惰生成区块、批量补齐和返回可走性探测。它不知道角色、存档或界面。
-- `ActorManager` 拥有 `Human` 和可选的 `Companion`，负责移动、碰撞、生成同伴和语音生命周期。它只通过 `TerrainProbe` 接口访问地形，并用 `MoveOutcome` / `JoinOutcome` 回报是否移动、被什么阻挡以及新增了多少区块。
-- `World` 是顶层世界管理者：组合上述两个管理者，统一处理锁、`revision`、存档读写、AI 快照和客户端快照。它不直接生成区块或修改角色坐标；所有公开修改入口（例如 `move_player_result`）都在锁内委托给 `ActorManager`。
-- 存档格式 4 在世界层增加 `name` 和 `worldId`；世界名和身份只属于 `World`，不进入任何被管理者。格式 4 要求 `worldId` 存在；更早格式缺失 `worldId` 时按存档路径、种子和 `createdAt` 派生稳定的 UUIDv5，并在下一次保存时固定为 format 4。
+- `WorldCatalog` 只扫描 `saves/worlds/*/world.json`，生成 `WorldSummary`：角色总数、人类/AI 数量、区块数、更新时间等。
+- `LocalGameSession` 管理一个服务端和零到多个客户端。`start()` 启动服务端和第一个客户端；`start_client(name)` 为管理界面的“添加玩家”启动额外客户端。客户端不各自请求停服；`stop()` 负责终止所有客户端并请求服务端保存退出。Windows 冻结构建用 `taskkill /T` 清理整棵进程树。
+- `Client` 先用 host token 调用 `/api/controllers`，以 `{kind: "human", reuse: true}` 领取第一个空闲人类角色（没有则新建），再以自己的 controller token 读取视野和发送命令；退出时释放 controller。多个客户端可以同时领取不同角色。
+- `WorldListWindow` 展示世界列表、启动/停止世界、添加玩家；它不打开世界，只调用 `WorldCatalog` 和 `LocalGameSession`。
 
-### 进程管理者
+## 服务端和 API v3
 
-- `WorldCatalog` 是存档目录的管理者：扫描 `saves/worlds/*/world.json` 和旧单存档 `saves/adventure.json`，生成只读的 `WorldSummary` 列表（含存档的稳定 `worldId`），负责创建目录式世界和删除世界。它不导入 Qt，也不启动进程。
-- `WorldSummary` 是列表视图模型。读取损坏存档时不会抛异常中断列表，而是返回带 `error` 的条目；管理界面据此禁止启动但允许删除。
-- `LocalGameSession` 是进程管理者：启动服务端、等待会话发现文件、启动客户端、轮询两个子进程，并在需要时终止客户端和请求服务端正常关闭。它不导入 Qt。进程的日志、参数和 `--stop-server-on-exit` 约定集中在这一层，Qt 窗口只调用 `start/poll/stop/read_log`。源码模式用 `python -m adventure.server/client`；单文件打包后，`sys.frozen` 为真时改用同一 exe 的 `server`/`client` 模式参数，并准备冻结版本的日志路径。
-- `WorldListWindow` 是管理界面的 Qt 视图：只调用 `WorldCatalog` 和 `LocalGameSession`。它不打开任何 `World`，因此“选中世界后才启动服务端/客户端”是实际的结构约束，而不是只在界面里隐藏按钮。
+- **`GET /api/world`**：世界元数据、`worldId`、`worldName` 和全部角色。
+- **`GET /api/world/view?center=&width=&height=`**：以 center 角色为中心的完整视野和全部角色。
+- **`GET /api/world/observe?center=&radius=&since=&waitMs=`**：紧凑观察，支持 revision 长轮询。
+- **`POST /api/controllers`**：host token 创建 controller。请求字段为 `kind`、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`；返回 controller token。
+- **`POST /api/controllers/release`**：controller token 释放自身。
+- **`POST /api/actors/<actorId>/commands`**：controller 对自己的角色执行统一命令。
+- **`POST /api/shutdown`**：只有 host token 且宿主传入回调时可用。
+- host token 来自会话文件；controller token 由服务端发放并只在进程内保存。服务端校验 `X-Adventure-World` 时先于任何状态读写，返回 `409 WORLD_MISMATCH`。
+- 控制权检查在 API 层完成；`World` 只处理 actorId 对应的命令。没有旧版的专门路由。
+- AI 插件用 host token 读取观察（`observe` 不发世界头，以便检测切换），用 controller token 执行工具和固定动作；controller 过期或服务端重启时，适配器用 host token 重新认领同一 actor。
 
-### 服务端和客户端
+## 快照和事件
 
-- 产品路径中，**服务端进程**是唯一构造 `World` 并持有可变状态的进程。`server.py` 负责加载存档、创建 `GameApiServer` 和等待停服信号；`GameApiServer` 是 HTTP 传输层，不含世界规则。
-- **客户端进程**构造 `RemoteWorld`，它是 UI 所需接口的远端代理：`name/world_id/seed/x/y/steps/revision/chunk_count/save_path`、`companion`、`tile_code`、`ensure_view/sync_view`、`move_player`、`active_companion_speech`。客户端不导入或实例化 `World`。
-- 客户端每次移动通过 `POST /api/client/move` 让服务端执行；每次约 120ms 轮询通过 `GET /api/client/state` 刷新以人类为中心的视口、双方位置、气泡和 revision。服务端多返回视口边缘两格，供行走动画的分数镜头使用；客户端把这些瓦片缓存在 `RemoteWorld` 中，绘制线程不直接发 HTTP。
-- 桌面客户端测试和离屏截图仍可把一个本地 `World` 直接传入 `MainWindow`（`MainWindow` 只要求同样的鸭子类型接口）；产品进程路径始终使用 `RemoteWorld`。`persist_on_close` 决定本地测试窗口是否直接保存；远端客户端不会直接写存档。
+- `World.view_snapshot(center, width, height)` 返回 `worldId`、`worldName`、`selfActorId`、`self`、全部 `actors` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius)` 返回同样的角色列表和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在。
+- 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
+- AI watcher 以自己 actor 的位置为中心比较 5×5 地形和所有其他 actor。事件类型是 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；角色事件携带 name/kind/actorId。
+- 每个 AI 绑定有自己的 watcher、dispatcher 和策略。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。`follow` 追赶事件涉及的 actor，地形事件追赶最近的 actor。
 
-## 协议边界
+## 存档
 
-- **AI API v2** 在原有路由上增加世界身份：`/api/state` 和 `/api/observe` 的响应带 `worldId`、`worldName`，会话文件也带 `worldId` 和 `world.identity` capability。AI 请求可以带 `X-Adventure-World: <worldId>`；服务端在任何读取或写入前校验，不一致就返回 `409 WORLD_MISMATCH`。这是插件控制者世界绑定的服务端边界。
-- **桌面客户端协议 v1** 使用 `/api/client/state`、`/api/client/move`；`clientApiVersion` 和 `capabilities` 写入会话发现文件，便于客户端在版本不匹配时清晰失败。
-- **管理操作**：`POST /api/shutdown` 只有在宿主传入 `shutdown_callback` 时可用。`server.py` 传入的回调只唤醒自己的主线程；主线程随后停止 HTTP 服务、保存世界并移除会话文件。客户端只有移动人类的接口，没有直接保存或替换世界的接口。
-- 两个协议共享一个随机 token 和本机回环端口。服务端写 `saves/session.json`；管理界面用它等待服务端就绪，客户端和 DSH 插件也用它发现服务端。关闭服务端后该文件被移除。源码模式使用仓库 `saves/`；冻结版本使用 `paths.py` 解析的用户数据目录（Windows 为 `Documents\YamAdventure\saves`），并支持 `YAM_ADVENTURE_DATA_DIR`/`YAM_ADVENTURE_SESSION_FILE` 覆盖。
-- `LocalGameSession` 启动客户端时传入 `--stop-server-on-exit`。因此由管理界面拉起的客户端关闭后会发送 `/api/shutdown`；管理界面同时监控两个进程，在自己关闭或用户点“停止世界”时兜底终止并保存。Windows 单文件构建是 bootloader + 应用子进程，兜底停止使用 `taskkill /T` 终止整个树，避免留下无主客户端/服务端。
+- 当前只写、只读 **format 5**：`worldId`、`worldName`、`actors` 列表、`chunks`、时间戳。
+- 格式 5 要求 `worldId`、`worldName`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。
+- 运行时不为旧格式（`player`/`companion`）提供读取或迁移分支，也不扫描 `saves/adventure.json`；旧数据需要先单独转换。
+- 生成器不兼容、未来格式和损坏区块直接报错；不做跨生成器兼容。
+
+## 插件侧
+
+- `AdventureHttpService` 实现共享服务：世界/控制器 claim、host 读取、controller 命令和 token 刷新。`bindAdventureService(service, {worldId, actorId})` 把服务收窄到一个角色。
+- 绑定文件 v3 是 `{version, bindings: { agentId: { worldId, actorId } }}`，支持多个 AI 智能体。读取时要求 version 3 和 map 结构；其他结构按无效文件处理。
+- 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库 v2 以 `worldId/actorId` 为键保存。
+- 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的仍是五个 `adventure_*` 工具。
+- 每智能体的系统提示词会显示当前绑定和该角色策略；未绑定的智能体不会收到提示词或自动事件。
+- 绑定文件、策略库、watcher 和 controller token 都不写入游戏存档；host token 和 controller token 只在本地。
 
 ## 文件位置
 
 | 文件 | 内容 |
 |---|---|
-| [`managed.py`](managed.py) | `ManagedObject` 接口 |
-| [`terrain.py`](terrain.py) | 地形编码、`Chunk`、区块生成、`ChunkManager` |
-| [`actors.py`](actors.py) | `Actor` / `Human` / `Companion`、`ActorManager`、`TerrainProbe`、移动结果 |
-| [`errors.py`](errors.py) | 核心异常类型 |
-| [`seeds.py`](seeds.py) | 种子规范化和哈希 |
-| [`validation.py`](validation.py) | 共享整数校验 |
-| [`world.py`](world.py) | `World` 协调者、存档 format 4、`worldId`/世界名、AI/客户端快照；兼容性 re-export |
-| [`world_store.py`](world_store.py) | `WorldSummary`、`WorldCatalog`（世界发现/创建/删除） |
-| [`paths.py`](paths.py) | 源码/冻结版本的存档、会话、日志和用户数据路径 |
-| [`api.py`](api.py) | AI API v2、客户端协议 v1、世界约束、停服回调、会话 token 文件 |
-| [`server.py`](server.py) | 独立服务端进程入口 |
-| [`client.py`](client.py) | `RemoteWorld`、会话读取、客户端进程入口 |
-| [`processes.py`](processes.py) | `LocalGameSession`，管理服务端/客户端子进程与冻结进程树 |
-| [`launcher.py`](launcher.py) | 世界列表和进程控制管理界面 |
-| [`ui.py`](ui.py) | PySide6 游戏客户端窗口与动画 |
-| [`entrypoint.py`](entrypoint.py) | 单文件 exe 的 manager/server/client 分发和冻结日志 |
-| [`../packaging/`](../packaging/) | PyInstaller spec、Windows 图标/版本资源和 MSIX 清单 |
-
-`adventure.world` 继续导出旧的 `World`、`Companion`、`Chunk`、`CHUNK_SIZE`、`seed_value` 等名字，避免让现有调用方因为内部拆分而改 import；新的代码可以直接从对应模块导入接口和类型。
-
-## 扩展方式
-
-- 新增一个被管理者：实现 `ManagedObject`，或从 `Actor` 继承。让它只描述自己的状态和行为。
-- 新增一类管理职责：写一个只知道接口的管理者，由它持有被管理者；不要把职责继续塞进 `Actor`，也不要让管理者继承 `Actor`。
-- 需要新的管理器能力时，把它组合进 `World`，由 `World` 处理跨管理器的锁、版本、保存和对外快照。
-- 需要新的桌面客户端数据时，优先扩展 `/api/client/*` 的快照和 `RemoteWorld` 的读取模型；只有改变世界规则/权限的请求才进入服务端写入口。
-- 需要新的进程管理能力时，放进 `LocalGameSession`，并让 Qt 视图只依赖它的公开方法。
-- 跨模块依赖优先声明成小接口（例如 `TerrainProbe`），实现类在组合根（`World`）注入。
-
-## 界面动画
-
-`ui.py` 的 `_ActorMotion` 只保存显示位置、缓动时间和步态相位，不修改服务端状态或本地只读快照。`GameCanvas` 以官方位置为目标，让镜头跟随人类的显示位置、让同伴的相对位置平滑移动；碰撞、存档、API 和事件仍以服务端立即状态为准。动画结束后重绘计时器自动停止，隐藏窗口时重置显示位置。客户端现在从 `RemoteWorld` 的缓存瓦片绘制，而不是在 paint 事件中读取 `World`。
-
-## 边界和兼容性
-
-- 存档：当前写 format 4，可读 format 1/2/3/4；旧格式没有 `name` 时使用种子作为显示名，缺少 `worldId` 时按路径/种子/创建时间派生稳定 UUID。生成器版本不兼容会直接报错。
-- 本地核心/测试：`World.create/load/open_or_create`、`move_player`（仍返回 bool）和 `move_player_result`（返回完整 `MoveOutcome`）都保留；`api_snapshot` 和紧凑 `observation_snapshot` 在原有字段上增加 `worldId`/`worldName`。
-- 插件：`@local/yam-adventure` 仍连接 AI API v2；服务端会话文件新增的 `worldId`、`clientApiVersion`、`name` 和 capabilities 被插件用于世界绑定/重连，不影响桌面客户端的读取。插件不需要知道世界列表和桌面客户端的实现。
-- 桌面窗口：新建世界已经移到管理界面；游戏客户端不再直接持有世界或启动 AI 接口。窗口仍可作为离屏测试夹具接收本地 `World`。
-- 发布：`packaging/adventure.spec` 把 manager/server/client 三种模式打进一个 `YamAdventure.exe`；冻结版本的默认数据目录从安装目录改到 `paths.user_data_root()`，MSIX 清单使用 `Windows.FullTrustApplication` + `runFullTrust`。
-
-## 插件侧
-
-DSH 插件也按同样的思路组织，传输、事件循环和策略彼此独立：
-
-- `AdventureHttpService` 实现 `GameService` 契约；工具和 watcher 只依赖 `getState`、`move`、`say`、可选的 `observe` 等方法。工具调用和固定动作把绑定的 `worldId` 作为 `X-Adventure-World` 发出；watcher 为了发现世界切换不发送该头。
-- `AdventureNeighborhoodWatcher` 负责轮询/长轮询和 5×5 快照；它同时记住绑定的 `worldId`。不同世界的状态不会成为基线或产生事件，首次看到不同世界时清掉 `revision` 游标并回调插件清理排队通知。API v1 自动回退仍能读取状态，但缺少 `worldId` 的服务端不能建立新绑定。
-- `AdventureEventDispatcher` 组合事件分类、策略决策和固定动作：`say`/`follow` 由插件直接执行，只有策略选择 `notify` 的事件才交给绑定 Agent。冷却键包含 `worldId`，旧世界的冷却不会压制新世界。
-- 绑定文件保存 `{agentId, worldId}`；控制工具在发送前要求存在绑定，并把 `worldId` 交给服务端校验。`adventure_join` 是唯一切换绑定的入口；绑定文件旧版本（只有 `agentId`）会被忽略。
-- 系统提示词、事件规则和动作表都是插件运行时的独立输入；规则可以通过 `adventure_event_policy` 修改，不需要改变游戏核心或事件监听循环。
-
-游戏服务端通过 `World` 的条件变量在 revision 变化时唤醒 `/api/observe` 长轮询；客户端使用独立的 `/api/client/*` 路由。Python 核心、Node 插件和桌面客户端只通过版本化 HTTP 契约耦合。包装版本的会话发现文件会从源码目录回退到 `Documents\YamAdventure\saves\session.json`。
+| [`actors.py`](actors.py) | `Actor`、`ActorManager`、`BlockedBy`、`MoveOutcome`、`SpawnOutcome` |
+| [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
+| [`world.py`](world.py) | `World`、format 5、通用命令、view/observe 快照 |
+| [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
+| [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |
+| [`processes.py`](processes.py) | 服务端和多客户端进程管理、冻结构建、进程树关闭 |
+| [`launcher.py`](launcher.py) | 世界列表、启动/停止、添加本机玩家 |
+| [`ui.py`](ui.py) | PySide6 多角色画面、输入、动画和 HUD |
+| [`paths.py`](paths.py) | 源码/冻结版本数据路径 |
+| [`world_store.py`](world_store.py) | 世界目录和摘要 |
+| [`entrypoint.py`](entrypoint.py) | 单文件 exe 的 manager/server/client 分发 |
+| [`tests/`](tests/) | 多角色核心、API、客户端、UI、进程测试 |
+| [`../packaging/`](../packaging/) | PyInstaller 和 MSIX 资源 |
+| [`../adventure-plugin/`](../adventure-plugin/README.md) | DSH 多智能体角色插件 |

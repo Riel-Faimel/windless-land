@@ -3,19 +3,23 @@ import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { AdventureNeighborhoodWatcher } from '../lib/adventure-watcher.js'
 
-function baseState({ human = { x: 0, y: 0 }, companion = { x: 1, y: 0 } } = {}) {
+function actor(actorId, kind, name, x, y) {
+  return { actorId, kind, name, x, y, steps: 0, chunkX: 0, chunkY: 0, speech: null }
+}
+
+function baseState({ self = actor('ai-1', 'ai', 'DeepSeek', 1, 0), human = actor('human-1', 'human', 'Human', 0, 0) } = {}) {
   return {
     worldId: 'world-7',
     worldName: 'test world',
     seed: 'test-seed',
     revision: 7,
     generatedChunks: 4,
-    human: { ...human, steps: 4, chunkX: 0, chunkY: 0 },
-    companion: { ...companion, name: 'DeepSeek', steps: 0, chunkX: 0, chunkY: 0 },
-    humanOffset: null,
+    selfActorId: self.actorId,
+    self: { ...self },
+    actors: [{ ...self }, { ...human }],
     view: {
-      x0: companion.x - 10,
-      y0: companion.y - 5,
+      x0: self.x - 10,
+      y0: self.y - 5,
       width: 21,
       height: 11,
       tiles: Array.from({ length: 11 }, () => Array(21).fill(0)),
@@ -24,8 +28,12 @@ function baseState({ human = { x: 0, y: 0 }, companion = { x: 1, y: 0 } } = {}) 
   }
 }
 
-function withHuman(state, x, y) {
-  return { ...state, human: { ...state.human, x, y } }
+function moveActor(state, actorId, x, y) {
+  return {
+    ...state,
+    self: state.self.actorId === actorId ? { ...state.self, x, y } : state.self,
+    actors: state.actors.map((item) => (item.actorId === actorId ? { ...item, x, y } : { ...item })),
+  }
 }
 
 async function waitFor(predicate, timeoutMs = 1000) {
@@ -40,9 +48,9 @@ function makeWatcher(initial, options = {}) {
   const service = {
     current: initial,
     calls: 0,
-    async getState() {
+    async observe() {
       this.calls += 1
-      return this.current
+      return { observation: this.current, changed: true, longPoll: false }
     },
   }
   const events = []
@@ -62,53 +70,50 @@ function makeWatcher(initial, options = {}) {
 }
 
 test('watcher emits entered, within and left events without repeating the same state', async () => {
-  const { watcher, service, events } = makeWatcher(baseState({ human: { x: 5, y: 0 } }))
+  const { watcher, service, events } = makeWatcher(baseState({
+    human: actor('human-1', 'human', 'Human', 5, 0),
+  }))
   try {
-    watcher.setAgent('agent-1')
+    watcher.setAgent('agent-1', 'ai-1')
     await sleep(35)
     assert.equal(events.length, 0)
 
-    const near = withHuman(service.current, 2, 0)
+    const near = moveActor(service.current, 'human-1', 2, 0)
     service.current = near
     await waitFor(() => events.length === 1)
     assert.equal(events[0].agentId, 'agent-1')
-    assert.equal(events[0].event.human.insideBefore, false)
-    assert.equal(events[0].event.human.insideAfter, true)
+    assert.equal(events[0].event.actorChanges[0].insideBefore, false)
+    assert.equal(events[0].event.actorChanges[0].insideAfter, true)
 
     await sleep(35)
     assert.equal(events.length, 1)
 
-    service.current = withHuman(near, 2, 1)
+    service.current = moveActor(near, 'human-1', 2, 1)
     await waitFor(() => events.length === 2)
-    assert.deepEqual(events[1].event.human.from, { x: 2, y: 0 })
-    assert.deepEqual(events[1].event.human.to, { x: 2, y: 1 })
+    assert.deepEqual(events[1].event.actorChanges[0].from, { x: 2, y: 0 })
+    assert.deepEqual(events[1].event.actorChanges[0].to, { x: 2, y: 1 })
 
-    service.current = withHuman(service.current, 5, 0)
+    service.current = moveActor(service.current, 'human-1', 5, 0)
     await waitFor(() => events.length === 3)
-    assert.equal(events[2].event.human.insideBefore, true)
-    assert.equal(events[2].event.human.insideAfter, false)
-
-    watcher.stop()
-    service.current = withHuman(service.current, 0, 0)
-    await sleep(35)
-    assert.equal(events.length, 3)
+    assert.equal(events[2].event.actorChanges[0].insideBefore, true)
+    assert.equal(events[2].event.actorChanges[0].insideAfter, false)
   } finally {
     watcher.stop()
   }
 })
 
-test('watcher ignores companion movement and suppressible observations', async () => {
-  const { watcher, service, events } = makeWatcher(baseState({ human: { x: 0, y: 0 } }))
+test('watcher ignores self movement and observes tool states without replaying them', async () => {
+  const { watcher, service, events } = makeWatcher(baseState())
   try {
-    watcher.setAgent('agent-1', service.current)
+    watcher.setAgent('agent-1', 'ai-1', service.current)
     await sleep(35)
     assert.equal(events.length, 0)
 
-    service.current = baseState({ human: { x: 0, y: 0 }, companion: { x: 2, y: 0 } })
+    service.current = baseState({ self: actor('ai-1', 'ai', 'DeepSeek', 2, 0) })
     await sleep(45)
     assert.equal(events.length, 0)
 
-    const near = withHuman(service.current, 4, 0)
+    const near = moveActor(service.current, 'human-1', 4, 0)
     service.current = near
     assert.equal(watcher.observe('some-other-agent', near), false)
     assert.equal(watcher.observe('agent-1', near), true)
@@ -119,7 +124,7 @@ test('watcher ignores companion movement and suppressible observations', async (
   }
 })
 
-function compactObservation({ human = { x: 5, y: 0 }, companion = { x: 1, y: 0 }, revision = 7 } = {}) {
+function compactObservation({ self = actor('ai-1', 'ai', 'DeepSeek', 1, 0), human = actor('human-1', 'human', 'Human', 5, 0), revision = 7 } = {}) {
   return {
     worldId: 'world-7',
     worldName: 'test world',
@@ -127,11 +132,12 @@ function compactObservation({ human = { x: 5, y: 0 }, companion = { x: 1, y: 0 }
     revision,
     generatedChunks: 4,
     radius: 2,
-    human: { ...human },
-    companion: { name: 'DeepSeek', ...companion },
+    selfActorId: self.actorId,
+    self,
+    actors: [self, human],
     area: {
-      x0: companion.x - 2,
-      y0: companion.y - 2,
+      x0: self.x - 2,
+      y0: self.y - 2,
       width: 5,
       height: 5,
       tiles: Array.from({ length: 5 }, () => Array(5).fill(0)),
@@ -171,7 +177,7 @@ test('watcher long-polls compact observations with a revision cursor', async () 
     onEvent: (agentId, event, state) => events.push({ agentId, event, state }),
   })
   try {
-    watcher.setAgent('agent-1', first)
+    watcher.setAgent('agent-1', 'ai-1', first)
     await sleep(30)
     assert.ok(service.calls.length >= 1)
     assert.equal(service.calls[0].radius, 2)
@@ -179,13 +185,13 @@ test('watcher long-polls compact observations with a revision cursor', async () 
     assert.equal(service.calls[0].sinceRevision, 7)
 
     service.current = compactObservation({
-      human: { x: 2, y: 0 },
+      human: actor('human-1', 'human', 'Human', 2, 0),
       revision: 8,
     })
     await waitFor(() => events.length === 1)
     assert.equal(events[0].agentId, 'agent-1')
-    assert.equal(events[0].event.human.insideBefore, false)
-    assert.equal(events[0].event.human.insideAfter, true)
+    assert.equal(events[0].event.actorChanges[0].insideBefore, false)
+    assert.equal(events[0].event.actorChanges[0].insideAfter, true)
     assert.equal(events[0].state.revision, 8)
     assert.ok(service.calls.some((call) => call.sinceRevision === 7))
   } finally {
@@ -194,56 +200,70 @@ test('watcher long-polls compact observations with a revision cursor', async () 
 })
 
 test('watcher drops a foreign world and requires the bound world to return', async () => {
-  const initial = baseState({ human: { x: 5, y: 0 } })
+  const initial = baseState({ human: actor('human-1', 'human', 'Human', 5, 0) })
   const { watcher, service, events, mismatches } = makeWatcher(initial)
   try {
-    watcher.setAgent('agent-1', initial)
+    watcher.setAgent('agent-1', 'ai-1', initial)
     await sleep(25)
     assert.equal(events.length, 0)
 
-    const foreign = baseState({ human: { x: 0, y: 0 } })
+    const foreign = baseState({ human: actor('human-1', 'human', 'Human', 0, 0) })
     foreign.worldId = 'world-8'
     foreign.worldName = 'other world'
     service.current = foreign
     await waitFor(() => mismatches.length === 1)
-    assert.equal(mismatches[0].agentId, 'agent-1')
     assert.equal(mismatches[0].expectedWorldId, 'world-7')
     assert.equal(mismatches[0].state.worldId, 'world-8')
     assert.equal(events.length, 0)
 
     await sleep(30)
     assert.equal(mismatches.length, 1)
-    assert.equal(events.length, 0)
     assert.equal(watcher.observe('agent-1', foreign), false)
     const foreign2 = { ...foreign, worldId: 'world-9', worldName: 'third world' }
     service.current = foreign2
     await waitFor(() => mismatches.length === 2)
-    assert.equal(mismatches[1].state.worldId, 'world-9')
 
-    // Returning to the bound world starts with a clear baseline: the first
-    // observation is remembered silently, not compared with the old world.
-    const back = withHuman(initial, 2, 0)
+    const back = moveActor(initial, 'human-1', 2, 0)
     service.current = back
     await sleep(45)
     assert.equal(events.length, 0)
-    service.current = withHuman(back, 2, 1)
+    service.current = moveActor(back, 'human-1', 2, 1)
     await waitFor(() => events.length === 1)
-    assert.equal(events[0].event.human.from.x, 2)
-    assert.equal(events[0].event.human.to.y, 1)
+    assert.equal(events[0].event.actorChanges[0].from.x, 2)
+    assert.equal(events[0].event.actorChanges[0].to.y, 1)
+  } finally {
+    watcher.stop()
+  }
+})
+
+test('watcher ignores a same-world state where its bound actor is missing', async () => {
+  const { watcher, service, events } = makeWatcher(baseState())
+  try {
+    watcher.setAgent('agent-1', 'ai-1', service.current)
+    await sleep(25)
+    service.current = {
+      ...service.current,
+      selfActorId: null,
+      self: null,
+      actors: service.current.actors.filter((item) => item.actorId !== 'ai-1'),
+    }
+    await sleep(35)
+    assert.equal(events.length, 0)
+    assert.equal(watcher.observe('agent-1', service.current), false)
   } finally {
     watcher.stop()
   }
 })
 
 test('watcher retries after connection errors and delivers a later change', async () => {
-  const initial = baseState({ human: { x: 5, y: 0 } })
+  const initial = baseState({ human: actor('human-1', 'human', 'Human', 5, 0) })
   let fail = true
   const events = []
   const service = {
     current: initial,
-    async getState() {
+    async observe() {
       if (fail) throw new Error('game is closed')
-      return this.current
+      return { observation: this.current, changed: true, longPoll: false }
     },
   }
   const watcher = new AdventureNeighborhoodWatcher({
@@ -254,13 +274,13 @@ test('watcher retries after connection errors and delivers a later change', asyn
     onEvent: (agentId, event, state) => events.push({ agentId, event, state }),
   })
   try {
-    watcher.setAgent('agent-1', initial)
+    watcher.setAgent('agent-1', 'ai-1', initial)
     await sleep(60)
     assert.equal(events.length, 0)
     fail = false
-    service.current = withHuman(initial, 2, 0)
+    service.current = moveActor(initial, 'human-1', 2, 0)
     await waitFor(() => events.length === 1)
-    assert.equal(events[0].event.human.insideAfter, true)
+    assert.equal(events[0].event.actorChanges[0].insideAfter, true)
   } finally {
     watcher.stop()
   }

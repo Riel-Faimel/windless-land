@@ -21,6 +21,9 @@ class WorldCatalogTests(unittest.TestCase):
         self.assertEqual(first.name, "北境营地")
         self.assertEqual(first.seed, "seed-one")
         self.assertTrue(first.world_id)
+        self.assertEqual(first.actor_count, 1)
+        self.assertEqual(first.human_count, 1)
+        self.assertEqual(first.ai_count, 0)
         self.assertTrue(first.valid)
         self.assertEqual(first.path, self.saves_dir / "worlds" / first.id / "world.json")
         self.assertTrue(first.path.is_file())
@@ -34,18 +37,8 @@ class WorldCatalogTests(unittest.TestCase):
         self.assertEqual(loaded.name, "北境营地")
         self.assertEqual(loaded.world_id, first.world_id)
 
-    def test_legacy_single_save_is_listed_and_can_be_removed(self) -> None:
-        legacy = World.create("legacy-seed", self.saves_dir / "adventure.json", name="旧存档")
-        self.assertTrue(legacy.save_path.is_file())
-
-        entries = self.catalog.list_worlds()
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0].id, "adventure")
-        self.assertEqual(entries[0].name, "旧存档")
-        self.assertEqual(entries[0].path, self.saves_dir / "adventure.json")
-
-        self.catalog.delete_world(entries[0])
-        self.assertFalse((self.saves_dir / "adventure.json").exists())
+    def test_single_save_outside_worlds_directory_is_ignored(self) -> None:
+        World.create("stray-seed", self.saves_dir / "adventure.json", name="单文件存档")
         self.assertEqual(self.catalog.list_worlds(), [])
 
     def test_corrupt_world_is_visible_without_breaking_the_list(self) -> None:
@@ -83,11 +76,10 @@ class WorldCatalogTests(unittest.TestCase):
             name="fake",
             seed="fake",
             path=self.saves_dir / "not-a-world.json",
-            x=0,
-            y=0,
-            steps=0,
+            actor_count=0,
+            human_count=0,
+            ai_count=0,
             chunks=0,
-            companion_name=None,
             created_at=None,
             updated_at=None,
             modified_at=0.0,

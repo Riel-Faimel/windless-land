@@ -1,9 +1,8 @@
 """Remote game client and the process entry point for the desktop window.
 
-The client process never opens a ``World`` or writes a save file. It discovers
-the server through the session file, renders human-centered snapshots and sends
-the human's direction keys through the client API. The AI plugin uses the same
-session file but the separate AI routes.
+The client process never opens a ``World`` or writes a save file. It claims a
+human controller, then renders a view centered on its actor and sends generic
+actor commands. The AI plugin uses the same controller and command endpoints.
 """
 
 from __future__ import annotations
@@ -17,20 +16,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
-from .api import APP_NAME, CLIENT_PROTOCOL_VERSION, DEFAULT_SESSION_FILE
+from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
-from .world import CHUNK_SIZE
 
 DEFAULT_TIMEOUT_SECONDS = 3.0
-# Paint can ask for one extra row/column while the camera is fractional. Ask
-# the server for a small margin so the client-side tile cache has those cells.
 VIEW_MARGIN = 2
 
 
 class RemoteWorldError(WorldError):
     """A connection or protocol failure while talking to the game server."""
+
+    def __init__(self, message: str, *, code: str | None = None, status: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +42,7 @@ class SessionInfo:
     token: str
     save_path: str
     world_id: str
-    name: str
+    world_name: str
     seed: str
 
 
@@ -61,15 +62,9 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
         raise RemoteWorldError(f"服务端会话文件不是有效的 JSON：{path}") from error
     if not isinstance(payload, dict) or payload.get("app") != APP_NAME:
         raise RemoteWorldError(f"会话文件不属于冒险世界服务端：{path}")
-    if payload.get("apiVersion") != 2:
+    if payload.get("apiVersion") != API_VERSION:
         raise RemoteWorldError(
-            f"服务端 API 版本不受支持：{payload.get('apiVersion')!r}（客户端需要 2）。"
-        )
-    client_version = payload.get("clientApiVersion")
-    if client_version != CLIENT_PROTOCOL_VERSION:
-        raise RemoteWorldError(
-            f"服务端客户端协议版本不受支持：{client_version!r}"
-            f"（客户端需要 {CLIENT_PROTOCOL_VERSION}）。"
+            f"服务端 API 版本不受支持：{payload.get('apiVersion')!r}（客户端需要 {API_VERSION}）。"
         )
     host = payload.get("host")
     port = payload.get("port")
@@ -83,27 +78,24 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
     save_path = payload.get("savePath")
     seed = payload.get("seed")
     world_id = payload.get("worldId")
-    name = payload.get("name") or seed or path.stem
+    world_name = payload.get("worldName")
+    for label, value in (("savePath", save_path), ("seed", seed), ("worldId", world_id), ("worldName", world_name)):
+        if not isinstance(value, str) or value == "":
+            raise RemoteWorldError(f"服务端会话文件缺少 {label}。")
     return SessionInfo(
         session_file=path,
         host=host,
         port=port,
         token=token,
-        save_path=save_path if isinstance(save_path, str) else "",
-        world_id=world_id if isinstance(world_id, str) else "",
-        name=name if isinstance(name, str) else path.stem,
-        seed=seed if isinstance(seed, str) else "",
+        save_path=save_path,
+        world_id=world_id,
+        world_name=world_name,
+        seed=seed,
     )
 
 
 class RemoteWorld:
-    """Client-side view of a world owned by another process.
-
-    It exposes the small interface the PySide6 window needs (positions, speech,
-    cached tiles, ``ensure_view`` and ``move_player``). Network calls are
-    synchronous for now; the server is local, so the key press and the 120 ms
-    UI poll remain lightweight.
-    """
+    """Client-side actor-scoped proxy for a world owned by another process."""
 
     def __init__(
         self,
@@ -120,29 +112,44 @@ class RemoteWorld:
         self.base_url = f"http://{host}:{self._session.port}"
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        self.name = self._session.name
+        self.name = self._session.world_name
         self.world_id = self._session.world_id
         self.seed = self._session.seed
         self.save_path = Path(self._session.save_path)
         self.revision = -1
         self.chunk_count = 0
         self.last_view_generated = 0
+        self.updated_at: str | None = None
+        self.actor_id: str | None = None
+        self.self_actor: SimpleNamespace | None = None
+        self.actors: tuple[SimpleNamespace, ...] = ()
+        self.actor_count = 0
         self.x = 0
         self.y = 0
         self.steps = 0
-        self.human = SimpleNamespace(x=0, y=0, steps=0)
-        self.companion = None
-        self.updated_at: str | None = None
-        self._speech: str | None = None
         self._view: dict[str, Any] | None = None
+        self._speech: dict[str, str] = {}
+        self._controller_token: str | None = None
+        self._controller_id: str | None = None
 
     # -------------------------------------------------------------- protocol
 
-    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = None,
+        expected_world: bool = False,
+    ) -> dict[str, Any]:
+        used_token = token if token is not None else self._session.token
         headers = {
             "Accept": "application/json",
-            "Authorization": f"Bearer {self._session.token}",
+            "Authorization": f"Bearer {used_token}",
         }
+        if expected_world and self.world_id:
+            headers["X-Adventure-World"] = self.world_id
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -158,12 +165,15 @@ class RemoteWorld:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             message = f"服务端返回 HTTP {error.code}。"
+            code = None
             try:
                 payload = json.loads(error.read().decode("utf-8"))
-                message = payload.get("error", {}).get("message") or message
+                info = payload.get("error") or {}
+                message = info.get("message") or message
+                code = info.get("code")
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
                 pass
-            raise RemoteWorldError(message) from error
+            raise RemoteWorldError(message, code=code, status=error.code) from error
         except (urllib.error.URLError, OSError, TimeoutError) as error:
             raise RemoteWorldError(
                 f"无法连接冒险世界服务端 {self.base_url}：{error}"
@@ -180,43 +190,70 @@ class RemoteWorld:
             raise RemoteWorldError(message or "服务端拒绝了请求。")
         return payload
 
+    def _require_controller(self) -> str:
+        if not self.actor_id or not self._controller_token:
+            raise RemoteWorldError("尚未加入世界；请先认领一个角色。")
+        return self._controller_token
+
     def _apply_state(self, state: Any) -> None:
         if not isinstance(state, dict) or not isinstance(state.get("view"), dict):
             raise RemoteWorldError("服务端返回了无效的世界状态。")
         try:
-            human = state["human"]
             view = state["view"]
-            tiles = view["tiles"]
-            self.name = str(state["name"])
+            self_actor = state["self"]
+            actors = state["actors"]
+            if not isinstance(actors, list):
+                raise TypeError("actors must be a list")
+            self_id = str(state["selfActorId"])
+            if self.actor_id is None:
+                self.actor_id = self_id
+            elif self.actor_id != self_id:
+                raise ValueError(f"server returned a different self actor {self_id}")
+            self.name = str(state["worldName"])
             self.world_id = str(state.get("worldId") or self.world_id)
             self.seed = str(state["seed"])
             self.revision = int(state["revision"])
             self.chunk_count = int(state["generatedChunks"])
             self.last_view_generated = int(state.get("lastViewGenerated", 0))
             self.save_path = Path(state.get("savePath") or self._session.save_path)
-            self.x = int(human["x"])
-            self.y = int(human["y"])
-            self.steps = int(human.get("steps", 0))
-            self.human = SimpleNamespace(x=self.x, y=self.y, steps=self.steps)
             self.updated_at = state.get("updatedAt")
-            self._speech = state.get("speech")
-            companion = state.get("companion")
-            if companion is None:
-                self.companion = None
-            else:
-                self.companion = SimpleNamespace(
-                    name=str(companion["name"]),
-                    x=int(companion["x"]),
-                    y=int(companion["y"]),
-                    steps=int(companion.get("steps", 0)),
+
+            parsed: list[SimpleNamespace] = []
+            speech: dict[str, str] = {}
+            for item in actors:
+                actor = SimpleNamespace(
+                    actor_id=str(item["actorId"]),
+                    kind=str(item["kind"]),
+                    name=str(item["name"]),
+                    x=int(item["x"]),
+                    y=int(item["y"]),
+                    steps=int(item.get("steps", 0)),
                 )
+                parsed.append(actor)
+                if isinstance(item.get("speech"), str):
+                    speech[actor.actor_id] = item["speech"]
+            self.actors = tuple(parsed)
+            self.actor_count = len(parsed)
+            self._speech = speech
+            self.self_actor = SimpleNamespace(
+                actor_id=self_id,
+                kind=str(self_actor["kind"]),
+                name=str(self_actor["name"]),
+                x=int(self_actor["x"]),
+                y=int(self_actor["y"]),
+                steps=int(self_actor.get("steps", 0)),
+            )
+            self.x = self.self_actor.x
+            self.y = self.self_actor.y
+            self.steps = self.self_actor.steps
             self._view = {
                 "x0": int(view["x0"]),
                 "y0": int(view["y0"]),
                 "width": int(view["width"]),
                 "height": int(view["height"]),
-                "tiles": tiles,
+                "tiles": view["tiles"],
             }
+            tiles = self._view["tiles"]
             if len(tiles) != self._view["height"] or any(
                 len(row) != self._view["width"] for row in tiles
             ):
@@ -229,41 +266,65 @@ class RemoteWorld:
             raise ValueError("viewport must have positive integer dimensions")
         return cols + VIEW_MARGIN * 2, rows + VIEW_MARGIN * 2
 
-    # -------------------------------------------------------------- UI interface
+    # -------------------------------------------------------------- membership
 
-    @property
-    def player_chunk(self) -> tuple[int, int]:
-        return self.x // CHUNK_SIZE, self.y // CHUNK_SIZE
+    def join_as_human(self, name: str | None = None) -> dict[str, Any]:
+        """Reuse an unclaimed human actor, or create a new human."""
+        if self.actor_id is not None:
+            raise RemoteWorldError("这个客户端已经认领了角色。")
+        body: dict[str, Any] = {"kind": "human", "reuse": True}
+        if name is not None:
+            body["name"] = name
+        response = self._request("POST", "/api/controllers", body, token=self._session.token)
+        token = response.get("token")
+        actor = response.get("actor")
+        if not isinstance(token, str) or not isinstance(actor, dict):
+            raise RemoteWorldError("服务端返回了无效的控制者信息。")
+        self._controller_token = token
+        self._controller_id = response.get("controllerId") if isinstance(response.get("controllerId"), str) else None
+        self.actor_id = str(actor["actorId"])
+        self.world_id = str(response.get("worldId") or self.world_id)
+        return response
 
-    def active_companion_speech(self) -> str | None:
-        return self._speech
+    def release_controller(self) -> None:
+        token = self._controller_token
+        if not token:
+            return
+        try:
+            self._request("POST", "/api/controllers/release", {}, token=token)
+        except (WorldError, OSError):
+            pass
+        self._controller_token = None
+        self._controller_id = None
 
-    def ensure_view(self, cols: int, rows: int) -> int:
+    # -------------------------------------------------------------- client interface
+
+    def speech_for(self, actor_id: str) -> str | None:
+        return self._speech.get(actor_id)
+
+    def refresh_view(self, cols: int, rows: int) -> int:
+        token = self._require_controller()
         width, height = self._view_size(cols, rows)
-        query = urlencode({"width": width, "height": height})
-        payload = self._request("GET", f"/api/client/state?{query}")
+        query = urlencode({"center": self.actor_id, "width": width, "height": height})
+        payload = self._request(
+            "GET",
+            f"/api/world/view?{query}",
+            token=token,
+            expected_world=True,
+        )
         self._apply_state(payload.get("state"))
         return self.last_view_generated
 
-    def sync_view(self, cols: int, rows: int) -> int:
-        return self.ensure_view(cols, rows)
-
-    def move_player(
-        self,
-        dx: int,
-        dy: int,
-        *,
-        view: tuple[int, int] | None = None,
-    ) -> bool:
-        cols, rows = view if view is not None else (33, 20)
-        width, height = self._view_size(cols, rows)
-        payload = self._request(
+    def command(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Send one generic actor command and return the server response."""
+        token = self._require_controller()
+        return self._request(
             "POST",
-            "/api/client/move",
-            {"dx": dx, "dy": dy, "width": width, "height": height},
+            f"/api/actors/{quote(str(self.actor_id), safe='')}/commands",
+            command,
+            token=token,
+            expected_world=True,
         )
-        self._apply_state(payload.get("state"))
-        return payload.get("moved") == 1
 
     def tile_code(self, x: int, y: int) -> int:
         view = self._view
@@ -310,7 +371,7 @@ def request_server_shutdown(
 def run_client(
     world: RemoteWorld,
     *,
-    stop_server_on_exit: bool = False,
+    name: str | None = None,
 ) -> int:
     """Run the PySide6 window against a remote world."""
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -322,13 +383,15 @@ def run_client(
     apply_dark_theme(app)
 
     try:
-        world.sync_view(33, 20)
+        world.join_as_human(name)
+        world.refresh_view(33, 20)
     except (WorldError, OSError) as error:
-        print(f"[adventure] 无法连接服务端：{error}", file=sys.stderr)
-        QMessageBox.critical(None, "无法连接世界", str(error))
+        print(f"[adventure] 无法加入服务端：{error}", file=sys.stderr)
+        world.release_controller()
+        QMessageBox.critical(None, "无法加入世界", str(error))
         return 2
 
-    window = MainWindow(world, persist_on_close=False)
+    window = MainWindow(world)
 
     def on_connection_lost(message: str) -> None:
         QMessageBox.critical(
@@ -346,8 +409,7 @@ def run_client(
     try:
         return app.exec()
     finally:
-        if stop_server_on_exit:
-            request_server_shutdown(world.session_file)
+        world.release_controller()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -362,9 +424,9 @@ def main(argv: list[str] | None = None) -> int:
         help=f"服务端会话文件（默认：{DEFAULT_SESSION_FILE}）",
     )
     parser.add_argument(
-        "--stop-server-on-exit",
-        action="store_true",
-        help="客户端退出时请求该服务端正常关闭（管理界面启动客户端时会传入）",
+        "--name",
+        default=None,
+        help="新人类角色的名称；领取已有角色时忽略",
     )
     parser.add_argument(
         "--timeout",
@@ -379,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
     except (WorldError, OSError) as error:
         print(f"[adventure] {error}", file=sys.stderr)
         return 2
-    return run_client(world, stop_server_on_exit=args.stop_server_on_exit)
+    return run_client(world, name=args.name)
 
 
 if __name__ == "__main__":

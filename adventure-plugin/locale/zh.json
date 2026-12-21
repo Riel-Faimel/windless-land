@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "冒险同伴",
-    "description": "让 AI 作为同伴加入本地的冒险游戏。提供 adventure_join、adventure_get_state、adventure_move、adventure_say 和 adventure_event_policy 工具。控制者绑定到智能体和一个稳定的 worldId：同一世界重启会自动续接，切换世界后其他工具会被拒绝，直到重新 adventure_join。绑定的控制者会收到一段角色操作提示词；插件按规则给附近事件分级，并可在不唤醒模型的情况下执行固定的发言或跟随动作。API v2 使用紧凑的长轮询观察，同时兼容旧版轮询。先用 python -m adventure 打开管理界面、启动世界，再让 AI 加入。插件读取源码目录的会话或打包版本在 Documents/YamAdventure/saves 下的会话，并只连接 127.0.0.1，不会自行启动游戏。停用插件后，同伴仍留在存档中，但 AI 控制与事件会停止。"
+    "title": "冒险角色控制",
+    "description": "让一个或多个 AI 智能体在共享的本地冒险世界中各自创建并控制一个角色；世界可以同时包含多个真人和 AI 角色。每个智能体绑定到稳定的 {worldId, actorId}：同一世界重启会自动续接，切换世界后其他工具会被拒绝，直到重新 adventure_join。提供 adventure_join、adventure_get_state、adventure_move、adventure_say 和按角色保存的 adventure_event_policy。绑定智能体会收到角色操作提示词；插件按规则给其他角色和地形变化分级，并可在不唤醒模型的情况下执行固定的发言或跟随动作。API v3 使用紧凑的长轮询观察。先用 python -m adventure 打开管理界面、启动世界，再让 AI 加入。插件读取源码目录的会话或打包版本在 Documents/YamAdventure/saves 下的会话，并只连接 127.0.0.1，不会自行启动游戏。停用插件后，角色仍留在存档中，但 AI 控制与事件会停止。"
   }
 }

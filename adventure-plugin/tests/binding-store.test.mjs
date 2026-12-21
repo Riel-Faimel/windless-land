@@ -3,50 +3,65 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readBinding, writeBinding } from '../lib/adventure-binding-store.js'
+import { readBindings, writeBindings } from '../lib/adventure-binding-store.js'
 
 const TEST_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.cache', 'adventure-plugin-tests')
 
-test('binding store round-trips agent and world ids and ignores unusable files', async () => {
+test('binding store round-trips a map of agent to world and actor ids', async () => {
   await mkdir(TEST_ROOT, { recursive: true })
   const dir = await mkdtemp(join(TEST_ROOT, 'binding-'))
   try {
     const file = join(dir, 'binding.json')
-    assert.equal(readBinding(file), null)
+    assert.deepEqual(readBindings(file), {})
 
-    writeBinding(file, { agentId: 'agent-one', worldId: 'world-one' })
-    assert.deepEqual(readBinding(file), { agentId: 'agent-one', worldId: 'world-one' })
+    writeBindings(file, {
+      'agent-one': { worldId: 'world-one', actorId: 'actor-one' },
+      'agent-two': { worldId: 'world-one', actorId: 'actor-two' },
+    })
+    assert.deepEqual(readBindings(file), {
+      'agent-one': { worldId: 'world-one', actorId: 'actor-one' },
+      'agent-two': { worldId: 'world-one', actorId: 'actor-two' },
+    })
 
-    writeBinding(file, { agentId: 'agent-two', worldId: 'world-two' })
-    assert.deepEqual(readBinding(file), { agentId: 'agent-two', worldId: 'world-two' })
+    writeBindings(file, { 'agent-one': { worldId: 'world-two', actorId: 'actor-three' } })
+    assert.deepEqual(readBindings(file), {
+      'agent-one': { worldId: 'world-two', actorId: 'actor-three' },
+    })
 
     const wrongVersion = join(dir, 'wrong-version.json')
-    await writeFile(wrongVersion, JSON.stringify({ version: 99, agentId: 'agent-x', worldId: 'world-x' }), 'utf8')
-    assert.equal(readBinding(wrongVersion), null)
+    await writeFile(wrongVersion, JSON.stringify({
+      version: 99,
+      bindings: { 'agent-x': { worldId: 'world-x', actorId: 'actor-x' } },
+    }), 'utf8')
+    assert.throws(() => readBindings(wrongVersion), /invalid or unsupported/)
 
-    const legacy = join(dir, 'legacy.json')
-    await writeFile(legacy, JSON.stringify({ version: 1, agentId: 'agent-x' }), 'utf8')
-    assert.equal(readBinding(legacy), null)
+    const oldShape = join(dir, 'old-shape.json')
+    await writeFile(oldShape, JSON.stringify({ version: 3, bindings: ['agent-x'] }), 'utf8')
+    assert.throws(() => readBindings(oldShape), /invalid or unsupported/)
 
-    const missingWorld = join(dir, 'missing-world.json')
-    await writeFile(missingWorld, JSON.stringify({ version: 2, agentId: 'agent-x' }), 'utf8')
-    assert.equal(readBinding(missingWorld), null)
-
-    const empty = join(dir, 'empty.json')
-    await writeFile(empty, JSON.stringify({ version: 2, agentId: '', worldId: 'world-x' }), 'utf8')
-    assert.equal(readBinding(empty), null)
+    const missingActor = join(dir, 'missing-actor.json')
+    await writeFile(missingActor, JSON.stringify({
+      version: 3,
+      bindings: {
+        good: { worldId: 'world-1', actorId: 'actor-1' },
+        bad: { worldId: 'world-1' },
+      },
+    }), 'utf8')
+    assert.deepEqual(readBindings(missingActor), {
+      good: { worldId: 'world-1', actorId: 'actor-1' },
+    })
 
     const corrupt = join(dir, 'corrupt.json')
     await writeFile(corrupt, '{broken', 'utf8')
-    assert.throws(() => readBinding(corrupt), /not valid JSON/)
+    assert.throws(() => readBindings(corrupt), /not valid JSON/)
 
     assert.throws(
-      () => writeBinding(join(dir, 'invalid.json'), { agentId: '', worldId: 'world-x' }),
-      /non-empty agentId/,
+      () => writeBindings(join(dir, 'invalid.json'), { '': { worldId: 'w', actorId: 'a' } }),
+      /non-empty agent ids/,
     )
     assert.throws(
-      () => writeBinding(join(dir, 'invalid.json'), { agentId: 'agent-x', worldId: '' }),
-      /non-empty worldId/,
+      () => writeBindings(join(dir, 'invalid.json'), { a: { worldId: 'w', actorId: '' } }),
+      /non-empty worldId and actorId/,
     )
   } finally {
     await rm(dir, { recursive: true, force: true })

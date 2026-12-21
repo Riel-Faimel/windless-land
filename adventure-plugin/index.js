@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { readBinding, writeBinding } from './lib/adventure-binding-store.js'
+import { readBindings, writeBindings } from './lib/adventure-binding-store.js'
 import { AdventureEventDispatcher } from './lib/adventure-event-dispatcher.js'
 import { formatEventNotifications } from './lib/adventure-events.js'
-import { AdventureHttpService } from './lib/adventure-http-service.js'
+import { AdventureHttpService, bindAdventureService } from './lib/adventure-http-service.js'
 import { applyPolicyPatch, defaultPolicy } from './lib/adventure-policy.js'
-import { readPolicy, writePolicy } from './lib/adventure-policy-store.js'
+import { readPolicyLibrary, writePolicyLibrary } from './lib/adventure-policy-store.js'
 import {
   ADVENTURE_PROMPT_ORDER,
   ADVENTURE_PROMPT_SECTION,
@@ -41,13 +41,26 @@ const NOTIFICATION_SOURCE = 'yam-adventure'
 
 const log = (...args) => console.error('[yam-adventure]', ...args)
 
-function readBindingSafe() {
+function readBindingsSafe() {
   try {
-    return readBinding(BINDING_FILE)
+    return readBindings(BINDING_FILE)
   } catch (error) {
     log('Could not read the Adventure binding state:', error?.message || error)
-    return null
+    return {}
   }
+}
+
+function readPolicyLibrarySafe() {
+  try {
+    return readPolicyLibrary(POLICY_FILE)
+  } catch (error) {
+    log('Could not read the Adventure event policy; using defaults:', error?.message || error)
+    return {}
+  }
+}
+
+function policyKey(binding) {
+  return `${encodeURIComponent(binding.worldId)}/${encodeURIComponent(binding.actorId)}`
 }
 
 /** Remove queued automatic Adventure events while keeping other inbox messages. */
@@ -68,46 +81,64 @@ export function apply(ctx) {
     sessionFile: DEFAULT_SESSION_FILE,
     fallbackSessionFiles: FALLBACK_SESSION_FILES,
   }))
-  let binding = readBindingSafe()
-  let policy = defaultPolicy()
-  try {
-    const stored = readPolicy(POLICY_FILE)
-    if (stored) policy = stored
-  } catch (error) {
-    log('Could not read the Adventure event policy; using defaults:', error?.message || error)
-  }
+  let bindings = readBindingsSafe()
+  let policyLibrary = readPolicyLibrarySafe()
+  const runtimes = new Map()
   let disposed = false
 
-  const dispatcher = new AdventureEventDispatcher({
-    service,
-    getPolicy: () => policy,
-    notify: (agentId, notifications, state) => notifyAgent(agentId, notifications, state),
-    log: (...args) => log(...args),
-  })
-
-  const watcher = new AdventureNeighborhoodWatcher({
-    service,
-    onEvent: (agentId, event, state, signal) => dispatcher.handle(agentId, event, state, signal),
-    onWorldMismatch: (agentId, expectedWorldId, state) => {
-      handleWorldMismatch(agentId, expectedWorldId, state)
-    },
-    log: (...args) => log(...args),
-  })
-
-  function boundWorldId(agentId) {
-    return binding && binding.agentId === agentId ? binding.worldId : null
+  function bindingFor(agentId) {
+    const binding = bindings[agentId]
+    return binding ? { ...binding } : null
   }
 
-  /**
-   * A different world took over the session file. The watcher has already
-   * discarded its baseline and will ignore that world. Discard notifications
-   * that were queued for the old world; the agent stays bound to its old
-   * worldId and must call adventure_join to switch.
-   */
-  function handleWorldMismatch(agentId, expectedWorldId, state) {
-    if (disposed || !binding || binding.agentId !== agentId || binding.worldId !== expectedWorldId) return
+  function stopRuntime(agentId) {
+    const runtime = runtimes.get(agentId)
+    if (runtime?.watcher) runtime.watcher.stop()
+    runtimes.delete(agentId)
+  }
+
+  function runtimeFor(agentId) {
+    const binding = bindings[agentId]
+    if (!binding) return null
+    const existing = runtimes.get(agentId)
+    if (existing
+      && existing.binding.worldId === binding.worldId
+      && existing.binding.actorId === binding.actorId) {
+      return existing
+    }
+    if (existing) stopRuntime(agentId)
+
+    const boundService = bindAdventureService(service, binding)
+    const policy = policyLibrary[policyKey(binding)] || defaultPolicy()
+    const runtime = { agentId, binding: { ...binding }, policy, boundService, watcher: null, dispatcher: null }
+    runtime.dispatcher = new AdventureEventDispatcher({
+      service: boundService,
+      getPolicy: () => runtime.policy,
+      notify: (notifyAgentId, notifications, state) => notifyAgent(notifyAgentId, notifications, state),
+      log: (...args) => log(...args),
+    })
+    runtime.watcher = new AdventureNeighborhoodWatcher({
+      service: boundService,
+      onEvent: (eventAgentId, event, state, signal) => runtime.dispatcher.handle(eventAgentId, event, state, signal),
+      onWorldMismatch: (eventAgentId, expectedWorldId, state) => {
+        handleWorldMismatch(eventAgentId, expectedWorldId, state)
+      },
+      log: (...args) => log(...args),
+    })
+    runtimes.set(agentId, runtime)
+    return runtime
+  }
+
+  function clearPendingFor(agentId) {
     const agent = ctx.agents.get(agentId)
     if (agent) clearPendingNotifications(agent)
+  }
+
+  function handleWorldMismatch(agentId, expectedWorldId, state) {
+    if (disposed) return
+    const binding = bindings[agentId]
+    if (!binding || binding.worldId !== expectedWorldId) return
+    clearPendingFor(agentId)
     log(
       `The running world changed to ${state?.worldName || state?.seed || 'an unknown world'} `
       + `(${state?.worldId || 'no worldId'}); the bound agent ${agentId} must adventure_join to switch.`,
@@ -115,8 +146,11 @@ export function apply(ctx) {
   }
 
   function notifyAgent(agentId, notifications, state) {
-    if (disposed || !binding || binding.agentId !== agentId) return
+    if (disposed) return
+    const binding = bindings[agentId]
+    if (!binding) return
     if (state?.worldId !== binding.worldId) return
+    if (!state?.self || state.self.actorId !== binding.actorId) return
     const agent = ctx.agents.get(agentId)
     if (!agent || typeof agent.followup !== 'function') return
     let text
@@ -140,77 +174,154 @@ export function apply(ctx) {
     }
   }
 
-  function bindAgent(agentId, state) {
-    if (disposed || typeof agentId !== 'string' || agentId.trim() === '') return
-    const worldId = state && typeof state.worldId === 'string' ? state.worldId.trim() : ''
-    if (worldId === '') {
-      throw new Error('The game did not provide a worldId; update the game server before joining a companion.')
-    }
-    const previous = binding
-    if (previous
-      && (previous.agentId !== agentId || previous.worldId !== worldId)) {
-      clearPendingNotifications(ctx.agents.get(previous.agentId))
-    }
-    binding = { agentId, worldId }
-    try {
-      writeBinding(BINDING_FILE, binding)
-    } catch (error) {
-      log('Could not save the Adventure binding state:', error?.message || error)
-    }
+  function startWatcher(agentId, initialState = null) {
+    const runtime = runtimeFor(agentId)
+    if (!runtime) return
     const agent = ctx.agents.get(agentId)
-    if (agent) clearPendingNotifications(agent)
+    if (!agent) return
+    clearPendingNotifications(agent)
     try {
-      ctx.agents.withoutInitiator(() => watcher.setAgent(agentId, state))
+      ctx.agents.withoutInitiator(() => runtime.watcher.setAgent(
+        agentId,
+        runtime.binding.actorId,
+        initialState,
+        runtime.binding.worldId,
+      ))
     } catch (error) {
       log('Could not start the Adventure watcher:', error?.message || error)
     }
   }
 
-  function observeState(agentId, state) {
-    if (disposed || !binding || binding.agentId !== agentId) return
-    if (!state || state.worldId !== binding.worldId) return
-    const agent = ctx.agents.get(agentId)
-    if (agent) clearPendingNotifications(agent)
+  function bindAgent(agentId, binding, initialState = null) {
+    if (disposed) return
+    if (typeof agentId !== 'string' || agentId.trim() === '') return
+    if (!binding
+      || typeof binding.worldId !== 'string' || binding.worldId.trim() === ''
+      || typeof binding.actorId !== 'string' || binding.actorId.trim() === '') {
+      throw new Error('Adventure binding requires a worldId and actorId.')
+    }
+    const previous = bindings[agentId]
+    const next = { worldId: binding.worldId.trim(), actorId: binding.actorId.trim() }
+    if (previous) {
+      clearPendingFor(agentId)
+      stopRuntime(agentId)
+    }
+    bindings[agentId] = next
     try {
-      watcher.observe(agentId, state)
+      writeBindings(BINDING_FILE, bindings)
+    } catch (error) {
+      log('Could not save the Adventure binding state:', error?.message || error)
+    }
+    runtimeFor(agentId)
+    clearPendingFor(agentId)
+    startWatcher(agentId, initialState)
+  }
+
+  function observeState(agentId, state) {
+    if (disposed) return
+    const runtime = runtimeFor(agentId)
+    if (!runtime || !state || state.worldId !== runtime.binding.worldId) return
+    if (!state.self || state.self.actorId !== runtime.binding.actorId) return
+    clearPendingFor(agentId)
+    try {
+      runtime.watcher.observe(agentId, state)
     } catch (error) {
       log('Could not refresh the Adventure watcher state:', error?.message || error)
     }
   }
 
-  function resumeIfLive() {
-    if (disposed || !binding) return
-    const agent = ctx.agents.get(binding.agentId)
-    if (!agent) return
-    clearPendingNotifications(agent)
-    try {
-      ctx.agents.withoutInitiator(() => watcher.setAgent(
-        binding.agentId,
-        null,
-        binding.worldId,
-      ))
-    } catch (error) {
-      log('Could not resume the Adventure watcher:', error?.message || error)
+  function serviceFor(agentId) {
+    const runtime = runtimeFor(agentId)
+    if (!runtime) {
+      throw new Error('You are not bound to an Adventure actor. Call adventure_join first.')
     }
+    return runtime.boundService
+  }
+
+  async function joinAgent(agentId, { name, nearActorId, signal } = {}) {
+    if (typeof agentId !== 'string' || agentId.trim() === '') {
+      throw new Error('Adventure join requires a live agent context.')
+    }
+    const info = await service.worldInfo({ signal })
+    const worldId = info?.worldId
+    if (typeof worldId !== 'string' || worldId === '') {
+      throw new Error('The game did not provide a worldId.')
+    }
+    const previous = bindings[agentId]
+    let actor = null
+    let created = false
+    if (previous && previous.worldId === worldId) {
+      try {
+        const claim = await service.claimActor({
+          actorId: previous.actorId,
+          kind: 'ai',
+          ...(name === undefined ? {} : { name }),
+          rename: name !== undefined,
+          force: true,
+          expectedWorldId: worldId,
+          ...(signal ? { signal } : {}),
+        })
+        actor = claim.actor
+      } catch (error) {
+        if (error?.code !== 'ACTOR_NOT_FOUND' && error?.code !== 'ACTOR_KIND_MISMATCH') {
+          throw error
+        }
+      }
+    }
+    if (!actor) {
+      const claim = await service.joinNew({
+        kind: 'ai',
+        ...(name === undefined ? {} : { name }),
+        ...(nearActorId === undefined ? {} : { spawnNearActorId: nearActorId }),
+        ...(signal ? { signal } : {}),
+      })
+      actor = claim.actor
+      created = true
+    }
+    const state = await service.getState({
+      actorId: actor.actorId,
+      expectedWorldId: worldId,
+      ...(signal ? { signal } : {}),
+    })
+    bindAgent(agentId, { worldId, actorId: actor.actorId }, state)
+    return { created, actor, state }
+  }
+
+  function ensureWatcherForAgent(agentId, initialState = null) {
+    const runtime = runtimeFor(agentId)
+    if (!runtime) return
+    const agent = ctx.agents.get(agentId)
+    if (!agent) return
+    startWatcher(agentId, initialState)
   }
 
   const eventPolicy = {
-    getPolicy: () => policy,
-    updatePolicy(patch) {
+    getPolicy(agentId) {
+      const runtime = runtimeFor(agentId)
+      if (!runtime) throw new Error('You are not bound to an Adventure actor. Call adventure_join first.')
+      return runtime.policy
+    },
+    updatePolicy(agentId, patch) {
       if (disposed) throw new Error('The Adventure plugin is not active.')
-      const next = applyPolicyPatch(policy, patch)
-      policy = writePolicy(POLICY_FILE, next)
-      return policy
+      const runtime = runtimeFor(agentId)
+      if (!runtime) throw new Error('You are not bound to an Adventure actor. Call adventure_join first.')
+      const next = applyPolicyPatch(runtime.policy, patch)
+      const key = policyKey(runtime.binding)
+      const written = writePolicyLibrary(POLICY_FILE, { ...policyLibrary, [key]: next })
+      policyLibrary = written
+      runtime.policy = next
+      return next
     },
     async isController(agentId) {
-      if (disposed || !binding || binding.agentId !== agentId) return false
+      if (disposed) return false
+      const binding = bindings[agentId]
+      if (!binding) return false
       try {
-        const state = await service.getState({ expectedWorldId: binding.worldId })
-        return Boolean(state && state.worldId === binding.worldId)
+        const info = await service.worldInfo()
+        return info.worldId === binding.worldId
+          && Array.isArray(info.actors)
+          && info.actors.some((actor) => actor.actorId === binding.actorId)
       } catch (error) {
-        if (error?.code !== 'WORLD_MISMATCH') {
-          log('Could not verify the Adventure controller world:', error?.message || error)
-        }
         return false
       }
     },
@@ -221,37 +332,44 @@ export function apply(ctx) {
     order: ADVENTURE_PROMPT_ORDER,
     interpolate: false,
     text: (assembleContext) => {
-      if (!binding || assembleContext?.agent?.id !== binding.agentId) return ''
-      return buildControlPrompt(policy)
+      const agentId = assembleContext?.agent?.id
+      if (typeof agentId !== 'string') return ''
+      const runtime = runtimeFor(agentId)
+      if (!runtime) return ''
+      return buildControlPrompt(runtime.policy, runtime.binding)
     },
   })
 
   registerAdventureTools(ctx, {
     service,
-    bindAgent,
+    getServiceFor: serviceFor,
+    getBinding: bindingFor,
+    joinAgent,
     observeState,
-    getBoundWorldId: boundWorldId,
     eventPolicy,
   })
 
   ctx.on('agent/created', ({ agent }) => {
-    if (disposed || !binding || !agent || agent.id !== binding.agentId) return
-    clearPendingNotifications(agent)
-    try {
-      ctx.agents.withoutInitiator(() => watcher.setAgent(agent.id, null, binding.worldId))
-    } catch (error) {
-      log('Could not resume the Adventure watcher:', error?.message || error)
-    }
+    if (disposed || !agent) return
+    if (bindings[agent.id]) ensureWatcherForAgent(agent.id)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    if (!binding || !agent || agent.id !== binding.agentId) return
-    watcher.stop()
+    if (!agent) return
+    const runtime = runtimes.get(agent.id)
+    if (runtime?.watcher) runtime.watcher.stop()
   })
 
   ctx.effect(() => () => {
     disposed = true
-    watcher.stop()
+    for (const runtime of runtimes.values()) {
+      try {
+        runtime.watcher?.stop()
+      } catch (error) {
+        log('Could not stop the Adventure watcher:', error?.message || error)
+      }
+    }
+    runtimes.clear()
     try {
       promptDisposer?.()
     } catch (error) {
@@ -259,5 +377,8 @@ export function apply(ctx) {
     }
   })
 
-  resumeIfLive()
+  // Resume watchers for agents that are already live in this DSH process.
+  for (const agentId of Object.keys(bindings)) {
+    if (ctx.agents.get(agentId)) ensureWatcherForAgent(agentId)
+  }
 }

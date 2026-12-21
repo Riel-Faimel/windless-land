@@ -1,10 +1,9 @@
 """The top-level world manager.
 
 ``World`` composes a terrain manager and an actor manager. It coordinates their
-shared concerns (locking, revision accounting and persistence) while leaving
-chunk ownership and actor behavior to the managers themselves.  The lower-level
-names are re-exported here so existing callers and save-format code keep a
-stable import location.
+shared concerns (locking, revision accounting, persistence and snapshots) while
+leaving chunk ownership and actor behavior to the managers themselves. Actors
+are addressed by stable IDs; there is no special human or AI code path.
 """
 
 from __future__ import annotations
@@ -14,29 +13,21 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .actors import (
-    DEFAULT_COMPANION_NAME,
+    DEFAULT_AI_NAME,
     DEFAULT_HUMAN_NAME,
-    MAX_COMPANION_NAME_LENGTH,
-    MAX_COMPANION_STEPS,
-    MAX_SPEECH_LENGTH,
     Actor,
     ActorManager,
-    Companion,
-    Human,
-    JoinOutcome,
-    MoveOutcome,
-    TerrainProbe,
+    SpawnOutcome,
+    normalize_actor_kind,
     normalize_actor_name,
-    normalize_companion_name,
 )
-from .errors import InvalidSeedError, SaveError, WorldError
-from .managed import ManagedObject
+from .errors import SaveError, WorldError
 from .seeds import normalize_seed, random_seed, seed_value
 from .terrain import (
     CHUNK_SIZE,
@@ -56,8 +47,7 @@ from .terrain import (
     tile_variant,
 )
 
-SAVE_FORMAT = 4
-SUPPORTED_SAVE_FORMATS = (1, 2, 3, 4)
+SAVE_FORMAT = 5
 MAX_WORLD_NAME_LENGTH = 48
 MAX_WORLD_ID_LENGTH = 128
 CLIENT_VIEW_MAX_WIDTH = 161
@@ -105,17 +95,6 @@ def normalize_world_id(world_id: Any) -> str:
     return value
 
 
-def _legacy_world_id(path: Path, seed: str, created_at: str | None) -> str:
-    """Derive a stable id for format 1-3 saves that predate worldId.
-
-    The id becomes fixed in the file as soon as the world is saved in format 4.
-    Including the resolved path keeps two identical seeds in separate save
-    files distinct without rewriting the old file merely to list it.
-    """
-    basis = f"{path.resolve()}|{seed}|{created_at or ''}"
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"yam-adventure:legacy:{basis}"))
-
-
 class World:
     """Manager for one save: composes terrain and actor managers."""
 
@@ -127,21 +106,18 @@ class World:
         name: str | None = None,
         world_id: str | None = None,
         chunks: dict[tuple[int, int], Chunk] | None = None,
-        x: int = 0,
-        y: int = 0,
-        steps: int = 0,
-        companion: Companion | None = None,
+        actors: Iterable[Actor] | None = None,
         created_at: str | None = None,
         updated_at: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._revision_condition = threading.Condition(self._lock)
         self._chunk_manager = ChunkManager(seed=seed, chunks=chunks)
-        self._actor_manager = ActorManager(
-            human=Human(DEFAULT_HUMAN_NAME, int(x), int(y), int(steps)),
-            companion=companion,
-            terrain=self._chunk_manager,
-        )
+        if actors is None:
+            default_actors = [Actor(str(uuid.uuid4()), "human", DEFAULT_HUMAN_NAME, 0, 0, 0)]
+        else:
+            default_actors = list(actors)
+        self._actor_manager = ActorManager(default_actors, terrain=self._chunk_manager)
         self.name = normalize_world_name(
             _seed_world_name(self.seed) if name is None else name
         )
@@ -184,7 +160,12 @@ class World:
         world_id: str | None = None,
     ) -> "World":
         seed_text = random_seed() if seed is None else normalize_seed(seed)
-        world = cls(seed=seed_text, save_path=save_path, name=name, world_id=world_id)
+        world = cls(
+            seed=seed_text,
+            save_path=save_path,
+            name=name,
+            world_id=world_id,
+        )
         world.save()
         return world
 
@@ -215,9 +196,9 @@ class World:
         if not isinstance(payload, dict):
             raise SaveError("存档顶层必须是一个对象。")
         save_format = payload.get("format")
-        if isinstance(save_format, bool) or save_format not in SUPPORTED_SAVE_FORMATS:
+        if isinstance(save_format, bool) or save_format != SAVE_FORMAT:
             raise SaveError(
-                f"不支持的存档格式 {save_format!r}；当前支持 {SUPPORTED_SAVE_FORMATS}。"
+                f"不支持的存档格式 {save_format!r}；当前需要 format {SAVE_FORMAT}。"
             )
         if payload.get("generator") != GENERATOR_ID:
             raise SaveError(
@@ -229,31 +210,16 @@ class World:
             seed = normalize_seed(payload.get("seed"))
         except WorldError as error:
             raise SaveError(f"存档中的种子无效: {error}") from error
-        raw_name = payload.get("name")
-        if raw_name is None:
-            world_name = _seed_world_name(seed)
-        else:
-            try:
-                world_name = normalize_world_name(raw_name)
-            except ValueError as error:
-                raise SaveError(f"存档中的世界名称无效: {error}") from error
+        try:
+            world_name = normalize_world_name(payload.get("worldName"))
+        except ValueError as error:
+            raise SaveError(f"存档中的 worldName 无效: {error}") from error
+        try:
+            world_id = normalize_world_id(payload.get("worldId"))
+        except ValueError as error:
+            raise SaveError(f"存档中的 worldId 无效: {error}") from error
         raw_created_at = payload.get("createdAt")
         created_at = raw_created_at if isinstance(raw_created_at, str) else None
-        raw_world_id = payload.get("worldId")
-        if raw_world_id is None:
-            if save_format >= 4:
-                raise SaveError("存档缺少 worldId，无法识别这个世界。")
-            world_id = _legacy_world_id(path, seed, created_at)
-        else:
-            try:
-                world_id = normalize_world_id(raw_world_id)
-            except ValueError as error:
-                raise SaveError(f"存档中的 worldId 无效: {error}") from error
-
-        try:
-            human = Human.from_dict(payload.get("player"))
-        except (TypeError, ValueError) as error:
-            raise SaveError(f"存档中的玩家位置无效: {error}") from error
 
         raw_chunks = payload.get("chunks")
         if not isinstance(raw_chunks, dict):
@@ -266,28 +232,33 @@ class World:
             except (TypeError, ValueError) as error:
                 raise SaveError(f"存档中的区块 {key!r} 无效: {error}") from error
 
-        companion_payload = payload.get("companion")
-        companion = None
-        if save_format >= 2 and companion_payload is not None:
-            try:
-                companion = Companion.from_dict(companion_payload)
-            except (TypeError, ValueError) as error:
-                raise SaveError(f"存档中的 AI 同伴无效: {error}") from error
+        raw_actors = payload.get("actors")
+        if not isinstance(raw_actors, list) or not raw_actors:
+            raise SaveError("存档缺少非空的 actors 列表。")
+        actors: list[Actor] = []
+        actor_ids: set[str] = set()
+        try:
+            for actor_payload in raw_actors:
+                actor = Actor.from_dict(actor_payload)
+                if actor.actor_id in actor_ids:
+                    raise ValueError(f"duplicate actorId {actor.actor_id!r}")
+                actor_ids.add(actor.actor_id)
+                actors.append(actor)
+        except (TypeError, ValueError) as error:
+            raise SaveError(f"存档中的角色无效: {error}") from error
 
         updated_at = payload.get("updatedAt")
-        return cls(
+        world = cls(
             seed=seed,
             save_path=path,
             name=world_name,
             world_id=world_id,
             chunks=chunks,
-            x=human.x,
-            y=human.y,
-            steps=human.steps,
-            companion=companion,
+            actors=actors,
             created_at=created_at,
             updated_at=updated_at if isinstance(updated_at, str) else None,
         )
+        return world
 
     # -------------------------------------------------------------- geometry
 
@@ -300,47 +271,27 @@ class World:
         return self._chunk_manager.seed_int
 
     @property
-    def x(self) -> int:
-        return self._actor_manager.human.x
+    def actors(self) -> tuple[Actor, ...]:
+        return self._actor_manager.actors
 
     @property
-    def y(self) -> int:
-        return self._actor_manager.human.y
+    def actor_count(self) -> int:
+        return self._actor_manager.actor_count
 
-    @property
-    def steps(self) -> int:
-        return self._actor_manager.human.steps
+    def actor(self, actor_id: str) -> Actor | None:
+        return self._actor_manager.get(actor_id)
 
-    @property
-    def companion(self) -> Companion | None:
-        return self._actor_manager.companion
+    def require_actor(self, actor_id: str) -> Actor:
+        return self._actor_manager.require(actor_id)
 
     @property
     def chunk_count(self) -> int:
         with self._lock:
             return self._chunk_manager.count
 
-    @property
-    def player_chunk(self) -> tuple[int, int]:
-        with self._lock:
-            return self.x // CHUNK_SIZE, self.y // CHUNK_SIZE
-
-    def view_origin(self, cols: int, rows: int) -> tuple[int, int]:
-        """Top-left world coordinate for a viewport centered on the player."""
-        if cols < 1 or rows < 1:
-            raise ValueError("viewport must have positive width and height")
-        with self._lock:
-            return self.x - cols // 2, self.y - rows // 2
-
     # -------------------------------------------------------------- revisions
 
     def _bump_revision(self, count: int = 1) -> None:
-        """Advance the public revision and wake API long-poll waiters.
-
-        Callers must hold ``self._lock``. Every state mutation that changes the
-        snapshot must go through this method so observation waiters cannot miss
-        it.
-        """
         if count <= 0:
             return
         self.revision += count
@@ -351,7 +302,6 @@ class World:
         revision: int,
         timeout: float | None = None,
     ) -> bool:
-        """Wait until revision differs from ``revision`` or the timeout expires."""
         with self._lock:
             if self.revision != revision:
                 return True
@@ -382,148 +332,167 @@ class World:
                 self.last_view_generated = 0
             return created
 
-    def ensure_view(self, cols: int, rows: int, *, save: bool = True) -> int:
-        with self._lock:
-            origin_x, origin_y = self.view_origin(cols, rows)
-            return self.ensure_rect(origin_x, origin_y, cols, rows, save=save)
-
-    def sync_view(self, cols: int, rows: int) -> int:
-        """Refresh the view around the human.
-
-        The in-process world already has its authoritative data, so this is an
-        alias used by the UI's periodic sync. The remote client implements the
-        same method by fetching a human-centered snapshot from the server.
-        """
-        return self.ensure_view(cols, rows)
-
     def tile_code(self, x: int, y: int) -> int:
         with self._lock:
             cx, cy = x // CHUNK_SIZE, y // CHUNK_SIZE
             chunk, _ = self._ensure_chunk(cx, cy, save=True)
             return chunk.tile(x % CHUNK_SIZE, y % CHUNK_SIZE)
 
-    # -------------------------------------------------------------- actors
+    # -------------------------------------------------------------- actor operations
 
-    def move_player_result(
+    def add_actor(
         self,
-        dx: int,
-        dy: int,
+        kind: str,
+        name: str | None = None,
         *,
-        view: tuple[int, int] | None = None,
-    ) -> MoveOutcome:
-        """Move the human one step and return the full outcome.
-
-        ``move_player`` keeps the historical boolean return value for callers
-        that only care whether a step happened. The HTTP client uses this
-        method so it can report the precise block reason.
-        """
+        actor_id: str | None = None,
+        anchor_actor_id: str | None = None,
+    ) -> SpawnOutcome:
+        """Spawn a new actor near an existing one and persist it."""
+        clean_kind = normalize_actor_kind(kind)
+        default_name = DEFAULT_AI_NAME if clean_kind == "ai" else DEFAULT_HUMAN_NAME
         with self._lock:
-            outcome = self._actor_manager.move_human(dx, dy)
+            outcome = self._actor_manager.spawn(
+                clean_kind,
+                default_name if name is None else name,
+                actor_id=actor_id,
+                anchor_actor_id=anchor_actor_id,
+            )
             if outcome.generated:
                 self._bump_revision(outcome.generated)
-            if not outcome.moved:
-                if outcome.generated:
-                    self.save()
-                return outcome
             self._bump_revision(1)
-            if view is not None:
-                cols, rows = view
-                self.ensure_view(cols, rows, save=False)
             self.save()
             return outcome
 
-    def move_player(self, dx: int, dy: int, *, view: tuple[int, int] | None = None) -> bool:
-        """Move the human one grid step if the destination is walkable and free."""
-        return self.move_player_result(dx, dy, view=view).moved == 1
-
-    def join_companion(self, name: str | None = None) -> tuple[Companion, bool]:
-        """Join or reuse the AI companion, spawning beside the human if needed."""
+    def rename_actor(self, actor_id: str, name: str) -> Actor:
         with self._lock:
-            outcome = self._actor_manager.join_companion(name)
-            if outcome.generated:
-                self._bump_revision(outcome.generated)
-            if outcome.created or outcome.renamed:
-                self._bump_revision(1)
-                self.save()
-            elif outcome.generated:
-                self.save()
-            return outcome.companion, outcome.created
-
-    def move_companion(self, dx: int, dy: int, steps: int = 1) -> dict[str, Any]:
-        """Move the AI companion repeatedly in one unit direction until stopped."""
-        with self._lock:
-            outcome = self._actor_manager.move_companion(dx, dy, steps)
-            if outcome.generated:
-                self._bump_revision(outcome.generated)
-            if outcome.moved:
-                self._bump_revision(1)
-                self.save()
-            elif outcome.generated:
-                self.save()
-            return {"moved": outcome.moved, "blocked": outcome.blocked}
-
-    def set_companion_speech(self, text: str, duration: float = 8.0) -> None:
-        with self._lock:
-            self._actor_manager.set_companion_speech(text, duration)
+            actor = self._actor_manager.rename(actor_id, name)
             self._bump_revision(1)
+            self.save()
+            return actor
 
-    def active_companion_speech(self) -> str | None:
-        with self._lock:
-            return self._actor_manager.active_companion_speech()
+    def apply_command(self, actor_id: str, command: Mapping[str, Any]) -> dict[str, Any]:
+        """Apply one generic command to one actor.
 
-    # -------------------------------------------------------------- AI snapshot
-
-    def api_snapshot(self, view_width: int = 21, view_height: int = 11) -> dict[str, Any]:
-        """Return the canonical state consumed by the AI companion tools.
-
-        Building the local view may generate and save missing chunks, so this
-        is not a strictly read-only operation.
+        Supported commands are ``move`` (dx/dy, optional steps) and ``say``
+        (text, optional duration). The command envelope is the same for every
+        actor kind and every controller.
         """
-        for label, value in (("view_width", view_width), ("view_height", view_height)):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError(f"{label} must be an integer")
-        if view_width < 1 or view_height < 1:
-            raise ValueError("view dimensions must be positive")
-        if view_width > 61 or view_height > 31:
-            raise ValueError("view dimensions are too large")
-
+        if not isinstance(command, Mapping):
+            raise ValueError("command must be an object")
+        action = command.get("action")
+        if not isinstance(action, str) or action == "":
+            raise ValueError("command.action must be a non-empty string")
         with self._lock:
-            companion = self._actor_manager.companion
-            human_actor = self._actor_manager.human
-            if companion is not None:
-                center_x, center_y = companion.x, companion.y
-            else:
-                center_x, center_y = human_actor.x, human_actor.y
-            x0 = center_x - view_width // 2
-            y0 = center_y - view_height // 2
-            tiles = [
-                [self.tile_code(x0 + col, y0 + row) for col in range(view_width)]
-                for row in range(view_height)
-            ]
-            walkable = [
-                [is_walkable(code) for code in row]
-                for row in tiles
-            ]
+            if action == "move":
+                allowed = {"action", "dx", "dy", "steps"}
+                unknown = set(command) - allowed
+                if unknown:
+                    raise ValueError(f"unknown move fields: {', '.join(sorted(unknown))}")
+                outcome = self._actor_manager.move(
+                    actor_id,
+                    command.get("dx"),
+                    command.get("dy"),
+                    command.get("steps", 1),
+                )
+                if outcome.generated:
+                    self._bump_revision(outcome.generated)
+                if outcome.moved:
+                    self._bump_revision(1)
+                if outcome.moved or outcome.generated:
+                    self.save()
+                return {
+                    "actorId": outcome.actor.actor_id,
+                    "action": "move",
+                    "result": {
+                        "moved": outcome.moved,
+                        "blockedBy": outcome.blocked.to_dict() if outcome.blocked is not None else None,
+                        "generated": outcome.generated,
+                    },
+                    "revision": self.revision,
+                    "actor": self._actor_payload(outcome.actor),
+                }
+            if action == "say":
+                allowed = {"action", "text", "duration"}
+                unknown = set(command) - allowed
+                if unknown:
+                    raise ValueError(f"unknown say fields: {', '.join(sorted(unknown))}")
+                text = self._actor_manager.set_speech(
+                    actor_id,
+                    command.get("text"),
+                    command.get("duration", 8.0),
+                )
+                self._bump_revision(1)
+                return {
+                    "actorId": actor_id,
+                    "action": "say",
+                    "text": text,
+                    "revision": self.revision,
+                }
+            raise ValueError(f"unknown actor command action {action!r}")
 
-            human = human_actor.to_dict()
-            human["chunkX"] = human_actor.x // CHUNK_SIZE
-            human["chunkY"] = human_actor.y // CHUNK_SIZE
-            companion_payload = None
-            human_offset = None
-            if companion is not None:
-                companion_payload = companion.to_dict()
-                companion_payload["chunkX"] = companion.x // CHUNK_SIZE
-                companion_payload["chunkY"] = companion.y // CHUNK_SIZE
-                human_offset = {"dx": human_actor.x - companion.x, "dy": human_actor.y - companion.y}
+    # -------------------------------------------------------------- snapshots
+
+    def _actor_payload(self, actor: Actor) -> dict[str, Any]:
+        payload = actor.to_dict()
+        payload["chunkX"] = actor.x // CHUNK_SIZE
+        payload["chunkY"] = actor.y // CHUNK_SIZE
+        payload["speech"] = self._actor_manager.active_speech(actor.actor_id)
+        return payload
+
+    def _actors_payload(self) -> list[dict[str, Any]]:
+        return [self._actor_payload(actor) for actor in self._actor_manager.actors]
+
+    def _rect_tiles(self, x0: int, y0: int, width: int, height: int) -> tuple[list[list[int]], list[list[bool]]]:
+        tiles = [
+            [self._chunk_manager.tile_code(x0 + col, y0 + row) for col in range(width)]
+            for row in range(height)
+        ]
+        walkable = [[is_walkable(code) for code in row] for row in tiles]
+        return tiles, walkable
+
+    def world_snapshot(self) -> dict[str, Any]:
+        with self._lock:
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
-                "human": human,
-                "companion": companion_payload,
-                "humanOffset": human_offset,
+                "actors": self._actors_payload(),
+            }
+
+    def view_snapshot(
+        self,
+        center_actor_id: str,
+        view_width: int = 21,
+        view_height: int = 11,
+    ) -> dict[str, Any]:
+        """Return a full viewport centered on one actor."""
+        for label, value in (("view_width", view_width), ("view_height", view_height)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{label} must be an integer")
+        if view_width < 1 or view_height < 1:
+            raise ValueError("view dimensions must be positive")
+        if view_width > CLIENT_VIEW_MAX_WIDTH or view_height > CLIENT_VIEW_MAX_HEIGHT:
+            raise ValueError("view dimensions are too large")
+
+        with self._lock:
+            center = self.require_actor(center_actor_id)
+            x0 = center.x - view_width // 2
+            y0 = center.y - view_height // 2
+            generated = self.ensure_rect(x0, y0, view_width, view_height)
+            tiles, walkable = self._rect_tiles(x0, y0, view_width, view_height)
+            return {
+                "worldId": self.world_id,
+                "worldName": self.name,
+                "seed": self.seed,
+                "revision": self.revision,
+                "generatedChunks": self._chunk_manager.count,
+                "lastViewGenerated": generated,
+                "selfActorId": center.actor_id,
+                "self": self._actor_payload(center),
+                "actors": self._actors_payload(),
                 "view": {
                     "x0": x0,
                     "y0": y0,
@@ -532,15 +501,20 @@ class World:
                     "tiles": tiles,
                     "walkable": walkable,
                 },
+                "savePath": str(self.save_path),
+                "updatedAt": self.updated_at,
             }
 
-    def observation_snapshot(self, radius: int = 2) -> dict[str, Any]:
-        """Return the compact observation used by API v2 watchers.
+    def observation_snapshot(
+        self,
+        center_actor_id: str,
+        radius: int = 2,
+    ) -> dict[str, Any]:
+        """Return the compact observation around one actor.
 
-        Unlike :meth:`api_snapshot`, this omits the full viewport and includes
-        only the tiles inside ``radius`` around the companion. The area is
-        ``None`` until a companion has joined. Reading it can still generate
-        and save nearby chunks.
+        The world metadata and full actor list are still returned, so a
+        controller can detect a world switch even if its actor ID no longer
+        exists in the new world.
         """
         if isinstance(radius, bool) or not isinstance(radius, int):
             raise ValueError("radius must be an integer")
@@ -548,38 +522,14 @@ class World:
             raise ValueError("radius must be between 1 and 8")
 
         with self._lock:
-            human_actor = self._actor_manager.human
-            companion = self._actor_manager.companion
-            human_payload = {
-                "x": human_actor.x,
-                "y": human_actor.y,
-                "steps": human_actor.steps,
-            }
-            companion_payload = None
-            human_offset = None
+            center = self.actor(center_actor_id)
             area = None
-            if companion is not None:
-                companion_payload = {
-                    "name": companion.name,
-                    "x": companion.x,
-                    "y": companion.y,
-                    "steps": companion.steps,
-                }
-                human_offset = {
-                    "dx": human_actor.x - companion.x,
-                    "dy": human_actor.y - companion.y,
-                }
+            if center is not None:
                 width = radius * 2 + 1
-                x0 = companion.x - radius
-                y0 = companion.y - radius
-                tiles = [
-                    [self.tile_code(x0 + col, y0 + row) for col in range(width)]
-                    for row in range(width)
-                ]
-                walkable = [
-                    [is_walkable(code) for code in row]
-                    for row in tiles
-                ]
+                x0 = center.x - radius
+                y0 = center.y - radius
+                self.ensure_rect(x0, y0, width, width)
+                tiles, walkable = self._rect_tiles(x0, y0, width, width)
                 area = {
                     "x0": x0,
                     "y0": y0,
@@ -594,85 +544,11 @@ class World:
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
-                "human": human_payload,
-                "companion": companion_payload,
-                "humanOffset": human_offset,
+                "selfActorId": center.actor_id if center is not None else None,
+                "self": self._actor_payload(center) if center is not None else None,
+                "actors": self._actors_payload(),
                 "radius": radius,
                 "area": area,
-            }
-
-    # -------------------------------------------------------------- desktop client
-
-    def client_snapshot(
-        self,
-        view_width: int = 33,
-        view_height: int = 20,
-    ) -> dict[str, Any]:
-        """Return the human-centered state rendered by the desktop client.
-
-        The client must fetch the full viewport plus the speech bubble, because
-        it does not own the World and may connect over a process boundary. The
-        response still carries the same revision counter used by the AI API.
-        """
-        for label, value in (("view_width", view_width), ("view_height", view_height)):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError(f"{label} must be an integer")
-        if view_width < 1 or view_height < 1:
-            raise ValueError("view dimensions must be positive")
-        if view_width > CLIENT_VIEW_MAX_WIDTH or view_height > CLIENT_VIEW_MAX_HEIGHT:
-            raise ValueError("view dimensions are too large")
-
-        with self._lock:
-            generated = self.ensure_view(view_width, view_height)
-            human_actor = self._actor_manager.human
-            companion = self._actor_manager.companion
-            x0 = human_actor.x - view_width // 2
-            y0 = human_actor.y - view_height // 2
-            tiles = [
-                [self.tile_code(x0 + col, y0 + row) for col in range(view_width)]
-                for row in range(view_height)
-            ]
-            human = human_actor.to_dict()
-            human["chunkX"] = human_actor.x // CHUNK_SIZE
-            human["chunkY"] = human_actor.y // CHUNK_SIZE
-            companion_payload = None
-            human_offset = None
-            speech = None
-            if companion is not None:
-                companion_payload = companion.to_dict()
-                companion_payload["chunkX"] = companion.x // CHUNK_SIZE
-                companion_payload["chunkY"] = companion.y // CHUNK_SIZE
-                human_offset = {
-                    "dx": human_actor.x - companion.x,
-                    "dy": human_actor.y - companion.y,
-                }
-                speech = self._actor_manager.active_companion_speech()
-            walkable = [
-                [is_walkable(code) for code in row]
-                for row in tiles
-            ]
-            return {
-                "worldId": self.world_id,
-                "name": self.name,
-                "worldName": self.name,
-                "seed": self.seed,
-                "revision": self.revision,
-                "generatedChunks": self._chunk_manager.count,
-                "lastViewGenerated": generated,
-                "human": human,
-                "companion": companion_payload,
-                "humanOffset": human_offset,
-                "speech": speech,
-                "view": {
-                    "x0": x0,
-                    "y0": y0,
-                    "width": view_width,
-                    "height": view_height,
-                    "tiles": tiles,
-                    "walkable": walkable,
-                },
-                "savePath": str(self.save_path),
-                "updatedAt": self.updated_at,
             }
 
     # -------------------------------------------------------------- persistence
@@ -680,17 +556,14 @@ class World:
     def save(self) -> None:
         with self._lock:
             self.updated_at = _utc_now()
-            human = self._actor_manager.human
-            companion = self._actor_manager.companion
             payload = {
                 "format": SAVE_FORMAT,
                 "worldId": self.world_id,
-                "name": self.name,
+                "worldName": self.name,
                 "generator": GENERATOR_ID,
                 "seed": self.seed,
                 "chunkSize": CHUNK_SIZE,
-                "player": human.to_dict(),
-                "companion": companion.to_dict() if companion is not None else None,
+                "actors": [actor.to_dict() for actor in self._actor_manager.actors],
                 "chunks": self._chunk_manager.save_payload(),
                 "createdAt": self.created_at,
                 "updatedAt": self.updated_at,
@@ -706,8 +579,6 @@ class World:
                     pass
                 raise SaveError(f"无法写入存档 {self.save_path}: {error}") from error
 
-            # Windows antivirus/indexers can hold the destination briefly. Retry
-            # replacement instead of treating that sharing violation as fatal.
             last_error: OSError | None = None
             for attempt in range(_SAVE_REPLACE_ATTEMPTS):
                 try:
@@ -722,8 +593,6 @@ class World:
                     last_error = error
                     break
 
-            # Keep the completed temporary payload for recovery if replacement
-            # still fails, rather than deleting the only newer copy of the world.
             raise SaveError(
                 f"无法替换存档 {self.save_path}: {last_error}；"
                 f"最新数据暂时保留在 {temp_path}"

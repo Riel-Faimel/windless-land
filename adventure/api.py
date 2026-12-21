@@ -1,4 +1,4 @@
-"""Loopback HTTP API exposed by the Adventure server for AI tools and clients."""
+"""Loopback HTTP API for actors, controllers and world views."""
 
 from __future__ import annotations
 
@@ -13,8 +13,15 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from .actors import Actor, normalize_actor_id
+from .controllers import (
+    Controller,
+    ControllerError,
+    ControllerManager,
+    DEFAULT_CONTROLLER_TTL_SECONDS,
+)
 from .paths import default_session_file
 from .world import (
     CLIENT_VIEW_MAX_HEIGHT,
@@ -25,30 +32,21 @@ from .world import (
 )
 
 APP_NAME = "yam-adventure"
-# The AI-facing protocol stays at v2. Desktop-client routes are additive and
-# advertised as capabilities, so the companion plugin keeps working unchanged.
-API_VERSION = 2
-CLIENT_PROTOCOL_VERSION = 1
+API_VERSION = 3
 API_CAPABILITIES = (
     "world.identity",
     "observe.compact",
     "observe.long-poll",
-    "client.view",
-    "client.move",
+    "actor.view",
+    "actor.commands",
+    "controllers",
     "control.shutdown",
 )
 DEFAULT_SESSION_FILE = default_session_file()
 DEFAULT_VIEW_WIDTH = 21
 DEFAULT_VIEW_HEIGHT = 11
-DEFAULT_CLIENT_VIEW_WIDTH = 33
-DEFAULT_CLIENT_VIEW_HEIGHT = 20
-DEFAULT_SPEECH_SECONDS = 8.0
-MAX_BODY_BYTES = 16 * 1024
 OBSERVE_MAX_WAIT_MS = 10_000
-# Optional AI-tool guard: callers that already control a companion send the
-# world they are bound to. A session serving another world rejects the request
-# before it mutates or exposes that world. Desktop clients and the watcher do
-# not send this header.
+MAX_BODY_BYTES = 16 * 1024
 WORLD_HEADER = "X-Adventure-World"
 
 
@@ -65,8 +63,6 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     sys_version = ""
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
-        # Keep the game console quiet; failures are returned over HTTP and
-        # unexpected exceptions are printed by the handler itself.
         return
 
     # -------------------------------------------------------------- responses
@@ -87,48 +83,8 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             "error": {"code": code, "message": message},
         })
 
-    def _require_auth(self) -> bool:
-        expected = f"Bearer {self.server.token}"
-        provided = self.headers.get("Authorization", "")
-        if not isinstance(provided, str) or not hmac.compare_digest(provided, expected):
-            if self.command == "POST":
-                self._discard_body()
-            self._send_error_json(401, "UNAUTHORIZED", "Missing or invalid session token.")
-            return False
-        return True
-
-    def _require_world(self) -> bool:
-        expected = self.headers.get(WORLD_HEADER)
-        if expected is None:
-            return True
-        world = self.server.world
-        if expected == world.world_id:
-            return True
-        if self.command == "POST":
-            self._discard_body()
-        message = (
-            f"This server is running world {world.name!r} ({world.world_id}), "
-            f"but the request is bound to world {expected!r}. "
-            "Call adventure_join to bind the currently running world."
-        )
-        self._send_json(409, {
-            "ok": False,
-            "error": {
-                "code": "WORLD_MISMATCH",
-                "message": message,
-                "currentWorldId": world.world_id,
-                "currentWorldName": world.name,
-            },
-        })
-        return False
-
     def _discard_body(self) -> None:
-        """Consume a request body before replying so closing the socket is clean.
-
-        The server uses HTTP/1.0-style connection-per-request handling. Closing
-        a connection with unread request bytes can turn the close into a TCP
-        reset on Windows, making the client lose the response.
-        """
+        """Consume a request body before replying so closing is clean."""
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
             return
@@ -168,39 +124,131 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             raise _HttpError(400, "INVALID_BODY", "Request body must be a JSON object.")
         return payload
 
-    # -------------------------------------------------------------- routes
+    # -------------------------------------------------------------- authorization
+
+    def _bearer_token(self) -> str:
+        provided = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if isinstance(provided, str) and provided.startswith(prefix):
+            return provided[len(prefix):]
+        return ""
+
+    def _authorize(
+        self,
+        *,
+        allow_host: bool,
+        allow_controller: bool,
+    ) -> tuple[str, Controller | None] | None:
+        token = self._bearer_token()
+        if not token:
+            self._reject(401, "UNAUTHORIZED", "Missing session or controller token.")
+            return None
+        if allow_host and hmac.compare_digest(token, self.server.token):
+            return ("host", None)
+        controller = self.server.controllers.resolve(token)
+        if controller is not None:
+            if allow_controller:
+                return ("controller", controller)
+            self._reject(403, "FORBIDDEN", "This route requires the host session token.")
+            return None
+        if hmac.compare_digest(token, self.server.token):
+            self._reject(403, "FORBIDDEN", "This route requires a controller token.")
+            return None
+        self._reject(401, "UNAUTHORIZED", "Missing or invalid token.")
+        return None
+
+    def _reject(self, status: int, code: str, message: str) -> None:
+        if self.command == "POST":
+            self._discard_body()
+        self._send_error_json(status, code, message)
+
+    def _require_world(self) -> bool:
+        expected = self.headers.get(WORLD_HEADER)
+        if expected is None:
+            return True
+        world = self.server.world
+        if expected == world.world_id:
+            return True
+        if self.command == "POST":
+            self._discard_body()
+        message = (
+            f"This server is running world {world.name!r} ({world.world_id}), "
+            f"but the request is bound to world {expected!r}. "
+            "Call adventure_join to bind the currently running world."
+        )
+        self._send_json(409, {
+            "ok": False,
+            "error": {
+                "code": "WORLD_MISMATCH",
+                "message": message,
+                "currentWorldId": world.world_id,
+                "currentWorldName": world.name,
+            },
+        })
+        return False
+
+    # -------------------------------------------------------------- routing
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib API name
-        if not self._require_auth():
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        if parsed.path == "/api/world":
+            principal = self._authorize(allow_host=True, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            self._dispatch(self._world)
             return
-        if not self._require_world():
+        if parsed.path == "/api/world/view":
+            principal = self._authorize(allow_host=True, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            self._dispatch(lambda: self._view(query, principal))
             return
-        path = urlparse(self.path).path
-        if path == "/api/state":
-            self._dispatch(self._state)
+        if parsed.path == "/api/world/observe":
+            principal = self._authorize(allow_host=True, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            self._dispatch(lambda: self._observe(query, principal))
             return
-        if path == "/api/observe":
-            self._dispatch(self._observe)
-            return
-        if path == "/api/client/state":
-            self._dispatch(self._client_state)
+        principal = self._authorize(allow_host=True, allow_controller=True)
+        if principal is None or not self._require_world():
             return
         self._send_error_json(404, "NOT_FOUND", "Unknown API path.")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib API name
-        if not self._require_auth():
-            return
-        if not self._require_world():
-            return
         path = urlparse(self.path).path
+        command_actor_id = _command_actor_id(path)
+        if path == "/api/controllers":
+            principal = self._authorize(allow_host=True, allow_controller=False)
+            if principal is None or not self._require_world():
+                return
+            self._dispatch(self._claim_controller)
+            return
+        if path == "/api/controllers/release":
+            principal = self._authorize(allow_host=False, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            self._dispatch(lambda: self._release_controller(principal))
+            return
         if path == "/api/shutdown":
+            principal = self._authorize(allow_host=True, allow_controller=False)
+            if principal is None or not self._require_world():
+                return
             self._dispatch(self._shutdown)
             return
-        if path not in ("/api/join", "/api/move", "/api/say", "/api/client/move"):
-            self._discard_body()
-            self._send_error_json(404, "NOT_FOUND", "Unknown API path.")
+        if command_actor_id is not None:
+            principal = self._authorize(allow_host=False, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            if principal[1] is None or principal[1].actor_id != command_actor_id:
+                self._reject(403, "FORBIDDEN", "A controller may command only its own actor.")
+                return
+            self._dispatch(lambda: self._command(command_actor_id))
             return
-        self._dispatch(lambda: self._post_action(path))
+        principal = self._authorize(allow_host=True, allow_controller=True)
+        if principal is None or not self._require_world():
+            return
+        self._reject(404, "NOT_FOUND", "Unknown API path.")
 
     def _dispatch(self, action: Any) -> None:
         try:
@@ -210,6 +258,8 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         except ConnectionResetError:
             return
         except _HttpError as error:
+            self._send_error_json(error.status, error.code, error.message)
+        except ControllerError as error:
             self._send_error_json(error.status, error.code, error.message)
         except ValueError as error:
             self._send_error_json(400, "INVALID_REQUEST", str(error))
@@ -221,36 +271,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._send_error_json(500, "INTERNAL_ERROR", "The game API could not complete the request.")
 
-    def _state(self) -> None:
-        state = self.server.world.api_snapshot(DEFAULT_VIEW_WIDTH, DEFAULT_VIEW_HEIGHT)
-        self._send_json(200, {"ok": True, "state": state})
-
-    def _client_state(self) -> None:
-        query = parse_qs(urlparse(self.path).query)
-        width = self._query_integer(
-            query,
-            "width",
-            DEFAULT_CLIENT_VIEW_WIDTH,
-            1,
-            CLIENT_VIEW_MAX_WIDTH,
-        )
-        height = self._query_integer(
-            query,
-            "height",
-            DEFAULT_CLIENT_VIEW_HEIGHT,
-            1,
-            CLIENT_VIEW_MAX_HEIGHT,
-        )
-        state = self.server.world.client_snapshot(width, height)
-        self._send_json(200, {"ok": True, "state": state})
-
-    def _shutdown(self) -> None:
-        self._read_json_body()
-        callback = self.server.shutdown_callback
-        if callback is None:
-            raise _HttpError(404, "NOT_FOUND", "This server does not allow remote shutdown.")
-        self._send_json(200, {"ok": True, "shuttingDown": True})
-        callback()
+    # -------------------------------------------------------------- helpers
 
     def _query_integer(
         self,
@@ -274,9 +295,50 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             raise _HttpError(400, "INVALID_QUERY", f"{name} must be {range_text}.")
         return value
 
-    def _observe(self) -> None:
-        """Return a compact observation; optional query fields long-poll it."""
-        query = parse_qs(urlparse(self.path).query)
+    def _query_actor_id(self, query: dict[str, list[str]]) -> str:
+        values = query.get("center")
+        if not values or len(values) != 1:
+            raise _HttpError(400, "INVALID_QUERY", "center must be provided exactly once.")
+        try:
+            return normalize_actor_id(values[0])
+        except ValueError as error:
+            raise _HttpError(400, "INVALID_QUERY", str(error)) from error
+
+    @staticmethod
+    def _principal_actor(principal: tuple[str, Controller | None]) -> Controller | None:
+        return principal[1] if principal[0] == "controller" else None
+
+    # -------------------------------------------------------------- read routes
+
+    def _world(self) -> None:
+        self._send_json(200, {"ok": True, "world": self.server.world.world_snapshot()})
+
+    def _view(
+        self,
+        query: dict[str, list[str]],
+        principal: tuple[str, Controller | None],
+    ) -> None:
+        center_id = self._query_actor_id(query)
+        controller = self._principal_actor(principal)
+        if controller is not None and controller.actor_id != center_id:
+            raise _HttpError(403, "FORBIDDEN", "A controller may view only its own actor.")
+        width = self._query_integer(query, "width", DEFAULT_VIEW_WIDTH, 1, CLIENT_VIEW_MAX_WIDTH)
+        height = self._query_integer(query, "height", DEFAULT_VIEW_HEIGHT, 1, CLIENT_VIEW_MAX_HEIGHT)
+        world = self.server.world
+        if world.actor(center_id) is None:
+            raise _HttpError(404, "ACTOR_NOT_FOUND", f"Unknown actor {center_id!r}.")
+        state = world.view_snapshot(center_id, width, height)
+        self._send_json(200, {"ok": True, "state": state})
+
+    def _observe(
+        self,
+        query: dict[str, list[str]],
+        principal: tuple[str, Controller | None],
+    ) -> None:
+        center_id = self._query_actor_id(query)
+        controller = self._principal_actor(principal)
+        if controller is not None and controller.actor_id != center_id:
+            raise _HttpError(403, "FORBIDDEN", "A controller may observe only its own actor.")
         radius = self._query_integer(query, "radius", 2, 1, 8)
         wait_ms = self._query_integer(query, "waitMs", 0, 0, OBSERVE_MAX_WAIT_MS)
         since_values = query.get("since")
@@ -290,11 +352,10 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
                 raise _HttpError(400, "INVALID_QUERY", "since must be an integer.") from error
             if since < 0:
                 raise _HttpError(400, "INVALID_QUERY", "since must not be negative.")
-
         if since is not None and wait_ms > 0:
             self.server.world.wait_for_revision_change(since, wait_ms / 1000.0)
         world = self.server.world
-        observation = world.observation_snapshot(radius)
+        observation = world.observation_snapshot(center_id, radius)
         changed = since is None or observation["revision"] != since
         self._send_json(200, {
             "ok": True,
@@ -302,70 +363,92 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             "observation": observation,
         })
 
-    def _client_view_size(self, body: dict[str, Any]) -> tuple[int, int]:
-        width = body.get("width", DEFAULT_CLIENT_VIEW_WIDTH)
-        height = body.get("height", DEFAULT_CLIENT_VIEW_HEIGHT)
-        for label, value, maximum in (
-            ("width", width, CLIENT_VIEW_MAX_WIDTH),
-            ("height", height, CLIENT_VIEW_MAX_HEIGHT),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise _HttpError(400, "INVALID_REQUEST", f"{label} must be an integer.")
-            if value < 1 or value > maximum:
-                raise _HttpError(400, "INVALID_REQUEST", f"{label} must be between 1 and {maximum}.")
-        return width, height
+    # -------------------------------------------------------------- command routes
 
-    def _post_action(self, path: str) -> None:
+    def _claim_controller(self) -> None:
         body = self._read_json_body()
-        world: World = self.server.world
-        if path == "/api/client/move":
-            width, height = self._client_view_size(body)
-            outcome = world.move_player_result(body.get("dx"), body.get("dy"), view=(width, height))
-            state = world.client_snapshot(width, height)
-            if outcome.generated > state["lastViewGenerated"]:
-                state["lastViewGenerated"] = outcome.generated
-            self._send_json(200, {
-                "ok": True,
-                "moved": outcome.moved,
-                "blocked": outcome.blocked,
-                "generated": outcome.generated,
-                "state": state,
-            })
-            return
-        if path == "/api/join":
-            name = body.get("name")
-            if name is not None and not isinstance(name, str):
-                raise _HttpError(400, "INVALID_REQUEST", "name must be a string.")
-            companion, created = world.join_companion(name)
-            state = world.api_snapshot(DEFAULT_VIEW_WIDTH, DEFAULT_VIEW_HEIGHT)
-            self._send_json(200, {
-                "ok": True,
-                "created": created,
-                "companion": {
-                    "name": companion.name,
-                    "x": companion.x,
-                    "y": companion.y,
-                    "steps": companion.steps,
-                },
-                "state": state,
-            })
-            return
-        if path == "/api/move":
-            dx = body.get("dx")
-            dy = body.get("dy")
-            steps = body.get("steps", 1)
-            result = world.move_companion(dx, dy, steps)
-            state = world.api_snapshot(DEFAULT_VIEW_WIDTH, DEFAULT_VIEW_HEIGHT)
-            self._send_json(200, {"ok": True, "result": result, "state": state})
-            return
-        if path == "/api/say":
-            text = body.get("text")
-            if not isinstance(text, str):
-                raise _HttpError(400, "INVALID_REQUEST", "text must be a string.")
-            world.set_companion_speech(text, DEFAULT_SPEECH_SECONDS)
-            self._send_json(200, {"ok": True, "text": text.strip()})
-            return
-        raise _HttpError(404, "NOT_FOUND", "Unknown API path.")
+        allowed = {"kind", "name", "actorId", "reuse", "spawnNearActorId", "rename", "force"}
+        unknown = set(body) - allowed
+        if unknown:
+            raise _HttpError(400, "INVALID_REQUEST", f"Unknown controller fields: {', '.join(sorted(unknown))}")
+        kind = body.get("kind")
+        if not isinstance(kind, str):
+            raise _HttpError(400, "INVALID_REQUEST", "kind must be a string.")
+        name = body.get("name")
+        if name is not None and not isinstance(name, str):
+            raise _HttpError(400, "INVALID_REQUEST", "name must be a string.")
+        actor_id = body.get("actorId")
+        if actor_id is not None and not isinstance(actor_id, str):
+            raise _HttpError(400, "INVALID_REQUEST", "actorId must be a string.")
+        reuse = body.get("reuse", False)
+        spawn_near = body.get("spawnNearActorId")
+        rename = body.get("rename", False)
+        force = body.get("force", False)
+        for label, value in (
+            ("reuse", reuse),
+            ("rename", rename),
+            ("force", force),
+        ):
+            if not isinstance(value, bool):
+                raise _HttpError(400, "INVALID_REQUEST", f"{label} must be a boolean.")
+        if spawn_near is not None and not isinstance(spawn_near, str):
+            raise _HttpError(400, "INVALID_REQUEST", "spawnNearActorId must be a string.")
+        outcome = self.server.controllers.claim(
+            kind,
+            name=name,
+            actor_id=actor_id,
+            reuse=reuse,
+            spawn_near_actor_id=spawn_near,
+            rename=rename,
+            force=force,
+        )
+        world = self.server.world
+        self._send_json(200, {
+            "ok": True,
+            "controllerId": outcome.controller.controller_id,
+            "token": outcome.controller.token,
+            "actor": outcome.actor.to_dict(),
+            "created": outcome.created,
+            "reclaimed": outcome.reclaimed,
+            "worldId": world.world_id,
+            "worldName": world.name,
+            "revision": world.revision,
+        })
+
+    def _release_controller(self, principal: tuple[str, Controller | None]) -> None:
+        self._read_json_body()
+        controller = self._principal_actor(principal)
+        if controller is None:
+            raise _HttpError(403, "FORBIDDEN", "A controller token is required.")
+        self.server.controllers.release(controller.token)
+        self._send_json(200, {"ok": True, "released": True})
+
+    def _command(self, actor_id: str) -> None:
+        body = self._read_json_body()
+        result = self.server.world.apply_command(actor_id, body)
+        self._send_json(200, {"ok": True, **result})
+
+    def _shutdown(self) -> None:
+        self._read_json_body()
+        callback = self.server.shutdown_callback
+        if callback is None:
+            raise _HttpError(404, "NOT_FOUND", "This server does not allow remote shutdown.")
+        self._send_json(200, {"ok": True, "shuttingDown": True})
+        callback()
+
+
+def _command_actor_id(path: str) -> str | None:
+    prefix = "/api/actors/"
+    suffix = "/commands"
+    if not path.startswith(prefix) or not path.endswith(suffix):
+        return None
+    segment = path[len(prefix):-len(suffix)]
+    if segment == "" or "/" in segment:
+        return None
+    try:
+        return normalize_actor_id(unquote(segment))
+    except ValueError:
+        return None
 
 
 class _AdventureHTTPServer(ThreadingHTTPServer):
@@ -378,10 +461,12 @@ class _AdventureHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         world_provider: Callable[[], World],
         token: str,
+        controllers: ControllerManager,
         shutdown_callback: Callable[[], None] | None = None,
     ) -> None:
         self._world_provider = world_provider
         self.token = token
+        self.controllers = controllers
         self.shutdown_callback = shutdown_callback
         super().__init__(server_address, _AdventureRequestHandler)
 
@@ -391,12 +476,12 @@ class _AdventureHTTPServer(ThreadingHTTPServer):
 
 
 class GameApiServer:
-    """A loopback API guarded by a session token.
+    """Loopback HTTP API for the current world and its controllers.
 
-    The world may be a live provider (used by tests and embedders). The desktop
-    client connects over the client routes, while the companion plugin keeps
-    using the AI routes. A host process can pass ``shutdown_callback`` to let
-    its manager request a clean stop.
+    The session file's ``token`` is the host credential used by the manager,
+    local client startup and the plugin's read-only watcher. Actor-scoped
+    clients and agents claim controllers through ``POST /api/controllers`` and
+    use the returned controller token for reads and commands.
     """
 
     def __init__(
@@ -407,6 +492,7 @@ class GameApiServer:
         host: str = "127.0.0.1",
         port: int = 0,
         shutdown_callback: Callable[[], None] | None = None,
+        controller_ttl_seconds: float = DEFAULT_CONTROLLER_TTL_SECONDS,
     ) -> None:
         self._world_source = world
         self.session_file = Path(session_file)
@@ -414,6 +500,10 @@ class GameApiServer:
         self.requested_port = port
         self.shutdown_callback = shutdown_callback
         self.token = secrets.token_urlsafe(32)
+        self.controllers = ControllerManager(
+            lambda: self.world,
+            ttl_seconds=controller_ttl_seconds,
+        )
         self._server: _AdventureHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int | None = None
@@ -433,6 +523,7 @@ class GameApiServer:
             (self.host, self.requested_port),
             lambda: self.world,
             self.token,
+            self.controllers,
             self.shutdown_callback,
         )
         self._server = server
@@ -468,7 +559,6 @@ class GameApiServer:
         payload = {
             "app": APP_NAME,
             "apiVersion": API_VERSION,
-            "clientApiVersion": CLIENT_PROTOCOL_VERSION,
             "capabilities": list(API_CAPABILITIES),
             "host": self.host,
             "port": self.port,
@@ -477,8 +567,9 @@ class GameApiServer:
             "startedAt": self.started_at,
             "savePath": str(self.world.save_path),
             "worldId": self.world.world_id,
-            "name": self.world.name,
+            "worldName": self.world.name,
             "seed": self.world.seed,
+            "controllerTtlSeconds": self.controllers.ttl_seconds,
         }
         temp_path = self.session_file.with_name(self.session_file.name + f".{os.getpid()}.tmp")
         try:

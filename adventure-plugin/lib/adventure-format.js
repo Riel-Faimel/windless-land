@@ -1,6 +1,6 @@
 /**
  * Presentation helpers for the Adventure AI tools. These functions take only
- * the canonical state returned by an AdventureService adapter.
+ * the canonical actor view returned by an AdventureService adapter.
  */
 
 export function signed(value) {
@@ -33,6 +33,10 @@ export function relativePhrase(dx, dy) {
   return parts.join(' and ')
 }
 
+function actorKind(actor) {
+  return typeof actor?.kind === 'string' ? actor.kind : 'actor'
+}
+
 function mapRows(state) {
   const view = state.view
   if (!view || !Array.isArray(view.walkable)) return []
@@ -44,8 +48,12 @@ function mapRows(state) {
     if (row < 0 || row >= rows.length || col < 0 || col >= rows[row].length) return
     rows[row][col] = glyph
   }
-  place(state.human, 'H')
-  place(state.companion, 'A')
+  for (const actor of Array.isArray(state.actors) ? state.actors : []) {
+    if (!actor) continue
+    if (actor.actorId === state.selfActorId) place(actor, 'A')
+    else if (actorKind(actor) === 'human') place(actor, 'H')
+    else place(actor, 'C')
+  }
   return rows.map((row) => row.join(''))
 }
 
@@ -57,44 +65,69 @@ function isInView(actor, view) {
     && actor.y < view.y0 + view.height
 }
 
+function describeOthers(state, limit = 12) {
+  const self = state.self
+  const others = (Array.isArray(state.actors) ? state.actors : [])
+    .filter((actor) => actor && actor.actorId !== self?.actorId)
+    .map((actor) => ({
+      actor,
+      distance: self
+        ? Math.max(Math.abs(actor.x - self.x), Math.abs(actor.y - self.y))
+        : Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => a.distance - b.distance)
+  if (others.length === 0) return ['No other actors are in this world.']
+  const lines = ['Other actors:']
+  for (const { actor, distance } of others.slice(0, limit)) {
+    const relative = self ? relativePhrase(actor.x - self.x, actor.y - self.y) : `(${actor.x}, ${actor.y})`
+    const outside = !isInView(actor, state.view) ? '; outside this local view' : ''
+    lines.push(
+      `- ${actor.name} (${actorKind(actor)}, id ${actor.actorId}) at (${actor.x}, ${actor.y}), ${relative}`
+      + `${self ? ` (dx=${signed(actor.x - self.x)}, dy=${signed(actor.y - self.y)})` : ''}`
+      + `${distance === Number.MAX_SAFE_INTEGER ? '' : `, distance ${distance}`}${outside}.`,
+    )
+  }
+  if (others.length > limit) lines.push(`- ... and ${others.length - limit} more actors.`)
+  return lines
+}
+
 export function formatState(state) {
   const lines = []
-  const hasCompanion = Boolean(state.companion)
   const chunks = Number.isInteger(state.generatedChunks) ? state.generatedChunks : 0
   const revision = Number.isInteger(state.revision) ? state.revision : 0
   const worldName = state.worldName || state.seed || 'unknown'
   const worldId = state.worldId || 'unknown'
   lines.push(`Adventure world "${worldName}" [worldId ${worldId}] · seed "${state.seed}" · revision ${revision} · ${chunks} chunk${chunks === 1 ? '' : 's'} generated`)
 
-  const human = state.human
-  if (hasCompanion) {
-    const companion = state.companion
-    const dx = human.x - companion.x
-    const dy = human.y - companion.y
-    const outside = isInView(human, state.view) ? '' : '; outside this local view'
-    lines.push(`You (${companion.name}) are at (${companion.x}, ${companion.y}). The human is at (${human.x}, ${human.y}), ${relativePhrase(dx, dy)} (dx=${signed(dx)}, dy=${signed(dy)})${outside}.`)
+  const self = state.self
+  if (!self) {
+    lines.push('Your bound actor is not present in the running world. Call adventure_join to bind a current actor.')
   } else {
-    lines.push(`You have not joined this game yet. Call adventure_join to appear beside the human at (${human.x}, ${human.y}).`)
+    lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
+    lines.push(...describeOthers(state))
   }
 
   const view = state.view
-  if (view) {
+  if (view && self) {
     lines.push('')
-    lines.push(`Local view (x ${view.x0}..${view.x0 + view.width - 1}, y ${view.y0}..${view.y0 + view.height - 1}; rows increase south; A=you, H=human, .=walkable, #=blocked):`)
+    lines.push(`Local view (x ${view.x0}..${view.x0 + view.width - 1}, y ${view.y0}..${view.y0 + view.height - 1}; rows increase south; A=you, H=other human, C=other AI, .=walkable, #=blocked):`)
     lines.push(...mapRows(state))
   }
   return lines.join('\n')
 }
 
 function blockedReason(blocked) {
-  if (blocked === 'human') return 'the human is in the way'
-  if (blocked === 'terrain') return 'the terrain is blocked'
-  return blocked || 'the path is blocked'
+  if (!blocked) return 'the path is blocked'
+  if (blocked.kind === 'actor') {
+    return `${blocked.name || 'Another actor'} (${blocked.actorId || 'unknown'}) is in the way`
+  }
+  if (blocked.kind === 'terrain') return 'the terrain is blocked'
+  return `${blocked.kind || 'unknown'} is in the way`
 }
 
 export function formatMoveResult(result, dx, dy) {
   const moved = result && Number.isInteger(result.moved) ? result.moved : 0
-  const blocked = result && typeof result.blocked === 'string' ? result.blocked : null
+  const blocked = result ? result.blockedBy || null : null
   const direction = directionName(dx, dy)
   if (moved > 0) {
     let text = `Moved ${moved} tile${moved === 1 ? '' : 's'} ${direction}.`

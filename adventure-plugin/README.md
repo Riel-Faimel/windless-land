@@ -1,143 +1,122 @@
-# 冒险同伴（Adventure companion）
+# 冒险角色控制（Adventure actor controller）
 
-这个 DSH Host 插件让 AI 作为**同伴**加入本地的冒险游戏世界，和人类一起出现在同一张 2D 地图上。AI 可以看到双方位置和局部地图、移动自己的角色、在游戏窗口里冒出对话气泡；插件还会按策略处理同伴周围两格内的事件，并在需要判断时把紧凑事件交给绑定的智能体。
+这个 DSH Host 插件让一个或多个 AI 智能体分别控制自己的 AI **角色**加入本机的冒险游戏世界。世界可以同时包含多个真人和多个 AI 角色；人类客户端和 AI 智能体使用同一套角色命令接口，只是取 controller token 的方式不同。
 
 插件当前提供：
 
-- **按世界绑定的控制者**：绑定保存为 `{agentId, worldId}`。同一世界重启自动续接；切换世界会丢弃旧世界的事件基线/排队事件，旧控制者必须重新 `adventure_join`。
-- 绑定控制者的**角色操作提示词**（通过 DSH 的系统提示词扩展点注入，只对被绑定的智能体生效，并说明世界绑定规则）。
-- **事件分级与固定处理**：由 AI 调用 `adventure_event_policy` 设定规则；规则可让事件唤醒 AI、忽略，或由插件直接执行固定发言/跟随。固定动作只在绑定的世界执行，并带 `X-Adventure-World`。
-- **紧凑事件通知**：事件携带世界名、`worldId`、类型、等级、位置变化和简短说明，不再附带完整的 21×11 地图；完整地图仍由 `adventure_get_state` 按需提供。
-- **API v2 长轮询**：插件用紧凑观察接口等待版本号变化，人类移动后更快得到通知；旧版 API v1 可以退回轮询读取，但缺少 `worldId` 的旧服务端不能建立新绑定。
+- **多智能体绑定**：每个智能体绑定到 `{worldId, actorId}`。同一世界重启后自动 reclaim 自己的角色；切换世界后其他工具会被拒绝，直到 `adventure_join` 加入当前世界。
+- **通用角色操作**：读取状态、移动、说话都通过服务端统一的 actor 命令路由；不再有“AI 专用移动”和“人类专用移动”两套角色规则。
+- **事件分级与固定处理**：按角色 5×5 附近的其他角色和地形变化生成事件；每个绑定有独立事件策略，可执行固定 `say` / `follow` 而不唤醒模型。
+- **紧凑事件通知**：事件带世界名、`worldId`、revision、其他角色的 `actorId`/名称/类型，不附完整地图；地图仍由 `adventure_get_state` 按需提供。
+- **API v3 长轮询**：`/api/world/observe` 返回紧凑观察；watcher 用 host token 读取，用于发现世界切换。
 
 ## 使用
 
-1. 在仓库根目录打开世界管理界面：
+1. 在仓库根目录打开管理界面：
 
    ```powershell
    python -m adventure
    ```
 
-   在列表中选择一个世界并点击“启动世界”。管理界面会先启动独立的服务端，再启动 PySide6 客户端窗口；这时服务端才会写入 `saves/session.json`。
+   选择一个世界并点击“启动世界”。服务端会先生成 `saves/session.json`，再打开第一个客户端；客户端领取世界中第一个空闲的人类角色。
 
-2. 在这个 DSH 会话里让 AI 加入，例如说“加入游戏”或“来我旁边”。
-3. AI 会调用 `adventure_join`，出现在人类旁边。成功加入后，调用它的智能体会被绑定为当前 `worldId` 的控制者与事件接收者；插件同时给这个智能体注入角色操作提示词。
-4. 人类在同伴周围走动时，插件按当前事件策略决定：直接处理、忽略，或者唤醒绑定的 AI。关闭由管理界面启动的客户端后，本地服务端会保存并停止，会话文件会被删除。
-5. 下次从世界列表重新启动**同一个世界**时，`worldId` 不变，绑定和事件基线自动续接，不需要再次 `adventure_join`。如果启动的是**另一个世界**，插件会清掉旧世界的 5×5 基线和排队事件，所有控制工具对旧控制者返回世界不匹配错误，直到它重新 `adventure_join`。
+2. 在这个 DSH 会话里让 AI 加入，例如说“加入游戏”或“来我旁边”。AI 调用 `adventure_join` 后，插件为它创建 AI 角色并绑定。
+3. 如果希望多个 AI 同时在场，让另一个 DSH 智能体也调用 `adventure_join`。每个智能体会得到一个独立 AI 角色；也可以在 `nearActorId` 中指定出生在哪个角色旁边。
+4. 人类玩家可以在管理界面点击“添加玩家”打开更多本机客户端窗口。每个窗口会领取一个人类角色。
+5. 关闭并重新启动同一个世界时，旧绑定和角色 ID 不变，AI 不需要再次 join。如果管理界面启动的是另一个世界，旧绑定会被拒绝；重新调用 `adventure_join` 会在新世界创建 AI 角色。
 
-旧版本只有 `agentId` 的 `binding.json` 会被视为无效，需要做一次新的 `adventure_join`。
-
-游戏本身不要求先打开网页；它由世界管理界面、独立服务端和 PySide6 客户端组成。插件也不会自动启动世界或服务端，需要先在管理界面启动选中的世界。
+绑定文件只接受当前 version 3 的 map 结构；其它版本或结构按无效文件处理，需要重新 `adventure_join`。
 
 ## 工具
 
 | 工具 | 作用 |
 |---|---|
-| `adventure_join` | 以 AI 同伴身份加入当前世界，并把调用它的智能体绑定为 `{agentId, worldId}` 控制者/事件接收者；换世界时再次调用以切换绑定。如果还没有同伴，就生成在人类旁边的空格，新同伴默认叫 `DeepSeek`。已有同伴则复用并保留名字；显式传不同的 `name` 才会改名。 |
-| `adventure_get_state` | 读取当前运行世界的双方位置、方向/距离、世界身份（名称 + `worldId`）和完整局部地图。地图里 `A` 是 AI 同伴，`H` 是人类，`.` 是可走地面，`#` 是不可走地面。如果已绑定旧世界，请求会返回世界不匹配。 |
-| `adventure_move` | 移动同伴。`dx` 为东西方向（`-1` 西、`+1` 东），`dy` 为南北方向（`-1` 北、`+1` 南），`steps` 为重复步数（1–30，默认 1）。遇到地形阻挡或人类所在格会提前停下。必须先绑定当前世界；命令携带绑定的 `worldId`。 |
-| `adventure_say` | 让同伴在游戏窗口里说话，人类会看到一个约 8 秒的对话气泡。最多 160 个字符。必须先绑定当前世界。 |
-| `adventure_event_policy` | 读取或修改事件规则：事件等级、唤醒阈值、固定的发言/跟随动作、冷却时间。要求调用者是当前绑定世界的控制者；旧世界控制者会被拒绝。 |
+| `adventure_join` | 创建或 reclaim 当前世界里的 AI 角色，并绑定当前智能体。同一世界已有自己的角色时复用；换世界创建新角色。可选 `name`、`nearActorId`。 |
+| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离和局部地图。地图里 `A` 是自己的角色，`H` 是其他人类，`C` 是其他 AI，`.` 可走，`#` 阻挡。 |
+| `adventure_move` | 移动自己的角色。`dx`、`dy` 为 -1/0/1，`steps` 为 1–30；遇到地形或任何其他角色提前停下。 |
+| `adventure_say` | 让自己的角色在窗口里显示一条对话气泡。最多 160 个字符。 |
+| `adventure_event_policy` | 读取或修改**当前绑定角色**的事件等级、唤醒阈值、固定 `say`/`follow` 动作和冷却时间。每个角色独立保存。 |
 
-AI 的普通回复仍然只出现在 DSH 对话里；只有显式调用 `adventure_say`（或策略里的固定 `say` 动作）才会在游戏窗口中显示气泡。
+人类和 AI 的移动使用同一套命令语义；区别只在人类只从方向键发出单步四向命令，AI 可以通过 `steps` 尝试多格。所有角色都不能进入其他角色所在格。
+
+## 绑定与 controller
+
+- host token 来自会话文件，只用于读取世界、领取 controller 和停服。
+- 每个 AI 绑定有自己的 controller token。工具、移动和固定动作会在 token 过期或服务端重启后，用 host token 重新认领同一个 `actorId`。
+- 绑定文件是 `adventure-plugin/data/binding.json`：
+
+  ```json
+  {
+    "version": 3,
+    "bindings": {
+      "agent-id": { "worldId": "…", "actorId": "…" }
+    }
+  }
+  ```
+
+- 事件策略库是 `adventure-plugin/data/event-policy.json` 的 version 2，键为 `worldId/actorId`。其它版本按无效文件处理。
+- 绑定的 watcher 只观察绑定的 `worldId` 和 `actorId`。不同世界出现时，清掉旧基线和排队通知；同一世界重启时保留绑定。
+- 同一世界内，一个智能体复用自己原来的 AI 角色；另一个智能体调用 `adventure_join` 会创建另一个 AI 角色，不会接管前一个。
 
 ## 系统提示词
 
-在绑定一个控制者时，插件通过 `ctx.systemPrompt.section()` 注册一个带 `agent.id` 条件的系统提示词段。它只对当前绑定的智能体输出文本，内容包括：
+每个绑定的智能体会通过 `ctx.systemPrompt.section()` 收到独立的提示词段，包含：
 
-- 可用工具和坐标约定（`x` 向东、`y` 向南，5×5 表示切比雪夫距离 ≤ 2）；
-- 当前绑定是`{agentId, worldId}`，换世界需要重新 `adventure_join`，同一`worldId`重启会自动续接；
-- 事件类型、0–3 级、固定动作和世界身份头；
-- 当前有效的事件策略；
-- “自动事件是插件生成的、不是人类消息”“事件是自包含的，不要靠无关对话历史或工作区文件来重建游戏状态”“只在需要时调用 `adventure_get_state`”等行为规则。
+- 当前 `worldId` 和 `actorId`；
+- 可用工具、坐标约定和 `A`/`H`/`C` 地图标记；
+- 当前角色的事件规则；
+- 多角色语义：其他人类和 AI 都是独立 controller，不是自己角色的延伸；
+- “事件是游戏生成，不是用户消息”“事件自包含”“只在需要时调用 `adventure_get_state`”“`adventure_say` 在游戏窗口中对所有其他角色可见”等规则。
 
-这个提示词**不会清除当前智能体已有的对话历史**。如果想让角色控制完全脱离开发对话，建议在一个新的 DSH 会话里让 AI 加入；新会话本身历史很短，插件注入的控制提示词和紧凑事件就足以工作，原开发会话也不会被事件打断。后续也可以再做专用的 companion agent preset。
+提示词不会清空会话历史；如果要让角色控制与开发对话完全分开，可以在新的 DSH 智能体会话里加入。
 
 ## 附近变化事件
 
 ### 类型与默认等级
 
-以 AI 同伴为中心的切比雪夫距离 ≤ 2（5×5 格，包含斜向）：
+以绑定 AI 角色为中心的切比雪夫距离 ≤ 2（5×5 格）：
 
 | 事件类型 | 触发条件 | 默认等级 |
 |---|---|---:|
-| `human_entered` | 人类从 5×5 外进入 | 2（normal） |
-| `human_left` | 人类从 5×5 内离开 | 3（high） |
-| `human_moved` | 人类在 5×5 内移动 | 1（low） |
+| `actor_entered` | 任意其他角色从 5×5 外进入 | 2（normal） |
+| `actor_left` | 任意其他角色从 5×5 内离开 | 3（high） |
+| `actor_moved` | 任意其他角色在 5×5 内移动 | 1（low） |
 | `terrain_changed` | 5×5 内任意格子的地形/可走性变化 | 2（normal） |
 
-等级：0=silent、1=low、2=normal、3=high。默认 `wakeAt=2`，因此默认策略下只有进入、离开和地形变化会唤醒 AI；范围内走动默认不打扰。
-
-以下情况不产生事件：AI 自己通过 `adventure_move` 移动；人类完全在 5×5 之外移动；说话、改名等与局部地形无关的变化。
+事件会带上其他角色的名称、`kind`（human/ai）和 `actorId`。AI 自己的移动、AI 自己的说话不会成为自己的事件；其他 AI 的移动会。
 
 ### 规则语义
 
-每个事件类型有一条规则：
-
-- `level`：事件等级；
-- `action`：
-  - 不写或 `default`：使用阈值规则，`level >= wakeAt` 时唤醒 AI，否则忽略；
-  - `notify`：总是唤醒 AI；
-  - `ignore`：忽略；
-  - `say` + `text`：插件直接让同伴说出固定文本，**不唤醒 AI**；
-  - `follow`：插件直接朝人类移动，直到相邻或被阻挡，**不唤醒 AI**；
-- `cooldownMs`：同一事件类型在指定毫秒内再次出现时跳过，用来防止固定发言刷屏。
-
-固定动作在插件进程里执行，取代该事件的唤醒；目前一条规则只能有一个固定动作。策略保存在 `adventure-plugin/data/event-policy.json`，插件重载后继续生效；AI 可以通过 `adventure_event_policy` 读取或修改。调用该工具更新策略时可以传 `wakeAt` 和 `rules`，例如：
-
-```json
-{
-  "wakeAt": 2,
-  "rules": {
-    "human_entered": { "action": "say", "text": "你回来啦。", "cooldownMs": 10000 },
-    "human_moved": { "action": "follow" },
-    "human_left": { "action": "follow" }
-  }
-}
-```
-
-工具里的 `rules` 是部分更新：只写 `level` 会保留现有动作；`action: "default"` 会移除固定处理；`reset: true` 回到默认策略。`follow` 会让插件在每次相关事件发生时追赶人类；它由事件触发，不是一个独立的后台跟随循环。
-
-### 通知与绑定
-
-- 插件把一次观察中需要唤醒 AI 的事件合并成一条紧凑消息；消息头包含世界名、`worldId` 和 revision，正文包含事件类型、等级、位置变化、双方当前位置和简短提醒，不包含完整地图。
-- 唤醒仍通过 DSH 的智能体 `followup` 机制：智能体空闲时开始一个新回合，忙碌时排队到下一回合。插件会清理尚未投递的旧事件，避免积压。
-- `adventure_join`、`adventure_get_state`、`adventure_move` 返回的状态会被当作已观察基线；因此 AI 不会因为自己已经看到或自己移动造成的变化被再次唤醒。
-- 每个同伴只有一个控制者/事件接收者，即最后一次成功调用 `adventure_join` 的智能体会话；新的加入会接管绑定。绑定记录在 `adventure-plugin/data/binding.json`，内容为 `{"version":2,"agentId":"...","worldId":"..."}`（已被 `.gitignore` 忽略）。
-- 绑定的 watcher 只观察该 `worldId`。服务端会话文件或世界切换后出现不同 `worldId` 时，watcher 会清空旧基线和 revision 游标，并把该世界的首次观察视为“不属于当前绑定”，不会产生事件。插件同时清理该智能体 inbox 中尚未投递的 Adventure 通知。旧控制者调用 `adventure_get_state`/`move`/`say`/`adventure_event_policy` 都会失败，直到 `adventure_join` 重新绑定新世界。
-- 同一 `worldId` 的服务端重启（例如关闭客户端后从世界列表重新启动同一世界）不会清掉绑定，watcher 在断线重试后继续监听；空闲的 AI 会保持空闲，只有后续事件或人类消息才会唤醒它。
+- `level`：事件等级；`wakeAt` 决定没有固定动作的规则何时唤醒。
+- `action`：`default`、`notify`、`ignore`、`say`（固定文本）或 `follow`。
+- `follow` 追赶事件涉及的角色；`terrain_changed` 的 follow 追赶最近的其他角色。
+- `say` 和 `follow` 在插件内执行，**不唤醒模型**；冷却按 `worldId + actorId + 事件类型` 隔离。
+- 当前每条规则只能有一个固定动作；`adventure_event_policy` 的 `rules` 是部分更新。
 
 ## 连接方式
 
-独立服务端启动时会在 `127.0.0.1` 上绑定一个随机本地端口，把端口、token 和 `worldId` 写入会话文件。源码运行的会话文件是：`saves/session.json`。插件在每次工具调用和事件轮询时读取该文件，通过 `http://127.0.0.1:<port>/api/...` 连接，并在 `Authorization: Bearer <token>` 中发送 token。插件不监听端口，也不连接局域网或外网。关闭游戏后会话文件会被移除，工具和事件轮询随后会提示先重新打开游戏。
+独立服务端启动后把端口、host token、`worldId`、`worldName` 写入 `saves/session.json`。插件在每次工具调用和事件轮询时读取会话文件，只连接本机 `127.0.0.1`。关闭游戏后会话文件被移除，工具和 watcher 会进入等待或报错。
 
-冻结/打包版本的默认数据目录是 Windows 的 `Documents\YamAdventure\saves\`。插件在源码会话文件不存在时会回退查找该目录（以及 OneDrive 下的 Documents 候选）。可用 DSH 进程环境变量 `YAM_ADVENTURE_DATA_DIR` 指定数据根目录（会话位于其下 `saves/session.json`），或用 `YAM_ADVENTURE_SESSION_FILE` 直接指定会话文件。
+打包/冻结版本默认把数据放在 `Documents\YamAdventure\saves\`。插件在源码会话不存在时会回退该目录（以及 OneDrive 下的 Documents 候选）；可用 `YAM_ADVENTURE_DATA_DIR` 或 `YAM_ADVENTURE_SESSION_FILE` 指定自定义位置。
 
-### API v2 协议
+### API v3
 
-新游戏服写入 `apiVersion: 2`，并新增：
+游戏服务端提供：
 
-- `GET /api/observe?radius=2&since=<revision>&waitMs=4000`：返回紧凑观察（世界 `worldId`/`worldName`、双方位置和同伴周围 5×5 区域，不含完整 21×11 地图）；带 `since` 时在版本号变化前保持连接，最多等待 `waitMs`。
-- `GET /api/state` 和 `POST /api/join` 的返回状态同样带 `worldId`/`worldName`。
-- 请求可以通过 `X-Adventure-World: <worldId>` 声明调用者当前绑定的世界。若和运行中的世界不一致，服务端在任何读取或写入之前返回 `409 WORLD_MISMATCH`（并给出当前世界身份）。AI 工具和插件固定动作都会发送这个头；watcher 为了发现世界切换故意不发送，只比较响应里的 `worldId`。
-- 版本号变化由游戏核心用条件变量通知，不靠每 350ms 重读整张地图。
-- 原有的 `POST /api/join`、`POST /api/move`、`POST /api/say` 继续存在，供工具获取完整状态和执行动作。
+- `GET /api/world`：世界元数据和全部角色。
+- `GET /api/world/view?center=<actorId>&width=&height=`：完整视野，需对应 controller token 或 host token。
+- `GET /api/world/observe?center=<actorId>&radius=<n>&since=<revision>&waitMs=<ms>`：紧凑观察与长轮询；watcher 用 host token，故意不发送世界头以发现切换。
+- `POST /api/controllers`：host token 创建 controller；`adventure_join` 用它显式恢复或创建自己的 AI 角色。
+- `POST /api/actors/<actorId>/commands`：controller token 执行 `move` / `say`。
+- `POST /api/controllers/release`、`POST /api/shutdown`。
 
-插件优先使用 `/api/observe`；如果游戏窗口还停留在 API v1，则退回 `GET /api/state` + 约 350ms 轮询。旧版 v1 插件不接受 API v2，因此更新服务端和插件后请一起重新加载。
-
-token 在服务端运行期间持续有效，不是一次性 token；请把 `session.json` 当作本地机密，不要分享。
-
-管理界面一次只运行一个世界，并在启动前检查已有服务端。如果手动同时启动多个服务端，它们仍会竞争同一个会话文件，插件只会看到最后写入的那个；`worldId` 绑定保证旧控制者不能误操作另一个世界，但不会为插件提供手动选择服务端的界面。新版会话文件还包含 `clientApiVersion`、`name`、`worldId` 和额外的 capabilities 字段，插件忽略桌面客户端专用字段；AI API 仍为 v2。
+`X-Adventure-World` 不匹配时，工具调用在读写前返回 `409 WORLD_MISMATCH`。插件只对当前 world 的绑定产生自动事件；切换世界后不会自动接管新世界。
 
 ## 行为与限制
 
-- 人类用方向键移动；AI 通过工具移动。两者不能站在同一格。
-- AI 的同伴位置和步数保存在游戏的 JSON 存档里；说话气泡不保存。
-- 当前只有一个 AI 同伴，同一个世界不支持多个 AI 同时控制；多次 `adventure_join` 时最后加入的智能体会接管控制权、事件与策略管理。切换世界后不会自动重新绑定，旧控制者需要收到人类请求后调用 `adventure_join`；插件不会主动唤醒空闲 AI 仅仅因为世界换了。
-- 固定动作只支持 `notify`、`ignore`、`say`、`follow`，不接受任意脚本或插件代码；更复杂的动作应由 AI 处理。
-- 没有游戏内呼叫按钮；唤醒来源只有事件策略允许的事件。没有独立于事件的自动巡逻任务。
-- `adventure_get_state` 和事件轮询为局部视图补齐缺失区块时会按需生成并写入存档；读取不会移动角色，但并非严格只读。
-- 当前世界只生成“空地”地形；`#` 地图格的预留是给以后加入真实障碍用的。
-- 插件负责工具、提示词和事件桥接，不负责保存、启动或关闭世界；这些由 `python -m adventure` 的世界管理界面（以及它拉起的管理进程）负责。
-- 旧版 API v1 服务端没有 `worldId`，因此无法用新版 `adventure_join` 建立绑定；旧插件生成的只有 `agentId` 的绑定也会失效。升级后需要在当前世界重新 `adventure_join` 一次。
-- 事件策略文件仍是插件级全局状态；世界切换时策略不会重置，但只有重新绑定到当前世界的控制者才能修改它，且事件只从绑定世界产生。
+- 一个智能体在一个世界只有一个 AI 角色；同一 DSH 会话再次 `adventure_join` 会复用/改名自己的角色。
+- 多个 AI 可以同时存在于一个世界，但每个 AI 的事件策略、watcher 和 controller 是独立的。
+- 角色没有“删除”工具；AI 角色会跟随世界存档保留。客户端退出后人类角色仍在，controller 释放，其他窗口可以领取。
+- 没有自动巡逻、通用寻路或独立事件循环中的任意脚本动作。
+- 没有游戏内呼叫按钮；只有 `adventure_*` 工具可以读取和操作 AI 角色。
+- 插件不启动或关闭游戏，也不启动世界管理界面。
