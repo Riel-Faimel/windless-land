@@ -1,8 +1,11 @@
 import json
+import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from adventure.api import GameApiServer
 from adventure.client import (
@@ -43,12 +46,14 @@ class RemoteWorldTests(unittest.TestCase):
         session = read_session(self.session_file)
         self.assertEqual(session.name, "客户端测试世界")
         self.assertEqual(session.seed, "client-seed")
+        self.assertEqual(session.world_id, self.world.world_id)
         self.assertEqual(session.port, self.server.port)
 
         remote = RemoteWorld(self.session_file)
         self.assertEqual(remote.name, "客户端测试世界")
         remote.sync_view(20, 10)
         self.assertEqual(remote.name, "客户端测试世界")
+        self.assertEqual(remote.world_id, self.world.world_id)
         self.assertEqual(remote.seed, "client-seed")
         self.assertEqual((remote.x, remote.y), (0, 0))
         self.assertEqual(remote.companion.name, "RemoteAI")
@@ -99,6 +104,44 @@ class RemoteWorldTests(unittest.TestCase):
         )
         with self.assertRaises(RemoteWorldError):
             read_session(wrong_version)
+
+    def test_child_commands_switch_to_modes_when_running_as_a_frozen_exe(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            session = LocalGameSession(
+                Path(temp) / "world.json",
+                session_file=Path(temp) / "session.json",
+                root=Path(temp),
+                log_dir=Path(temp) / "logs",
+                python="python-sentinel",
+            )
+            source_server = session._mode_command("server", "--save", "world.json")
+            self.assertEqual(
+                source_server,
+                ["python-sentinel", "-m", "adventure.server", "--save", "world.json"],
+            )
+            with mock.patch.object(sys, "frozen", True, create=True):
+                frozen_server = session._mode_command("server", "--save", "world.json")
+                frozen_client = session._mode_command("client", "--session", "session.json")
+            self.assertEqual(frozen_server, [sys.executable, "server", "--save", "world.json"])
+            self.assertEqual(frozen_client, [sys.executable, "client", "--session", "session.json"])
+
+    @unittest.skipUnless(os.name == "nt", "taskkill is Windows-specific")
+    def test_frozen_child_termination_kills_the_process_tree(self) -> None:
+        process = mock.Mock()
+        process.pid = 4321
+        process.wait.return_value = 0
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch(
+            "adventure.processes.subprocess.run"
+        ) as run:
+            LocalGameSession._terminate_process(process, 0.1)
+
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["taskkill", "/PID"])
+        self.assertEqual(command[2], "4321")
+        self.assertIn("/T", command)
+        self.assertIn("/F", command)
+        run.assert_called_once()
+        process.wait.assert_called_once()
 
     def test_manager_refuses_to_start_while_a_server_is_already_running(self) -> None:
         session = LocalGameSession(

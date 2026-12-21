@@ -20,8 +20,9 @@ from pathlib import Path
 
 from .api import APP_NAME, DEFAULT_SESSION_FILE
 from .client import request_server_shutdown
+from .paths import application_root, default_log_dir
 
-START_TIMEOUT_SECONDS = 10.0
+START_TIMEOUT_SECONDS = 20.0
 LOG_TAIL_LIMIT = 6000
 
 
@@ -51,10 +52,10 @@ class LocalGameSession:
         start_timeout: float = START_TIMEOUT_SECONDS,
     ) -> None:
         self.world_path = Path(world_path).resolve()
-        self.root = Path(root).resolve() if root is not None else Path(__file__).resolve().parents[1]
+        self.root = Path(root).resolve() if root is not None else application_root()
         self.session_file = Path(session_file).resolve()
         if log_dir is None:
-            self.log_dir = self.root / "saves" / "logs"
+            self.log_dir = default_log_dir()
         else:
             self.log_dir = Path(log_dir).resolve()
         self.python = python or sys.executable
@@ -115,37 +116,47 @@ class LocalGameSession:
         }
 
         try:
+            server_kwargs = {
+                **base_kwargs,
+                "env": {**environment, "YAM_ADVENTURE_STDIO_LOG": str(self.server_log_path)},
+            }
             self._server_log = open(self.server_log_path, "wb")
             self._server = subprocess.Popen(
-                [
-                    self.python,
-                    "-m",
-                    "adventure.server",
+                self._mode_command(
+                    "server",
                     "--save",
                     str(self.world_path),
                     "--session-file",
                     str(self.session_file),
-                ],
+                ),
                 stdout=self._server_log,
-                **base_kwargs,
+                **server_kwargs,
             )
             self._wait_for_server()
+            client_kwargs = {
+                **base_kwargs,
+                "env": {**environment, "YAM_ADVENTURE_STDIO_LOG": str(self.client_log_path)},
+            }
             self._client_log = open(self.client_log_path, "wb")
             self._client = subprocess.Popen(
-                [
-                    self.python,
-                    "-m",
-                    "adventure.client",
+                self._mode_command(
+                    "client",
                     "--session",
                     str(self.session_file),
                     "--stop-server-on-exit",
-                ],
+                ),
                 stdout=self._client_log,
-                **base_kwargs,
+                **client_kwargs,
             )
         except BaseException:
             self._cleanup_after_failed_start()
             raise
+
+    def _mode_command(self, mode: str, *arguments: str) -> list[str]:
+        """Build a child command for a checkout or a frozen single-file build."""
+        if getattr(sys, "frozen", False):
+            return [sys.executable, mode, *arguments]
+        return [self.python, "-m", f"adventure.{mode}", *arguments]
 
     def _wait_for_server(self) -> None:
         assert self._server is not None
@@ -247,20 +258,44 @@ class LocalGameSession:
         server = self._server
         if client is not None:
             if client.poll() is None:
-                client.terminate()
-                self._wait_or_kill(client, 2.0)
+                self._terminate_process(client, 2.0)
         if server is not None:
             if server.poll() is None:
                 request_server_shutdown(self.session_file)
                 try:
                     server.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    server.terminate()
-                    self._wait_or_kill(server, 2.0)
+                    self._terminate_process(server, 2.0)
             self._remove_owned_session(server.pid)
         self._client = None
         self._server = None
         self._close_logs()
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[bytes], timeout: float) -> None:
+        """Stop a child process, including a frozen PyInstaller process tree.
+
+        One-file executables are a bootloader process that launches a second
+        process of the same executable. Terminating only the Popen pid leaves
+        the actual Qt window or server running, so packaged Windows builds use
+        taskkill /T to include the bootloader's child.
+        """
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        else:
+            process.terminate()
+        LocalGameSession._wait_or_kill(process, timeout)
 
     @staticmethod
     def _wait_or_kill(process: subprocess.Popen[bytes], timeout: float) -> None:

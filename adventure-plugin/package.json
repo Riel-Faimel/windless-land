@@ -1,8 +1,8 @@
 {
   "name": "@local/yam-adventure",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "Let the AI join the local Adventure game as a companion with a scoped control prompt, graded event rules, fixed say/follow actions, and compact API v2 event streaming.",
+  "description": "Let the AI join the local Adventure game as a companion with a scoped control prompt, world-bound controllers, graded event rules, fixed say/follow actions, and compact API v2 event streaming.",
   "type": "module",
   "exports": {
     ".": "./index.js",

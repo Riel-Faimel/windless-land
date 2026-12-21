@@ -62,7 +62,9 @@ export function formatState(state) {
   const hasCompanion = Boolean(state.companion)
   const chunks = Number.isInteger(state.generatedChunks) ? state.generatedChunks : 0
   const revision = Number.isInteger(state.revision) ? state.revision : 0
-  lines.push(`Adventure world · seed "${state.seed}" · revision ${revision} · ${chunks} chunk${chunks === 1 ? '' : 's'} generated`)
+  const worldName = state.worldName || state.seed || 'unknown'
+  const worldId = state.worldId || 'unknown'
+  lines.push(`Adventure world "${worldName}" [worldId ${worldId}] · seed "${state.seed}" · revision ${revision} · ${chunks} chunk${chunks === 1 ? '' : 's'} generated`)
 
   const human = state.human
   if (hasCompanion) {

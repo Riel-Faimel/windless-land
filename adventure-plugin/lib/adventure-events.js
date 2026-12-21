@@ -135,9 +135,11 @@ export function formatEventNotifications(events, state) {
   if (!Array.isArray(events) || events.length === 0) return ''
   const revision = Number.isInteger(state.revision) ? state.revision : 0
   const radius = Number.isInteger(state.radius) ? state.radius : WATCH_RADIUS
+  const worldName = state.worldName || state.seed || 'unknown'
+  const worldId = state.worldId || 'unknown'
   const lines = []
   lines.push(
-    `[Yam Adventure][v:${revision}] ${events.length} automatic game event${events.length === 1 ? '' : 's'} (not a message from the human):`,
+    `[Yam Adventure][world:${worldName}][worldId:${worldId}][v:${revision}] ${events.length} automatic game event${events.length === 1 ? '' : 's'} (not a message from the human):`,
   )
 
   for (const entry of events) {

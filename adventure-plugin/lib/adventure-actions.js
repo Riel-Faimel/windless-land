@@ -9,12 +9,19 @@
  *
  * @param {{ move: Function }} service
  * @param {object} state
- * @param {{ maxMoves?: number, signal?: AbortSignal }} [options]
+ * @param {{ maxMoves?: number, signal?: AbortSignal, expectedWorldId?: string }} [options]
  */
-export async function followHuman(service, state, { maxMoves = 16, signal } = {}) {
+export async function followHuman(
+  service,
+  state,
+  { maxMoves = 16, signal, expectedWorldId } = {},
+) {
   let current = state
   let totalMoved = 0
   let moves = 0
+  const worldGuard = typeof expectedWorldId === 'string'
+    ? expectedWorldId
+    : (typeof state?.worldId === 'string' ? state.worldId : undefined)
 
   for (; moves < maxMoves; moves += 1) {
     const human = current?.human
@@ -44,6 +51,7 @@ export async function followHuman(service, state, { maxMoves = 16, signal } = {}
       dy: directionY,
       steps,
       ...(signal ? { signal } : {}),
+      ...(worldGuard ? { expectedWorldId: worldGuard } : {}),
     })
     const moved = result?.result && Number.isInteger(result.result.moved)
       ? result.result.moved

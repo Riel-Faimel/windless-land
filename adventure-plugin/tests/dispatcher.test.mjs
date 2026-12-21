@@ -117,6 +117,25 @@ test('explicit notify action wakes even for a low-level event', async () => {
   assert.equal(notifications[0].events[0].level, 0)
 })
 
+test('fixed actions carry the bound world and cooldowns are world scoped', async () => {
+  const policy = applyPolicyPatch(defaultPolicy(), {
+    rules: { human_entered: { action: 'say', text: 'Welcome', cooldownMs: 5000 } },
+  })
+  const state = { ...stateAt(), worldId: 'world-7', worldName: 'test world' }
+  const { dispatcher, service } = makeDispatcher({ policy, state })
+
+  await dispatcher.handle('agent-1', humanEnteredEvent(), state)
+  assert.equal(service.calls.length, 1)
+  assert.equal(service.calls[0].expectedWorldId, 'world-7')
+
+  await dispatcher.handle('agent-1', humanEnteredEvent(), { ...state, worldId: 'world-8' })
+  assert.equal(service.calls.length, 2)
+  assert.equal(service.calls[1].expectedWorldId, 'world-8')
+
+  await dispatcher.handle('agent-1', humanEnteredEvent(), state)
+  assert.equal(service.calls.length, 2)
+})
+
 test('fixed follow action moves the companion locally and passes the latest state', async () => {
   const policy = applyPolicyPatch(defaultPolicy(), {
     rules: {

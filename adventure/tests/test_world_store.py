@@ -20,6 +20,7 @@ class WorldCatalogTests(unittest.TestCase):
         second = self.catalog.create_world("南边小径", None)
         self.assertEqual(first.name, "北境营地")
         self.assertEqual(first.seed, "seed-one")
+        self.assertTrue(first.world_id)
         self.assertTrue(first.valid)
         self.assertEqual(first.path, self.saves_dir / "worlds" / first.id / "world.json")
         self.assertTrue(first.path.is_file())
@@ -31,6 +32,7 @@ class WorldCatalogTests(unittest.TestCase):
         self.assertTrue(all(entry.valid for entry in entries))
         loaded = World.load(first.path)
         self.assertEqual(loaded.name, "北境营地")
+        self.assertEqual(loaded.world_id, first.world_id)
 
     def test_legacy_single_save_is_listed_and_can_be_removed(self) -> None:
         legacy = World.create("legacy-seed", self.saves_dir / "adventure.json", name="旧存档")
@@ -57,6 +59,7 @@ class WorldCatalogTests(unittest.TestCase):
         broken = next(entry for entry in entries if entry.id == "broken")
         self.assertFalse(broken.valid)
         self.assertIn("无法读取", broken.name)
+        self.assertIsNone(broken.world_id)
         self.assertTrue(broken.error)
         self.assertIn(valid.id, {entry.id for entry in entries})
         self.assertTrue(entries[0].valid)
@@ -76,6 +79,7 @@ class WorldCatalogTests(unittest.TestCase):
 
         fake = WorldSummary(
             id="fake",
+            world_id="fake",
             name="fake",
             seed="fake",
             path=self.saves_dir / "not-a-world.json",

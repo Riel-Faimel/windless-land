@@ -40,6 +40,7 @@ class SessionInfo:
     port: int
     token: str
     save_path: str
+    world_id: str
     name: str
     seed: str
 
@@ -81,6 +82,7 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
         raise RemoteWorldError("服务端会话文件缺少 token。")
     save_path = payload.get("savePath")
     seed = payload.get("seed")
+    world_id = payload.get("worldId")
     name = payload.get("name") or seed or path.stem
     return SessionInfo(
         session_file=path,
@@ -88,6 +90,7 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
         port=port,
         token=token,
         save_path=save_path if isinstance(save_path, str) else "",
+        world_id=world_id if isinstance(world_id, str) else "",
         name=name if isinstance(name, str) else path.stem,
         seed=seed if isinstance(seed, str) else "",
     )
@@ -118,6 +121,7 @@ class RemoteWorld:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         self.name = self._session.name
+        self.world_id = self._session.world_id
         self.seed = self._session.seed
         self.save_path = Path(self._session.save_path)
         self.revision = -1
@@ -184,6 +188,7 @@ class RemoteWorld:
             view = state["view"]
             tiles = view["tiles"]
             self.name = str(state["name"])
+            self.world_id = str(state.get("worldId") or self.world_id)
             self.seed = str(state["seed"])
             self.revision = int(state["revision"])
             self.chunk_count = int(state["generatedChunks"])

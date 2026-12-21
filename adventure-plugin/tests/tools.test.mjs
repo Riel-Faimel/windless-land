@@ -7,6 +7,8 @@ import { formatMoveResult } from '../lib/adventure-format.js'
 
 function baseState(overrides = {}) {
   return {
+    worldId: 'world-7',
+    worldName: 'test world',
     seed: 'test-seed',
     revision: 7,
     generatedChunks: 4,
@@ -31,6 +33,8 @@ function makeHarness() {
     bindings: [],
     observations: [],
     agentId: 'test-agent',
+    boundWorldId: 'world-7',
+    controllerWorldOk: true,
     state: baseState(),
     moveResult: { moved: 1, blocked: null },
   }
@@ -59,13 +63,14 @@ function makeHarness() {
       harness.policy = applyPolicyPatch(harness.policy, patch)
       return harness.policy
     },
-    isController: (agentId) => agentId === harness.agentId,
+    isController: (agentId) => agentId === harness.agentId && harness.controllerWorldOk,
   }
   harness.tools = new Map(
     defineAdventureTools({
       service: harness.service,
       bindAgent: (agentId, state) => harness.bindings.push({ agentId, state }),
       observeState: (agentId, state) => harness.observations.push({ agentId, state }),
+      getBoundWorldId: (agentId) => agentId === harness.agentId ? harness.boundWorldId : null,
       eventPolicy,
     }).map((tool) => [tool.name, tool]),
   )
@@ -111,13 +116,15 @@ test('Adventure tools register with descriptions and a text output renderer', ()
   }
 })
 
-test('adventure_get_state renders both actors, direction and map', async () => {
+test('adventure_get_state renders both actors, direction, world identity and map', async () => {
   const harness = makeHarness()
   const result = await callTool(harness, 'adventure_get_state')
+  assert.match(result.text, /^Adventure world "test world" \[worldId world-7\] · seed "test-seed"/)
   assert.match(result.text, /You \(DeepSeek\) are at \(1, 0\)\. The human is at \(0, 0\), 1 tile west \(dx=-1, dy=0\)\./)
   assert.match(result.text, /A=you, H=human, \.=walkable, #=blocked/)
   assert.ok(result.text.split('\n').includes('.........HA..........'))
   assert.equal(harness.calls[0][0], 'getState')
+  assert.equal(harness.calls[0][1].expectedWorldId, 'world-7')
   assert.equal(harness.bindings.length, 0)
   assert.equal(harness.observations.length, 1)
   assert.equal(harness.observations[0].agentId, 'test-agent')
@@ -147,7 +154,7 @@ test('adventure_join calls the service and reports the result', async () => {
   const harness = makeHarness()
   const result = await callTool(harness, 'adventure_join', { name: '同行者' })
   assert.match(result.text, /^Joined the game as DeepSeek\./)
-  assert.match(result.text, /Seed|Adventure world · seed "test-seed"/)
+  assert.match(result.text, /Adventure world "test world" \[worldId world-7\] · seed "test-seed"/)
   assert.equal(harness.calls[0][0], 'join')
   assert.equal(harness.calls[0][1].name, '同行者')
   assert.equal(harness.bindings.length, 1)
@@ -160,12 +167,23 @@ test('adventure_join calls the service and reports the result', async () => {
   assert.equal(harness.bindings.length, 2)
 })
 
+test('adventure_join refuses a server that does not identify its world', async () => {
+  const harness = makeHarness()
+  harness.state = baseState({ worldId: undefined })
+  await assert.rejects(
+    () => callTool(harness, 'adventure_join'),
+    /did not provide a worldId/,
+  )
+  assert.equal(harness.bindings.length, 0)
+})
+
 test('adventure_move forwards validated movement and renders the result', async () => {
   const harness = makeHarness()
   harness.moveResult = { moved: 2, blocked: null }
   const result = await callTool(harness, 'adventure_move', { dx: 1, dy: 0, steps: 2 })
   assert.match(result.text, /^Moved 2 tiles east\./)
   assert.equal(harness.calls[0][0], 'move')
+  assert.equal(harness.calls[0][1].expectedWorldId, 'world-7')
   assert.deepEqual(
     { dx: harness.calls[0][1].dx, dy: harness.calls[0][1].dy, steps: harness.calls[0][1].steps },
     { dx: 1, dy: 0, steps: 2 },
@@ -190,6 +208,7 @@ test('adventure_say trims and forwards speech and validates length', async () =>
   assert.equal(result.text, 'The companion spoke in the game window: "你好"')
   assert.equal(harness.calls[0][0], 'say')
   assert.equal(harness.calls[0][1].text, '你好')
+  assert.equal(harness.calls[0][1].expectedWorldId, 'world-7')
   assert.equal(harness.observations.length, 0)
 
   await assert.rejects(() => callTool(harness, 'adventure_say', { message: '   ' }), /must not be empty/)
@@ -219,8 +238,14 @@ test('adventure_event_policy reads and updates the companion-wide policy', async
 
   await assert.rejects(
     () => callTool(harness, 'adventure_event_policy', { wakeAt: 0 }, 'other-agent'),
-    /Only the agent currently controlling/,
+    /Only the agent currently bound/,
   )
+  harness.controllerWorldOk = false
+  await assert.rejects(
+    () => callTool(harness, 'adventure_event_policy'),
+    /Only the agent currently bound/,
+  )
+  harness.controllerWorldOk = true
   await assert.rejects(
     () => callTool(harness, 'adventure_event_policy', { rules: { human_entered: { action: 'say' } } }),
     /say text must be a string/,
@@ -229,6 +254,32 @@ test('adventure_event_policy reads and updates the companion-wide policy', async
   const reset = await callTool(harness, 'adventure_event_policy', { reset: true })
   assert.match(reset.text, /wakeAt=2/)
   assert.equal(harness.policy.events.human_moved.level, 1)
+})
+
+test('control tools require a bound world and reject a different running world', async () => {
+  const harness = makeHarness()
+  harness.boundWorldId = null
+  await assert.rejects(
+    () => callTool(harness, 'adventure_move', { dx: 1, dy: 0 }),
+    /not bound to a world/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_say', { message: 'hi' }),
+    /not bound to a world/,
+  )
+  const readOnly = await callTool(harness, 'adventure_get_state')
+  assert.match(readOnly.text, /Adventure world "test world"/)
+
+  harness.boundWorldId = 'old-world'
+  harness.state = baseState({ worldId: 'new-world', worldName: 'new land' })
+  await assert.rejects(
+    () => callTool(harness, 'adventure_get_state'),
+    /bound to world old-world.*running world is new land \(new-world\).*adventure_join/s,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_move', { dx: 1, dy: 0 }),
+    /bound to world old-world/,
+  )
 })
 
 test('event callbacks are optional when tool execution has no live agent', async () => {

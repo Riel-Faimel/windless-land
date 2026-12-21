@@ -29,8 +29,8 @@ class GameApiTests(unittest.TestCase):
             self.server.stop()
             self.server = None
 
-    def _call(self, base: str, token: str, method: str, path: str, body=None):
-        headers = {"Accept": "application/json"}
+    def _call(self, base: str, token: str, method: str, path: str, body=None, headers=None):
+        headers = {"Accept": "application/json", **(headers or {})}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         data = None
@@ -47,10 +47,10 @@ class GameApiTests(unittest.TestCase):
         except urllib.error.URLError as error:
             self.fail(f"API request failed: {error}")
 
-    def request(self, method: str, path: str, body=None, token: str | None = None):
+    def request(self, method: str, path: str, body=None, token: str | None = None, headers=None):
         if token is None:
             token = self.server.token if self.server is not None else ""
-        return self._call(self.base, token, method, path, body)
+        return self._call(self.base, token, method, path, body, headers=headers)
 
     def test_session_file_and_auth(self) -> None:
         payload = json.loads(self.session_file.read_text(encoding="utf-8"))
@@ -62,10 +62,12 @@ class GameApiTests(unittest.TestCase):
         self.assertIn("client.view", payload["capabilities"])
         self.assertIn("client.move", payload["capabilities"])
         self.assertIn("control.shutdown", payload["capabilities"])
+        self.assertIn("world.identity", payload["capabilities"])
         self.assertEqual(payload["port"], self.server.port)
         self.assertEqual(payload["token"], self.server.token)
         self.assertEqual(payload["seed"], "api-test")
         self.assertEqual(payload["name"], "api-test")
+        self.assertEqual(payload["worldId"], self.world.world_id)
         self.assertEqual(payload["savePath"], str(self.save_path))
 
         status, result = self.request("GET", "/api/state", token="")
@@ -129,6 +131,8 @@ class GameApiTests(unittest.TestCase):
         self.assertTrue(result["changed"])
         self.assertNotIn("view", observation)
         self.assertEqual(observation["radius"], 2)
+        self.assertEqual(observation["worldId"], self.world.world_id)
+        self.assertEqual(observation["worldName"], "api-test")
         self.assertEqual(observation["companion"]["name"], "Watcher")
         self.assertEqual(observation["area"]["width"], 5)
         self.assertEqual(len(observation["area"]["tiles"]), 5)
@@ -165,6 +169,8 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         state = result["state"]
         self.assertEqual(state["name"], "api-test")
+        self.assertEqual(state["worldName"], "api-test")
+        self.assertEqual(state["worldId"], self.world.world_id)
         self.assertEqual((state["view"]["width"], state["view"]["height"]), (31, 17))
         self.assertEqual((state["view"]["x0"], state["view"]["y0"]), (-15, -8))
         self.assertEqual((state["human"]["x"], state["human"]["y"]), (0, 0))
@@ -205,6 +211,57 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         status, result = self.request("POST", "/api/client/move", {"dx": 2, "dy": 0})
         self.assertEqual(status, 400)
+
+    def test_requests_bound_to_another_world_are_rejected(self) -> None:
+        status, joined = self.request("POST", "/api/join", {"name": "GuardAI"})
+        self.assertEqual(status, 200)
+        status, result = self.request(
+            "GET",
+            "/api/state",
+            headers={"X-Adventure-World": self.world.world_id},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["state"]["worldId"], self.world.world_id)
+
+        status, result = self.request(
+            "GET",
+            "/api/state",
+            headers={"X-Adventure-World": "some-other-world"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(result["error"]["code"], "WORLD_MISMATCH")
+        self.assertEqual(result["error"]["currentWorldId"], self.world.world_id)
+        self.assertEqual(result["error"]["currentWorldName"], "api-test")
+        self.assertIn("adventure_join", result["error"]["message"])
+
+        status, result = self.request(
+            "GET",
+            "/api/observe?radius=1",
+            headers={"X-Adventure-World": "some-other-world"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(result["error"]["code"], "WORLD_MISMATCH")
+
+        status, result = self.request(
+            "POST",
+            "/api/move",
+            {"dx": 1, "dy": 0},
+            headers={"X-Adventure-World": "some-other-world"},
+        )
+        self.assertEqual(status, 409)
+        companion = self.world.companion
+        self.assertEqual((companion.x, companion.y), (1, 0))
+
+        status, result = self.request(
+            "POST",
+            "/api/move",
+            {"dx": 0, "dy": 1},
+            headers={"X-Adventure-World": self.world.world_id},
+        )
+        self.assertEqual(status, 200)
+        companion = self.world.companion
+        self.assertEqual((companion.x, companion.y), (1, 1))
+        self.assertEqual(result["state"]["worldId"], self.world.world_id)
 
     def test_shutdown_route_is_only_enabled_by_the_host(self) -> None:
         status, result = self.request("POST", "/api/shutdown", {})

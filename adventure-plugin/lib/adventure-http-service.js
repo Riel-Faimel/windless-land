@@ -9,45 +9,66 @@ const SUPPORTED_API_VERSIONS = new Set([1, 2])
  * reads that file per call and never binds a port itself.
  */
 export class AdventureHttpService {
-  constructor({ sessionFile, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  constructor({ sessionFile, fallbackSessionFiles = [], timeoutMs = DEFAULT_TIMEOUT_MS }) {
     if (typeof sessionFile !== 'string' || sessionFile.trim() === '') {
       throw new TypeError('AdventureHttpService requires a sessionFile')
     }
     this.sessionFile = sessionFile
+    this.sessionFiles = [...new Set([
+      sessionFile,
+      ...(Array.isArray(fallbackSessionFiles) ? fallbackSessionFiles : []),
+    ].filter((file) => typeof file === 'string' && file.trim() !== ''))]
     this.timeoutMs = timeoutMs
   }
 
-  async _session() {
-    let text
-    try {
-      text = await readFile(this.sessionFile, 'utf8')
-    } catch (error) {
-      throw new Error(`No running Adventure game found (missing session file ${this.sessionFile}). Start the game window with "python -m adventure", then try again.`)
-    }
+  _parseSession(text, file) {
     let info
     try {
       info = JSON.parse(text)
     } catch (error) {
-      throw new Error(`The Adventure session file is not valid JSON: ${this.sessionFile}`)
+      throw new Error(`The Adventure session file is not valid JSON: ${file}`)
     }
     if (!info || info.app !== 'yam-adventure') {
-      throw new Error(`The session file at ${this.sessionFile} does not belong to the Adventure game.`)
+      throw new Error(`The session file at ${file} does not belong to the Adventure game.`)
     }
     if (!SUPPORTED_API_VERSIONS.has(info.apiVersion)) {
       throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}).`)
     }
     if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535 || typeof info.token !== 'string' || info.token === '') {
-      throw new Error(`The Adventure session file is invalid: ${this.sessionFile}`)
+      throw new Error(`The Adventure session file is invalid: ${file}`)
     }
     return info
   }
 
-  async _request(method, path, { body, signal, timeoutMs = this.timeoutMs } = {}) {
+  async _session() {
+    let lastError = null
+    for (const file of this.sessionFiles) {
+      let text
+      try {
+        text = await readFile(file, 'utf8')
+      } catch (error) {
+        lastError = error
+        continue
+      }
+      try {
+        return this._parseSession(text, file)
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (lastError && lastError.code !== 'ENOENT') throw lastError
+    throw new Error(`No running Adventure game found (missing session file ${this.sessionFile}). Open the world manager with "python -m adventure" and start a world, then try again.`)
+  }
+
+  async _request(method, path, { body, signal, timeoutMs = this.timeoutMs, expectedWorldId } = {}) {
     const session = await this._session()
     const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs))
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     const headers = { Accept: 'application/json', Authorization: `Bearer ${session.token}` }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
+    if (typeof expectedWorldId === 'string' && expectedWorldId !== '') {
+      headers['X-Adventure-World'] = expectedWorldId
+    }
 
     let response
     try {
@@ -89,8 +110,8 @@ export class AdventureHttpService {
     return response.state
   }
 
-  async getState({ signal } = {}) {
-    const response = await this._request('GET', '/api/state', { signal })
+  async getState({ signal, expectedWorldId } = {}) {
+    const response = await this._request('GET', '/api/state', { signal, expectedWorldId })
     return this._state(response)
   }
 
@@ -135,10 +156,11 @@ export class AdventureHttpService {
     }
   }
 
-  async move({ dx, dy, steps, signal } = {}) {
+  async move({ dx, dy, steps, signal, expectedWorldId } = {}) {
     const response = await this._request('POST', '/api/move', {
       body: { dx, dy, ...(steps === undefined ? {} : { steps }) },
       signal,
+      expectedWorldId,
     })
     return {
       result: response.result && typeof response.result === 'object'
@@ -148,8 +170,12 @@ export class AdventureHttpService {
     }
   }
 
-  async say({ text, signal } = {}) {
-    const response = await this._request('POST', '/api/say', { body: { text }, signal })
+  async say({ text, signal, expectedWorldId } = {}) {
+    const response = await this._request('POST', '/api/say', {
+      body: { text },
+      signal,
+      expectedWorldId,
+    })
     return { text: typeof response.text === 'string' ? response.text : text }
   }
 }

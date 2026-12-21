@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-const BINDING_VERSION = 1
+const BINDING_VERSION = 2
 
 /**
- * Read the agent currently bound to the companion. Returns null when the file
- * does not exist or does not describe a usable binding; corrupt JSON throws so
- * the caller can log it without preventing the plugin from loading.
+ * Read the agent and world currently bound to the companion. Version 1 files
+ * had no world id, so they are intentionally ignored and require a new join.
+ * Returns null when the file does not exist or does not describe a usable
+ * binding; corrupt JSON throws so the caller can log it without preventing the
+ * plugin from loading.
  */
 export function readBinding(file) {
   let content
@@ -26,17 +28,26 @@ export function readBinding(file) {
   if (!data
     || data.version !== BINDING_VERSION
     || typeof data.agentId !== 'string'
-    || data.agentId.trim() === '') {
+    || data.agentId.trim() === ''
+    || typeof data.worldId !== 'string'
+    || data.worldId.trim() === '') {
     return null
   }
-  return { agentId: data.agentId }
+  return { agentId: data.agentId, worldId: data.worldId }
 }
 
 export function writeBinding(file, binding) {
   if (!binding || typeof binding.agentId !== 'string' || binding.agentId.trim() === '') {
     throw new TypeError('Adventure binding requires a non-empty agentId')
   }
-  const content = `${JSON.stringify({ version: BINDING_VERSION, agentId: binding.agentId }, null, 2)}\n`
+  if (typeof binding.worldId !== 'string' || binding.worldId.trim() === '') {
+    throw new TypeError('Adventure binding requires a non-empty worldId')
+  }
+  const content = `${JSON.stringify({
+    version: BINDING_VERSION,
+    agentId: binding.agentId,
+    worldId: binding.worldId,
+  }, null, 2)}\n`
   mkdirSync(dirname(file), { recursive: true })
   const tempFile = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {

@@ -10,6 +10,8 @@ const TEST_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.ca
 
 function sampleState() {
   return {
+    worldId: 'world-3',
+    worldName: 'mock world',
     seed: 'mock-seed',
     revision: 3,
     generatedChunks: 2,
@@ -47,6 +49,7 @@ function startServer(handler) {
         method: req.method,
         url: req.url,
         authorization: req.headers.authorization,
+        worldHeader: req.headers['x-adventure-world'],
         body,
       }
       requests.push(record)
@@ -138,6 +141,72 @@ test('adapter reads the session file and calls the loopback API', async () => {
   }
 })
 
+test('world-bound requests carry the expected world header', async () => {
+  const work = await makeCase()
+  let server
+  try {
+    server = await startServer((request) => {
+      if (request.url === '/api/state') {
+        return { body: { ok: true, state: sampleState() } }
+      }
+      if (request.url === '/api/move') {
+        return { body: { ok: true, result: { moved: 1, blocked: null }, state: sampleState() } }
+      }
+      if (request.url === '/api/say') {
+        return { body: { ok: true, text: request.body.text } }
+      }
+      return { status: 404, body: { ok: false, error: { code: 'NOT_FOUND', message: 'unknown' } } }
+    })
+    const sessionFile = join(work.dir, 'session.json')
+    await writeSession(sessionFile, { port: server.port, apiVersion: 2 })
+    const service = new AdventureHttpService({ sessionFile })
+
+    await service.getState({ expectedWorldId: 'world-3' })
+    await service.move({ dx: 1, dy: 0, expectedWorldId: 'world-3' })
+    await service.say({ text: 'hi', expectedWorldId: 'world-3' })
+
+    assert.deepEqual(
+      server.requests.map((request) => request.worldHeader),
+      ['world-3', 'world-3', 'world-3'],
+    )
+    assert.equal(server.requests[0].worldHeader, 'world-3')
+  } finally {
+    if (server) await server.close()
+    await work.cleanup()
+  }
+})
+
+test('adapter preserves WORLD_MISMATCH errors from the server', async () => {
+  const work = await makeCase()
+  let server
+  try {
+    server = await startServer(() => ({
+      status: 409,
+      body: {
+        ok: false,
+        error: {
+          code: 'WORLD_MISMATCH',
+          message: 'This server is running world "B", but the request is bound to world "A". Call adventure_join.',
+        },
+      },
+    }))
+    const sessionFile = join(work.dir, 'session.json')
+    await writeSession(sessionFile, { port: server.port, apiVersion: 2 })
+    const service = new AdventureHttpService({ sessionFile })
+    await assert.rejects(
+      () => service.move({ dx: 1, dy: 0, expectedWorldId: 'workspace-a' }),
+      (error) => {
+        assert.equal(error.code, 'WORLD_MISMATCH')
+        assert.match(error.message, /adventure_join/)
+        return true
+      },
+    )
+  } finally {
+    if (server) await server.close()
+    await work.cleanup()
+  }
+})
+
 test('adapter uses compact long-poll observations on API v2 and falls back on v1', async () => {
   const work = await makeCase()
   let server
@@ -180,6 +249,33 @@ test('adapter uses compact long-poll observations on API v2 and falls back on v1
     assert.equal(legacy.longPoll, false)
     assert.equal(legacy.observation.seed, 'mock-seed')
     assert.equal(server.requests.at(-1).url, '/api/state')
+  } finally {
+    if (server) await server.close()
+    await work.cleanup()
+  }
+})
+
+test('adapter can discover a frozen build session from its fallback path', async () => {
+  const work = await makeCase()
+  let server
+  try {
+    server = await startServer((request) => {
+      if (request.url === '/api/state') {
+        return { body: { ok: true, state: sampleState() } }
+      }
+      return { status: 404, body: { ok: false, error: { code: 'NOT_FOUND', message: 'unknown' } } }
+    })
+    const primary = join(work.dir, 'missing-source-session.json')
+    const fallback = join(work.dir, 'documents-session.json')
+    await writeSession(fallback, { port: server.port, apiVersion: 2 })
+    const service = new AdventureHttpService({
+      sessionFile: primary,
+      fallbackSessionFiles: [fallback],
+    })
+    const state = await service.getState()
+    assert.equal(state.worldId, 'world-3')
+    assert.equal(server.requests[0].url, '/api/state')
+    assert.equal(service.sessionFile, primary)
   } finally {
     if (server) await server.close()
     await work.cleanup()

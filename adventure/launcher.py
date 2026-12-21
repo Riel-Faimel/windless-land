@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from .api import DEFAULT_SESSION_FILE
 from .errors import WorldError
+from .paths import application_root
 from .processes import GameSessionError, LocalGameSession
 from .seeds import normalize_seed
 from .ui import LogoWidget, apply_dark_theme, logo_icon
@@ -277,7 +278,7 @@ class WorldListWindow(QMainWindow):
         super().__init__()
         self.catalog = catalog or WorldCatalog()
         self.session_file = Path(session_file)
-        self.root = Path(root) if root is not None else Path(__file__).resolve().parents[1]
+        self.root = Path(root) if root is not None else application_root()
         self.log_dir = Path(log_dir) if log_dir is not None else self.catalog.saves_dir / "logs"
         self._session: LocalGameSession | None = None
         self._active_summary: WorldSummary | None = None
@@ -287,6 +288,7 @@ class WorldListWindow(QMainWindow):
         self._refresh_action: QAction | None = None
 
         self.setWindowIcon(logo_icon())
+        self.setWindowTitle("冒险世界 · 世界管理")
         self.setMinimumSize(980, 610)
         self.resize(1080, 680)
         self.setStyleSheet(self._stylesheet())

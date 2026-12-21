@@ -5,6 +5,8 @@ import { AdventureNeighborhoodWatcher } from '../lib/adventure-watcher.js'
 
 function baseState({ human = { x: 0, y: 0 }, companion = { x: 1, y: 0 } } = {}) {
   return {
+    worldId: 'world-7',
+    worldName: 'test world',
     seed: 'test-seed',
     revision: 7,
     generatedChunks: 4,
@@ -44,15 +46,19 @@ function makeWatcher(initial, options = {}) {
     },
   }
   const events = []
+  const mismatches = []
   const watcher = new AdventureNeighborhoodWatcher({
     service,
     intervalMs: 10,
     errorBackoffMs: 10,
     maxBackoffMs: 20,
     onEvent: (agentId, event, state) => events.push({ agentId, event, state }),
+    onWorldMismatch: (agentId, expectedWorldId, state) => {
+      mismatches.push({ agentId, expectedWorldId, state })
+    },
     ...options,
   })
-  return { watcher, service, events }
+  return { watcher, service, events, mismatches }
 }
 
 test('watcher emits entered, within and left events without repeating the same state', async () => {
@@ -115,6 +121,8 @@ test('watcher ignores companion movement and suppressible observations', async (
 
 function compactObservation({ human = { x: 5, y: 0 }, companion = { x: 1, y: 0 }, revision = 7 } = {}) {
   return {
+    worldId: 'world-7',
+    worldName: 'test world',
     seed: 'test-seed',
     revision,
     generatedChunks: 4,
@@ -180,6 +188,48 @@ test('watcher long-polls compact observations with a revision cursor', async () 
     assert.equal(events[0].event.human.insideAfter, true)
     assert.equal(events[0].state.revision, 8)
     assert.ok(service.calls.some((call) => call.sinceRevision === 7))
+  } finally {
+    watcher.stop()
+  }
+})
+
+test('watcher drops a foreign world and requires the bound world to return', async () => {
+  const initial = baseState({ human: { x: 5, y: 0 } })
+  const { watcher, service, events, mismatches } = makeWatcher(initial)
+  try {
+    watcher.setAgent('agent-1', initial)
+    await sleep(25)
+    assert.equal(events.length, 0)
+
+    const foreign = baseState({ human: { x: 0, y: 0 } })
+    foreign.worldId = 'world-8'
+    foreign.worldName = 'other world'
+    service.current = foreign
+    await waitFor(() => mismatches.length === 1)
+    assert.equal(mismatches[0].agentId, 'agent-1')
+    assert.equal(mismatches[0].expectedWorldId, 'world-7')
+    assert.equal(mismatches[0].state.worldId, 'world-8')
+    assert.equal(events.length, 0)
+
+    await sleep(30)
+    assert.equal(mismatches.length, 1)
+    assert.equal(events.length, 0)
+    assert.equal(watcher.observe('agent-1', foreign), false)
+    const foreign2 = { ...foreign, worldId: 'world-9', worldName: 'third world' }
+    service.current = foreign2
+    await waitFor(() => mismatches.length === 2)
+    assert.equal(mismatches[1].state.worldId, 'world-9')
+
+    // Returning to the bound world starts with a clear baseline: the first
+    // observation is remembered silently, not compared with the old world.
+    const back = withHuman(initial, 2, 0)
+    service.current = back
+    await sleep(45)
+    assert.equal(events.length, 0)
+    service.current = withHuman(back, 2, 1)
+    await waitFor(() => events.length === 1)
+    assert.equal(events[0].event.human.from.x, 2)
+    assert.equal(events[0].event.human.to.y, 1)
   } finally {
     watcher.stop()
   }

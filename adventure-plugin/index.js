@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { readBinding, writeBinding } from './lib/adventure-binding-store.js'
 import { AdventureEventDispatcher } from './lib/adventure-event-dispatcher.js'
@@ -20,7 +21,20 @@ export const name = 'yam-adventure'
 export const inject = ['tools', 'agents', 'systemPrompt']
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
-const DEFAULT_SESSION_FILE = resolve(PLUGIN_DIR, '..', 'saves', 'session.json')
+const DATA_DIR_OVERRIDE = process.env.YAM_ADVENTURE_DATA_DIR
+const SESSION_FILE_OVERRIDE = process.env.YAM_ADVENTURE_SESSION_FILE
+  || (DATA_DIR_OVERRIDE ? join(resolve(DATA_DIR_OVERRIDE), 'saves', 'session.json') : null)
+const DEFAULT_SESSION_FILE = SESSION_FILE_OVERRIDE
+  ? resolve(SESSION_FILE_OVERRIDE)
+  : resolve(PLUGIN_DIR, '..', 'saves', 'session.json')
+const FALLBACK_SESSION_FILES = SESSION_FILE_OVERRIDE
+  ? []
+  : [
+      join(homedir(), 'Documents', 'YamAdventure', 'saves', 'session.json'),
+      ...(process.env.OneDrive
+        ? [join(process.env.OneDrive, 'Documents', 'YamAdventure', 'saves', 'session.json')]
+        : []),
+    ]
 const BINDING_FILE = join(PLUGIN_DIR, 'data', 'binding.json')
 const POLICY_FILE = join(PLUGIN_DIR, 'data', 'event-policy.json')
 const NOTIFICATION_SOURCE = 'yam-adventure'
@@ -36,7 +50,8 @@ function readBindingSafe() {
   }
 }
 
-function clearPendingNotifications(agent) {
+/** Remove queued automatic Adventure events while keeping other inbox messages. */
+export function clearPendingNotifications(agent) {
   if (!agent || !agent.inbox || !Array.isArray(agent.inbox.nextTurn)) return
   for (const message of [...agent.inbox.nextTurn]) {
     if (!message || message.source?.kind !== NOTIFICATION_SOURCE) continue
@@ -51,6 +66,7 @@ function clearPendingNotifications(agent) {
 export function apply(ctx) {
   const service = assertAdventureService(new AdventureHttpService({
     sessionFile: DEFAULT_SESSION_FILE,
+    fallbackSessionFiles: FALLBACK_SESSION_FILES,
   }))
   let binding = readBindingSafe()
   let policy = defaultPolicy()
@@ -72,11 +88,35 @@ export function apply(ctx) {
   const watcher = new AdventureNeighborhoodWatcher({
     service,
     onEvent: (agentId, event, state, signal) => dispatcher.handle(agentId, event, state, signal),
+    onWorldMismatch: (agentId, expectedWorldId, state) => {
+      handleWorldMismatch(agentId, expectedWorldId, state)
+    },
     log: (...args) => log(...args),
   })
 
+  function boundWorldId(agentId) {
+    return binding && binding.agentId === agentId ? binding.worldId : null
+  }
+
+  /**
+   * A different world took over the session file. The watcher has already
+   * discarded its baseline and will ignore that world. Discard notifications
+   * that were queued for the old world; the agent stays bound to its old
+   * worldId and must call adventure_join to switch.
+   */
+  function handleWorldMismatch(agentId, expectedWorldId, state) {
+    if (disposed || !binding || binding.agentId !== agentId || binding.worldId !== expectedWorldId) return
+    const agent = ctx.agents.get(agentId)
+    if (agent) clearPendingNotifications(agent)
+    log(
+      `The running world changed to ${state?.worldName || state?.seed || 'an unknown world'} `
+      + `(${state?.worldId || 'no worldId'}); the bound agent ${agentId} must adventure_join to switch.`,
+    )
+  }
+
   function notifyAgent(agentId, notifications, state) {
     if (disposed || !binding || binding.agentId !== agentId) return
+    if (state?.worldId !== binding.worldId) return
     const agent = ctx.agents.get(agentId)
     if (!agent || typeof agent.followup !== 'function') return
     let text
@@ -102,10 +142,16 @@ export function apply(ctx) {
 
   function bindAgent(agentId, state) {
     if (disposed || typeof agentId !== 'string' || agentId.trim() === '') return
-    if (binding && binding.agentId !== agentId) {
-      clearPendingNotifications(ctx.agents.get(binding.agentId))
+    const worldId = state && typeof state.worldId === 'string' ? state.worldId.trim() : ''
+    if (worldId === '') {
+      throw new Error('The game did not provide a worldId; update the game server before joining a companion.')
     }
-    binding = { agentId }
+    const previous = binding
+    if (previous
+      && (previous.agentId !== agentId || previous.worldId !== worldId)) {
+      clearPendingNotifications(ctx.agents.get(previous.agentId))
+    }
+    binding = { agentId, worldId }
     try {
       writeBinding(BINDING_FILE, binding)
     } catch (error) {
@@ -122,6 +168,7 @@ export function apply(ctx) {
 
   function observeState(agentId, state) {
     if (disposed || !binding || binding.agentId !== agentId) return
+    if (!state || state.worldId !== binding.worldId) return
     const agent = ctx.agents.get(agentId)
     if (agent) clearPendingNotifications(agent)
     try {
@@ -137,7 +184,11 @@ export function apply(ctx) {
     if (!agent) return
     clearPendingNotifications(agent)
     try {
-      ctx.agents.withoutInitiator(() => watcher.setAgent(binding.agentId))
+      ctx.agents.withoutInitiator(() => watcher.setAgent(
+        binding.agentId,
+        null,
+        binding.worldId,
+      ))
     } catch (error) {
       log('Could not resume the Adventure watcher:', error?.message || error)
     }
@@ -151,7 +202,18 @@ export function apply(ctx) {
       policy = writePolicy(POLICY_FILE, next)
       return policy
     },
-    isController: (agentId) => Boolean(binding && binding.agentId === agentId),
+    async isController(agentId) {
+      if (disposed || !binding || binding.agentId !== agentId) return false
+      try {
+        const state = await service.getState({ expectedWorldId: binding.worldId })
+        return Boolean(state && state.worldId === binding.worldId)
+      } catch (error) {
+        if (error?.code !== 'WORLD_MISMATCH') {
+          log('Could not verify the Adventure controller world:', error?.message || error)
+        }
+        return false
+      }
+    },
   }
 
   const promptDisposer = ctx.systemPrompt.section({
@@ -168,6 +230,7 @@ export function apply(ctx) {
     service,
     bindAgent,
     observeState,
+    getBoundWorldId: boundWorldId,
     eventPolicy,
   })
 
@@ -175,7 +238,7 @@ export function apply(ctx) {
     if (disposed || !binding || !agent || agent.id !== binding.agentId) return
     clearPendingNotifications(agent)
     try {
-      ctx.agents.withoutInitiator(() => watcher.setAgent(agent.id))
+      ctx.agents.withoutInitiator(() => watcher.setAgent(agent.id, null, binding.worldId))
     } catch (error) {
       log('Could not resume the Adventure watcher:', error?.message || error)
     }

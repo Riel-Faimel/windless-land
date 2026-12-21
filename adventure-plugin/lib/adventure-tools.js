@@ -119,6 +119,37 @@ function observeIfPossible(agentId, state, observeState) {
   if (agentId && typeof observeState === 'function') observeState(agentId, state)
 }
 
+function boundWorldFor(agentId, getBoundWorldId) {
+  if (!agentId || typeof getBoundWorldId !== 'function') return undefined
+  const worldId = getBoundWorldId(agentId)
+  return typeof worldId === 'string' && worldId.trim() !== '' ? worldId : null
+}
+
+function worldMismatchMessage(state, expectedWorldId) {
+  const runningName = state?.worldName || state?.seed || 'the running world'
+  const runningId = state?.worldId || 'unknown'
+  return `Your companion is bound to world ${expectedWorldId}, but the running world is ${runningName} (${runningId}). Call adventure_join to bind the currently running world.`
+}
+
+function requireBinding(expectedWorldId) {
+  if (expectedWorldId === null) {
+    throw new Error('Your companion is not bound to a world. Call adventure_join before controlling or speaking.')
+  }
+}
+
+function requireSameWorld(state, expectedWorldId) {
+  if (typeof expectedWorldId !== 'string' || expectedWorldId === '') return
+  if (!state || state.worldId !== expectedWorldId) {
+    throw new Error(worldMismatchMessage(state, expectedWorldId))
+  }
+}
+
+function worldOption(expectedWorldId) {
+  return typeof expectedWorldId === 'string' && expectedWorldId !== ''
+    ? { expectedWorldId }
+    : {}
+}
+
 /**
  * Build the Adventure companion tools against an AdventureService.
  *
@@ -126,15 +157,22 @@ function observeIfPossible(agentId, state, observeState) {
  * @param {import('./game-service.js').AdventureService} deps.service
  * @param {(agentId: string, state: import('./game-service.js').AdventureState) => void} [deps.bindAgent]
  * @param {(agentId: string, state: import('./game-service.js').AdventureState) => void} [deps.observeState]
- * @param {{ getPolicy: () => object | Promise<object>, updatePolicy: (patch: object) => object | Promise<object>, isController?: (agentId: string) => boolean }} [deps.eventPolicy]
+ * @param {(agentId: string) => string | null} [deps.getBoundWorldId]
+ * @param {{ getPolicy: () => object | Promise<object>, updatePolicy: (patch: object) => object | Promise<object>, isController?: (agentId: string) => boolean | Promise<boolean> }} [deps.eventPolicy]
  * @returns {object[]}
  */
-export function defineAdventureTools({ service, bindAgent, observeState, eventPolicy }) {
+export function defineAdventureTools({
+  service,
+  bindAgent,
+  observeState,
+  getBoundWorldId,
+  eventPolicy,
+}) {
   const tools = []
 
   tools.push({
     name: 'adventure_join',
-    description: 'Join the running Adventure game as the AI companion. If your companion is not in the game yet, it appears beside the human; otherwise the existing companion is reused. Pass name when joining for the first time to choose the display name; passing a different name later renames the existing companion. The desktop game window must already be open. Returns your position, the human position, distance and direction, and a local map. After joining, changes within 2 tiles of your companion can wake you with an automatic event; this is not a human message.',
+    description: 'Join the currently running Adventure world as the AI companion and bind this agent to that world. If your companion is not in the game yet, it appears beside the human; otherwise the existing companion is reused. Pass name when joining for the first time to choose the display name; passing a different name later renames the existing companion. Call this again when a different world is running to switch your binding; other control tools are rejected for another world. The desktop game window must already be open. Returns your position, the human position, distance and direction, a local map, and the world name and worldId. After joining, changes within 2 tiles of your companion can wake you with an automatic event; this is not a human message.',
     parameters: {
       type: 'object',
       properties: {
@@ -154,6 +192,9 @@ export function defineAdventureTools({ service, bindAgent, observeState, eventPo
         ...(name === undefined ? {} : { name }),
         signal: exec?.signal,
       })
+      if (!result.state || typeof result.state.worldId !== 'string' || result.state.worldId.trim() === '') {
+        throw new Error('The game did not provide a worldId. Update the game server before joining a companion.')
+      }
       const companionName = result.state.companion?.name || name || DEFAULT_COMPANION_NAME
       const firstLine = result.created
         ? `Joined the game as ${companionName}.`
@@ -173,15 +214,21 @@ export function defineAdventureTools({ service, bindAgent, observeState, eventPo
     },
     output: TEXT_OUTPUT,
     async execute(_args, exec) {
-      const state = await service.getState({ signal: exec?.signal })
-      observeIfPossible(agentIdOf(exec), state, observeState)
+      const agentId = agentIdOf(exec)
+      const expectedWorldId = boundWorldFor(agentId, getBoundWorldId)
+      const state = await service.getState({
+        signal: exec?.signal,
+        ...worldOption(expectedWorldId),
+      })
+      requireSameWorld(state, expectedWorldId)
+      observeIfPossible(agentId, state, observeState)
       return { text: formatState(state) }
     },
   })
 
   tools.push({
     name: 'adventure_move',
-    description: 'Move your companion on the world grid. dx is -1 west, 0, or +1 east; dy is -1 north, 0, or +1 south. steps repeats the same direction and stops early if terrain blocks or the human occupies the next cell. You cannot land on the human tile. Use adventure_get_state if you need to see where the human is.',
+    description: 'Move your companion on the world grid. dx is -1 west, 0, or +1 east; dy is -1 north, 0, or +1 south. steps repeats the same direction and stops early if terrain blocks or the human occupies the next cell. You cannot land on the human tile. Call adventure_join first; movement is rejected if the running world is not the world you are bound to. Use adventure_get_state if you need to see where the human is.',
     parameters: {
       type: 'object',
       properties: {
@@ -195,15 +242,25 @@ export function defineAdventureTools({ service, bindAgent, observeState, eventPo
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const { dx, dy, steps } = moveArgs(args)
-      const result = await service.move({ dx, dy, steps, signal: exec?.signal })
-      observeIfPossible(agentIdOf(exec), result.state, observeState)
+      const agentId = agentIdOf(exec)
+      const expectedWorldId = boundWorldFor(agentId, getBoundWorldId)
+      requireBinding(expectedWorldId)
+      const result = await service.move({
+        dx,
+        dy,
+        steps,
+        signal: exec?.signal,
+        ...worldOption(expectedWorldId),
+      })
+      requireSameWorld(result.state, expectedWorldId)
+      observeIfPossible(agentId, result.state, observeState)
       return { text: `${formatMoveResult(result.result, dx, dy)}\n\n${formatState(result.state)}` }
     },
   })
 
   tools.push({
     name: 'adventure_say',
-    description: 'Make your companion speak a short line in the game window. The human sees a speech bubble for about 8 seconds. Use this for in-world dialogue; your normal reply is separate. You must have joined the game first.',
+    description: 'Make your companion speak a short line in the game window. The human sees a speech bubble for about 8 seconds. Use this for in-world dialogue; your normal reply is separate. You must call adventure_join first; speech is rejected if the running world is not the world you are bound to.',
     parameters: {
       type: 'object',
       properties: {
@@ -220,7 +277,14 @@ export function defineAdventureTools({ service, bindAgent, observeState, eventPo
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const message = speechArg(args)
-      const result = await service.say({ text: message, signal: exec?.signal })
+      const agentId = agentIdOf(exec)
+      const expectedWorldId = boundWorldFor(agentId, getBoundWorldId)
+      requireBinding(expectedWorldId)
+      const result = await service.say({
+        text: message,
+        signal: exec?.signal,
+        ...worldOption(expectedWorldId),
+      })
       return { text: `The companion spoke in the game window: "${result.text}"` }
     },
   })
@@ -246,8 +310,9 @@ export function defineAdventureTools({ service, bindAgent, observeState, eventPo
       }
       const agentId = agentIdOf(exec)
       if (!agentId) throw new Error('This tool requires a live agent context.')
-      if (typeof eventPolicy.isController === 'function' && !eventPolicy.isController(agentId)) {
-        throw new Error('Only the agent currently controlling the companion can read or change its event policy. Call adventure_join first.')
+      if (typeof eventPolicy.isController === 'function'
+        && !(await eventPolicy.isController(agentId))) {
+        throw new Error('Only the agent currently bound to the running world\'s companion can read or change its event policy. Call adventure_join first.')
       }
       const input = argObject(args)
       for (const key of Object.keys(input)) {

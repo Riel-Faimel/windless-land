@@ -34,18 +34,18 @@ export class AdventureEventDispatcher {
     this._handledAt = new Map()
   }
 
-  _key(agentId, type) {
-    return `${agentId}\u0000${type}`
+  _key(agentId, type, worldId) {
+    return `${agentId}\u0000${worldId || ''}\u0000${type}`
   }
 
-  _coolingDown(agentId, item, now) {
+  _coolingDown(agentId, item, now, worldId) {
     if (!item.cooldownMs) return false
-    const last = this._handledAt.get(this._key(agentId, item.type))
+    const last = this._handledAt.get(this._key(agentId, item.type, worldId))
     return typeof last === 'number' && now - last < item.cooldownMs
   }
 
-  _mark(agentId, type, now) {
-    this._handledAt.set(this._key(agentId, type), now)
+  _mark(agentId, type, now, worldId) {
+    this._handledAt.set(this._key(agentId, type, worldId), now)
   }
 
   /**
@@ -60,6 +60,7 @@ export class AdventureEventDispatcher {
     const policy = this.getPolicy()
     const planned = planNeighborhoodEvent(policy, event)
     if (planned.length === 0) return
+    const worldId = typeof state?.worldId === 'string' ? state.worldId : ''
 
     const notifications = []
     let followedThisBatch = false
@@ -67,18 +68,22 @@ export class AdventureEventDispatcher {
 
     for (const item of planned) {
       if (item.mode === 'ignore') continue
-      if (this._coolingDown(agentId, item, now)) continue
+      if (this._coolingDown(agentId, item, now, worldId)) continue
 
       if (item.mode === 'notify') {
         notifications.push(item)
-        this._mark(agentId, item.type, now)
+        this._mark(agentId, item.type, now, worldId)
         continue
       }
 
       if (item.mode === 'say') {
         try {
-          await this.service.say({ text: item.action.text, ...(signal ? { signal } : {}) })
-          this._mark(agentId, item.type, now)
+          await this.service.say({
+            text: item.action.text,
+            ...(signal ? { signal } : {}),
+            ...(worldId ? { expectedWorldId: worldId } : {}),
+          })
+          this._mark(agentId, item.type, now, worldId)
         } catch (error) {
           this.log('Adventure fixed say action failed:', error?.message || error)
         }
@@ -92,9 +97,10 @@ export class AdventureEventDispatcher {
           const followed = await followHuman(this.service, state, {
             maxMoves: this.maxFollowMoves,
             ...(signal ? { signal } : {}),
+            ...(worldId ? { expectedWorldId: worldId } : {}),
           })
           if (followed?.state) latestState = followed.state
-          this._mark(agentId, item.type, now)
+          this._mark(agentId, item.type, now, worldId)
         } catch (error) {
           this.log('Adventure fixed follow action failed:', error?.message || error)
         }

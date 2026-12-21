@@ -15,6 +15,8 @@ function baseState({
   walkable = true,
 } = {}) {
   return {
+    worldId: 'world-7',
+    worldName: 'test world',
     seed: 'test-seed',
     revision: 7,
     generatedChunks: 4,
@@ -65,6 +67,8 @@ test('snapshotNeighborhood covers the 5x5 area around the companion', () => {
 test('snapshotNeighborhood also accepts a compact API v2 observation', () => {
   const full = baseState()
   const compact = {
+    worldId: full.worldId,
+    worldName: full.worldName,
     seed: full.seed,
     revision: full.revision,
     generatedChunks: full.generatedChunks,
@@ -177,7 +181,7 @@ test('event notifications are compact and carry the event type and level', () =>
   const near = moveHuman(far, 2, 0)
   const event = detectNeighborhoodChange(snapshotNeighborhood(far), snapshotNeighborhood(near))
   const text = formatEventNotifications(withLevels(event, 2), near)
-  assert.match(text, /^\[Yam Adventure\]\[v:7\] 1 automatic game event \(not a message from the human\):\n/)
+  assert.match(text, /^\[Yam Adventure\]\[world:test world\]\[worldId:world-7\]\[v:7\] 1 automatic game event \(not a message from the human\):\n/)
   assert.match(text, /- \[event:human_entered\]\[level:2\] The human entered your 2-tile watch area: \(5, 0\) -> \(2, 0\)\./)
   assert.match(text, /Relative to you: 4 tiles east \(outside\) -> 1 tile east \(inside\)\./)
   assert.match(text, /You \(DeepSeek\) are at \(1, 0\)\. The human is at \(2, 0\), 1 tile east \(dx=\+1, dy=0\)\./)

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .paths import default_session_file
 from .world import (
     CLIENT_VIEW_MAX_HEIGHT,
     CLIENT_VIEW_MAX_WIDTH,
@@ -29,13 +30,14 @@ APP_NAME = "yam-adventure"
 API_VERSION = 2
 CLIENT_PROTOCOL_VERSION = 1
 API_CAPABILITIES = (
+    "world.identity",
     "observe.compact",
     "observe.long-poll",
     "client.view",
     "client.move",
     "control.shutdown",
 )
-DEFAULT_SESSION_FILE = Path(__file__).resolve().parents[1] / "saves" / "session.json"
+DEFAULT_SESSION_FILE = default_session_file()
 DEFAULT_VIEW_WIDTH = 21
 DEFAULT_VIEW_HEIGHT = 11
 DEFAULT_CLIENT_VIEW_WIDTH = 33
@@ -43,6 +45,11 @@ DEFAULT_CLIENT_VIEW_HEIGHT = 20
 DEFAULT_SPEECH_SECONDS = 8.0
 MAX_BODY_BYTES = 16 * 1024
 OBSERVE_MAX_WAIT_MS = 10_000
+# Optional AI-tool guard: callers that already control a companion send the
+# world they are bound to. A session serving another world rejects the request
+# before it mutates or exposes that world. Desktop clients and the watcher do
+# not send this header.
+WORLD_HEADER = "X-Adventure-World"
 
 
 class _HttpError(Exception):
@@ -89,6 +96,31 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(401, "UNAUTHORIZED", "Missing or invalid session token.")
             return False
         return True
+
+    def _require_world(self) -> bool:
+        expected = self.headers.get(WORLD_HEADER)
+        if expected is None:
+            return True
+        world = self.server.world
+        if expected == world.world_id:
+            return True
+        if self.command == "POST":
+            self._discard_body()
+        message = (
+            f"This server is running world {world.name!r} ({world.world_id}), "
+            f"but the request is bound to world {expected!r}. "
+            "Call adventure_join to bind the currently running world."
+        )
+        self._send_json(409, {
+            "ok": False,
+            "error": {
+                "code": "WORLD_MISMATCH",
+                "message": message,
+                "currentWorldId": world.world_id,
+                "currentWorldName": world.name,
+            },
+        })
+        return False
 
     def _discard_body(self) -> None:
         """Consume a request body before replying so closing the socket is clean.
@@ -141,6 +173,8 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - stdlib API name
         if not self._require_auth():
             return
+        if not self._require_world():
+            return
         path = urlparse(self.path).path
         if path == "/api/state":
             self._dispatch(self._state)
@@ -155,6 +189,8 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib API name
         if not self._require_auth():
+            return
+        if not self._require_world():
             return
         path = urlparse(self.path).path
         if path == "/api/shutdown":
@@ -440,6 +476,7 @@ class GameApiServer:
             "pid": os.getpid(),
             "startedAt": self.started_at,
             "savePath": str(self.world.save_path),
+            "worldId": self.world.world_id,
             "name": self.world.name,
             "seed": self.world.seed,
         }

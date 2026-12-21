@@ -1,0 +1,64 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller one-file build for the manager, server and client modes."""
+
+from pathlib import Path
+
+ROOT = Path(SPECPATH).resolve().parent
+ENTRY = ROOT / "packaging" / "pyinstaller_entry.py"
+ICON = ROOT / "packaging" / "windows" / "adventure.ico"
+VERSION = ROOT / "packaging" / "windows" / "version-info.txt"
+
+hiddenimports = [
+    "adventure",
+    "adventure.__main__",
+    "adventure.entrypoint",
+    "adventure.server",
+    "adventure.client",
+    "adventure.launcher",
+    "adventure.ui",
+    "adventure.api",
+    "adventure.paths",
+    "adventure.processes",
+    "adventure.world_store",
+    "adventure.world",
+    "adventure.actors",
+    "adventure.terrain",
+]
+
+a = Analysis(
+    [str(ENTRY)],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[],
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["tkinter"],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="YamAdventure",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(ICON),
+    version=str(VERSION),
+)

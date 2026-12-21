@@ -66,6 +66,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(payload["chunks"], {})
         self.assertEqual(payload["seed"], "lazy-seed")
         self.assertEqual(payload["name"], "慵懒世界")
+        self.assertEqual(payload["worldId"], world.world_id)
         self.assertEqual(payload["format"], SAVE_FORMAT)
 
         # A 31x17 viewport centered on (0,0) intersects four 16x16 chunks.
@@ -273,18 +274,21 @@ class WorldGenerationTests(unittest.TestCase):
         payload["format"] = 1
         payload.pop("companion", None)
         payload.pop("name", None)
+        payload.pop("worldId", None)
         self.save_path.write_text(json.dumps(payload), encoding="utf-8")
 
         loaded = World.load(self.save_path)
         self.assertIsNone(loaded.companion)
         self.assertEqual(loaded.seed, "legacy")
         self.assertEqual(loaded.name, "legacy")
+        self.assertTrue(loaded.world_id)
         self.assertEqual(loaded.chunk_count, 4)
 
         joined, created = loaded.join_companion()
         self.assertTrue(created)
         data = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(data["format"], SAVE_FORMAT)
+        self.assertEqual(data["worldId"], loaded.world_id)
         self.assertEqual(data["companion"]["name"], "DeepSeek")
         self.assertEqual((joined.x, joined.y), (1, 0))
 
@@ -293,15 +297,49 @@ class WorldGenerationTests(unittest.TestCase):
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         payload["format"] = 2
         payload.pop("name", None)
+        payload.pop("worldId", None)
         self.save_path.write_text(json.dumps(payload), encoding="utf-8")
 
         loaded = World.load(self.save_path)
         self.assertEqual(loaded.name, "old-name-seed")
+        self.assertTrue(loaded.world_id)
         loaded.save()
-        self.assertEqual(
-            json.loads(self.save_path.read_text(encoding="utf-8"))["name"],
-            "old-name-seed",
-        )
+        saved = json.loads(self.save_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["name"], "old-name-seed")
+        self.assertEqual(saved["worldId"], loaded.world_id)
+
+    def test_world_id_is_stable_and_legacy_ids_are_deterministic(self) -> None:
+        first_path = self.save_path
+        second_path = Path(self.temp.name) / "second.json"
+        first = World.create("same-seed", first_path)
+        second = World.create("same-seed", second_path)
+        self.assertNotEqual(first.world_id, second.world_id)
+        self.assertEqual(World.load(first_path).world_id, first.world_id)
+
+        payload = json.loads(first_path.read_text(encoding="utf-8"))
+        payload["format"] = 3
+        payload.pop("worldId", None)
+        first_path.write_text(json.dumps(payload), encoding="utf-8")
+        derived_one = World.load(first_path).world_id
+        derived_two = World.load(first_path).world_id
+        self.assertTrue(derived_one)
+        self.assertEqual(derived_one, derived_two)
+        self.assertEqual(World.load(second_path).world_id, second.world_id)
+        self.assertNotEqual(derived_one, first.world_id)
+
+    def test_format_four_requires_world_id(self) -> None:
+        World.create("missing-id", self.save_path)
+        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["format"], SAVE_FORMAT)
+        payload.pop("worldId")
+        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
+
+        payload["worldId"] = "   "
+        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
 
     def test_very_long_seed_gets_a_bounded_default_world_name(self) -> None:
         seed = "seed-" + "x" * 80
@@ -345,6 +383,8 @@ class WorldGenerationTests(unittest.TestCase):
         world.move_companion(0, 1)
         snapshot = world.api_snapshot()
         self.assertEqual(snapshot["seed"], "snapshot")
+        self.assertEqual(snapshot["worldId"], world.world_id)
+        self.assertEqual(snapshot["worldName"], "snapshot")
         self.assertEqual(snapshot["human"]["x"], 0)
         self.assertEqual(snapshot["humanOffset"], {"dx": -1, "dy": -1})
         self.assertEqual(snapshot["companion"]["name"], "DeepSeek")
@@ -365,6 +405,8 @@ class WorldGenerationTests(unittest.TestCase):
         world = World.create("client-seed", self.save_path, name="客户端世界")
         snapshot = world.client_snapshot(15, 9)
         self.assertEqual(snapshot["name"], "客户端世界")
+        self.assertEqual(snapshot["worldName"], "客户端世界")
+        self.assertEqual(snapshot["worldId"], world.world_id)
         self.assertEqual((snapshot["view"]["width"], snapshot["view"]["height"]), (15, 9))
         self.assertEqual((snapshot["view"]["x0"], snapshot["view"]["y0"]), (-7, -4))
         self.assertEqual((snapshot["human"]["x"], snapshot["human"]["y"]), (0, 0))

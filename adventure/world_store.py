@@ -14,10 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .errors import WorldError
+from .paths import default_saves_dir
 from .seeds import random_seed
 from .world import World, normalize_world_name
 
-DEFAULT_SAVES_DIR = Path(__file__).resolve().parents[1] / "saves"
+DEFAULT_SAVES_DIR = default_saves_dir()
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,7 @@ class WorldSummary:
     """One row in the management interface's world list."""
 
     id: str
+    world_id: str | None
     name: str
     seed: str
     path: Path
@@ -91,6 +93,7 @@ class WorldCatalog:
                 size_bytes = 0
             return WorldSummary(
                 id=world_id,
+                world_id=None,
                 name=f"{world_id}（无法读取）",
                 seed="",
                 path=path,
@@ -114,6 +117,7 @@ class WorldCatalog:
             size_bytes = 0
         return WorldSummary(
             id=world_id,
+            world_id=world.world_id,
             name=world.name,
             seed=world.seed,
             path=path,
@@ -170,6 +174,7 @@ class WorldCatalog:
         stat = path.stat()
         return WorldSummary(
             id=world_id,
+            world_id=world.world_id,
             name=world.name,
             seed=world.seed,
             path=path,

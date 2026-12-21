@@ -1,6 +1,8 @@
 .cache/
 _scratch/
 dev-data/
+build/
+dist/
 plugin/data/
 adventure-plugin/data/
 node_modules/

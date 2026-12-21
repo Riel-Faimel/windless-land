@@ -13,6 +13,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,9 +56,10 @@ from .terrain import (
     tile_variant,
 )
 
-SAVE_FORMAT = 3
-SUPPORTED_SAVE_FORMATS = (1, 2, 3)
+SAVE_FORMAT = 4
+SUPPORTED_SAVE_FORMATS = (1, 2, 3, 4)
 MAX_WORLD_NAME_LENGTH = 48
+MAX_WORLD_ID_LENGTH = 128
 CLIENT_VIEW_MAX_WIDTH = 161
 CLIENT_VIEW_MAX_HEIGHT = 101
 _SAVE_REPLACE_ATTEMPTS = 5
@@ -89,6 +91,31 @@ def _seed_world_name(seed: str) -> str:
     return seed[: MAX_WORLD_NAME_LENGTH - 1] + "…"
 
 
+def normalize_world_id(world_id: Any) -> str:
+    """Validate the stable identifier written to saves, sessions and AI state."""
+    if not isinstance(world_id, str):
+        raise ValueError("worldId 必须是文本。")
+    value = world_id.strip()
+    if value == "":
+        raise ValueError("worldId 不能为空。")
+    if len(value) > MAX_WORLD_ID_LENGTH:
+        raise ValueError(f"worldId 不能超过 {MAX_WORLD_ID_LENGTH} 个字符。")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("worldId 不能包含控制字符。")
+    return value
+
+
+def _legacy_world_id(path: Path, seed: str, created_at: str | None) -> str:
+    """Derive a stable id for format 1-3 saves that predate worldId.
+
+    The id becomes fixed in the file as soon as the world is saved in format 4.
+    Including the resolved path keeps two identical seeds in separate save
+    files distinct without rewriting the old file merely to list it.
+    """
+    basis = f"{path.resolve()}|{seed}|{created_at or ''}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"yam-adventure:legacy:{basis}"))
+
+
 class World:
     """Manager for one save: composes terrain and actor managers."""
 
@@ -98,6 +125,7 @@ class World:
         seed: str | int | None,
         save_path: str | Path,
         name: str | None = None,
+        world_id: str | None = None,
         chunks: dict[tuple[int, int], Chunk] | None = None,
         x: int = 0,
         y: int = 0,
@@ -116,6 +144,9 @@ class World:
         )
         self.name = normalize_world_name(
             _seed_world_name(self.seed) if name is None else name
+        )
+        self.world_id = (
+            normalize_world_id(world_id) if world_id is not None else str(uuid.uuid4())
         )
         self.save_path = Path(save_path)
         self.revision = 0
@@ -150,9 +181,10 @@ class World:
         save_path: str | Path,
         *,
         name: str | None = None,
+        world_id: str | None = None,
     ) -> "World":
         seed_text = random_seed() if seed is None else normalize_seed(seed)
-        world = cls(seed=seed_text, save_path=save_path, name=name)
+        world = cls(seed=seed_text, save_path=save_path, name=name, world_id=world_id)
         world.save()
         return world
 
@@ -205,6 +237,18 @@ class World:
                 world_name = normalize_world_name(raw_name)
             except ValueError as error:
                 raise SaveError(f"存档中的世界名称无效: {error}") from error
+        raw_created_at = payload.get("createdAt")
+        created_at = raw_created_at if isinstance(raw_created_at, str) else None
+        raw_world_id = payload.get("worldId")
+        if raw_world_id is None:
+            if save_format >= 4:
+                raise SaveError("存档缺少 worldId，无法识别这个世界。")
+            world_id = _legacy_world_id(path, seed, created_at)
+        else:
+            try:
+                world_id = normalize_world_id(raw_world_id)
+            except ValueError as error:
+                raise SaveError(f"存档中的 worldId 无效: {error}") from error
 
         try:
             human = Human.from_dict(payload.get("player"))
@@ -230,18 +274,18 @@ class World:
             except (TypeError, ValueError) as error:
                 raise SaveError(f"存档中的 AI 同伴无效: {error}") from error
 
-        created_at = payload.get("createdAt")
         updated_at = payload.get("updatedAt")
         return cls(
             seed=seed,
             save_path=path,
             name=world_name,
+            world_id=world_id,
             chunks=chunks,
             x=human.x,
             y=human.y,
             steps=human.steps,
             companion=companion,
-            created_at=created_at if isinstance(created_at, str) else None,
+            created_at=created_at,
             updated_at=updated_at if isinstance(updated_at, str) else None,
         )
 
@@ -472,6 +516,8 @@ class World:
                 companion_payload["chunkY"] = companion.y // CHUNK_SIZE
                 human_offset = {"dx": human_actor.x - companion.x, "dy": human_actor.y - companion.y}
             return {
+                "worldId": self.world_id,
+                "worldName": self.name,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
@@ -543,6 +589,8 @@ class World:
                     "walkable": walkable,
                 }
             return {
+                "worldId": self.world_id,
+                "worldName": self.name,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
@@ -604,7 +652,9 @@ class World:
                 for row in tiles
             ]
             return {
+                "worldId": self.world_id,
                 "name": self.name,
+                "worldName": self.name,
                 "seed": self.seed,
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
@@ -634,6 +684,7 @@ class World:
             companion = self._actor_manager.companion
             payload = {
                 "format": SAVE_FORMAT,
+                "worldId": self.world_id,
                 "name": self.name,
                 "generator": GENERATOR_ID,
                 "seed": self.seed,
