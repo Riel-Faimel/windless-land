@@ -29,6 +29,9 @@ from .terrain import AppearanceError, get_generator_appearance
 #: this generous timeout without freezing the UI.
 DEFAULT_TIMEOUT_SECONDS = 30.0
 VIEW_MARGIN = 2
+#: Largest viewport the existing /api/world/view route accepts (no new route).
+MAP_VIEW_MAX_WIDTH = 161
+MAP_VIEW_MAX_HEIGHT = 101
 
 
 class RemoteWorldError(WorldError):
@@ -452,6 +455,43 @@ class RemoteWorld:
         )
         self._apply_state(payload.get("state"))
         return self.last_view_generated
+
+    def fetch_map(
+        self,
+        width: int = MAP_VIEW_MAX_WIDTH,
+        height: int = MAP_VIEW_MAX_HEIGHT,
+    ) -> dict[str, Any]:
+        """Fetch a fresh, large local map without touching the cached main view.
+
+        This uses the existing ``/api/world/view`` route with the server's
+        maximum viewport (161x101 by default).  The decoded state is returned to
+        the caller untouched: no field or actor cache on this proxy is updated,
+        so the game view and any session prediction state stay authoritative for
+        rendering and movement.
+        """
+        for label, value, maximum in (
+            ("width", width, MAP_VIEW_MAX_WIDTH),
+            ("height", height, MAP_VIEW_MAX_HEIGHT),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+                or value > maximum
+            ):
+                raise ValueError(f"{label} must be between 1 and {maximum}")
+        token = self._require_controller()
+        query = urlencode({"center": self.actor_id, "width": width, "height": height})
+        payload = self._request(
+            "GET",
+            f"/api/world/view?{query}",
+            token=token,
+            expected_world=True,
+        )
+        state = payload.get("state")
+        if not isinstance(state, dict) or not isinstance(state.get("view"), dict):
+            raise RemoteWorldError("服务端返回了无效的地图状态。")
+        return state
 
     def command(self, command: dict[str, Any]) -> dict[str, Any]:
         """Send one generic actor command and return the server response.

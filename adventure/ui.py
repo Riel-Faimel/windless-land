@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +19,7 @@ from PySide6.QtGui import (
     QFontDatabase,
     QFontMetrics,
     QIcon,
+    QImage,
     QKeySequence,
     QLinearGradient,
     QPainter,
@@ -28,7 +31,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -38,6 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .client import MAP_VIEW_MAX_HEIGHT, MAP_VIEW_MAX_WIDTH
 from .errors import WorldError
 from .client_session import ClientSession
 from .inventory import (
@@ -58,7 +64,7 @@ CELL_SIZE = 30
 WINDOW_TITLE = "冒险世界"
 HINT_TEXT = (
     "方向键 / WASD 移动   ·   E 采集   ·   Tab / I 背包   ·   "
-    "1-9 选择物品栏   ·   C 区块边界   ·   F1 帮助"
+    "1-9 选择物品栏   ·   M 地图   ·   C 区块边界   ·   F1 帮助"
 )
 INVENTORY_SLOT_SIZE = 42
 INVENTORY_SLOT_GAP = 5
@@ -464,6 +470,809 @@ class InventoryWidget(QWidget):
             painter.drawEllipse(QPointF(center_x, top + 18), 6, 6)
 
 
+_MAP_TERRAIN_LABELS = {
+    "grass": "草地",
+    "river": "河流",
+    "wetland": "湿地",
+    "stream": "小溪",
+    "great_river": "江",
+    "ocean": "海洋",
+}
+_MAP_LEGEND_MARKERS = (
+    ("self", "玩家（你）"),
+    ("actor_human", "其他玩家"),
+    ("actor_ai", "AI 角色"),
+    ("tree", "树"),
+    ("bush_mature", "树莓丛（成熟）"),
+    ("bush_immature", "树莓丛（未成熟）"),
+    ("rabbit", "兔"),
+    ("bird", "鸟"),
+    ("fox", "狐"),
+    ("unknown", "未知目标"),
+)
+
+
+def _paint_map_marker(
+    painter: QPainter,
+    cx: float,
+    cy: float,
+    marker: str,
+    size: float,
+    *,
+    mature: bool = True,
+) -> None:
+    """Paint one compact map symbol (shared by the map and its legend)."""
+    r = max(3.0, float(size) / 2.0)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    outline = QPen(
+        QColor(8, 14, 11, 215),
+        max(1.0, size * 0.08),
+        Qt.PenStyle.SolidLine,
+        Qt.PenCapStyle.RoundCap,
+        Qt.PenJoinStyle.RoundJoin,
+    )
+    if marker == "self":
+        painter.setPen(QPen(QColor(255, 221, 146, 245), max(1.5, size * 0.17)))
+        painter.setBrush(QColor(18, 30, 40, 230))
+        painter.drawEllipse(QPointF(cx, cy), r, r)
+        painter.setPen(QPen(QColor("#e3f0ff"), max(0.9, size * 0.07)))
+        painter.setBrush(QColor("#5d86c4"))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.66, r * 0.66)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f4d4ae"))
+        painter.drawEllipse(QPointF(cx, cy - r * 0.12), r * 0.27, r * 0.30)
+    elif marker == "actor_human":
+        painter.setPen(outline)
+        painter.setBrush(QColor("#5d86c4"))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.86, r * 0.86)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f4d4ae"))
+        painter.drawEllipse(QPointF(cx, cy - r * 0.18), r * 0.36, r * 0.38)
+        painter.setBrush(QColor("#2c456d"))
+        painter.drawEllipse(QPointF(cx, cy + r * 0.42), r * 0.52, r * 0.30)
+    elif marker == "actor_ai":
+        diamond = QPainterPath()
+        diamond.moveTo(cx, cy - r * 1.06)
+        diamond.lineTo(cx + r * 0.92, cy)
+        diamond.lineTo(cx, cy + r * 1.06)
+        diamond.lineTo(cx - r * 0.92, cy)
+        diamond.closeSubpath()
+        painter.setPen(QPen(QColor("#8f622c"), max(1.0, size * 0.10)))
+        painter.setBrush(QColor("#ffe29a"))
+        painter.drawPath(diamond)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#4a3520"))
+        painter.drawEllipse(QPointF(cx - r * 0.26, cy - r * 0.04), r * 0.11, r * 0.15)
+        painter.drawEllipse(QPointF(cx + r * 0.26, cy - r * 0.04), r * 0.11, r * 0.15)
+    elif marker == "tree":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#4a3421"))
+        painter.drawRect(QRectF(cx - r * 0.16, cy + r * 0.05, r * 0.32, r * 0.85))
+        painter.setPen(QPen(QColor(8, 24, 15, 220), max(0.9, size * 0.07)))
+        painter.setBrush(QColor("#3f7f4f"))
+        painter.drawEllipse(QPointF(cx - r * 0.28, cy - r * 0.10), r * 0.62, r * 0.62)
+        painter.drawEllipse(QPointF(cx + r * 0.30, cy - r * 0.05), r * 0.56, r * 0.56)
+        painter.setBrush(QColor("#5da36b"))
+        painter.drawEllipse(QPointF(cx, cy - r * 0.45), r * 0.66, r * 0.64)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(198, 230, 165, 120))
+        painter.drawEllipse(QPointF(cx - r * 0.18, cy - r * 0.65), r * 0.20, r * 0.14)
+    elif marker in ("bush_mature", "bush_immature"):
+        is_mature = marker == "bush_mature"
+        painter.setPen(QPen(QColor(8, 24, 15, 210), max(0.9, size * 0.07)))
+        painter.setBrush(QColor("#4f8c55") if is_mature else QColor("#73816a"))
+        for dx, dy, radius in ((-0.42, 0.16, 0.52), (0.42, 0.16, 0.52), (0.0, -0.22, 0.66)):
+            painter.drawEllipse(QPointF(cx + dx * r, cy + dy * r), radius * r, radius * r)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if is_mature:
+            painter.setBrush(QColor("#d94a5a"))
+            for dx, dy in ((-0.38, 0.05), (0.22, -0.28), (0.40, 0.28), (0.0, 0.30)):
+                painter.drawEllipse(QPointF(cx + dx * r, cy + dy * r), r * 0.17, r * 0.17)
+            painter.setBrush(QColor("#f07a98"))
+            for dx, dy in ((-0.41, 0.01), (0.19, -0.32)):
+                painter.drawEllipse(QPointF(cx + dx * r, cy + dy * r), r * 0.07, r * 0.07)
+        else:
+            painter.setBrush(QColor(201, 205, 175, 180))
+            for dx, dy in ((-0.38, 0.05), (0.22, -0.28), (0.40, 0.28)):
+                painter.drawEllipse(QPointF(cx + dx * r, cy + dy * r), r * 0.09, r * 0.09)
+    elif marker == "rabbit":
+        rabbit_outline = QPen(QColor("#5a4630"), max(0.9, size * 0.07))
+        painter.setPen(rabbit_outline)
+        painter.setBrush(QColor("#f1e7cf"))
+        painter.drawEllipse(QPointF(cx - r * 0.30, cy - r * 0.74), r * 0.20, r * 0.48)
+        painter.drawEllipse(QPointF(cx + r * 0.30, cy - r * 0.74), r * 0.20, r * 0.48)
+        painter.setBrush(QColor("#fff7e6"))
+        painter.drawEllipse(QPointF(cx, cy + r * 0.16), r * 0.78, r * 0.66)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#d99b9b"))
+        painter.drawEllipse(QPointF(cx - r * 0.30, cy - r * 0.68), r * 0.08, r * 0.28)
+        painter.drawEllipse(QPointF(cx + r * 0.30, cy - r * 0.68), r * 0.08, r * 0.28)
+        painter.setBrush(QColor("#2c2a25"))
+        painter.drawEllipse(QPointF(cx - r * 0.28, cy + r * 0.02), r * 0.10, r * 0.11)
+        painter.drawEllipse(QPointF(cx + r * 0.28, cy + r * 0.02), r * 0.10, r * 0.11)
+        painter.setBrush(QColor("#d98d8d"))
+        painter.drawEllipse(QPointF(cx, cy + r * 0.22), r * 0.10, r * 0.08)
+    elif marker == "bird":
+        for direction in (-1.0, 1.0):
+            wing = QPainterPath()
+            wing.moveTo(cx, cy + r * 0.18)
+            wing.cubicTo(
+                cx + direction * r * 0.32,
+                cy - r * 0.70,
+                cx + direction * r * 0.92,
+                cy - r * 0.78,
+                cx + direction * r * 1.06,
+                cy - r * 0.18,
+            )
+            wing.cubicTo(
+                cx + direction * r * 0.74,
+                cy - r * 0.08,
+                cx + direction * r * 0.34,
+                cy + r * 0.10,
+                cx,
+                cy + r * 0.30,
+            )
+            wing.closeSubpath()
+            painter.setPen(QPen(QColor("#244859"), max(0.8, size * 0.06)))
+            painter.setBrush(QColor("#bde3f2"))
+            painter.drawPath(wing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#31596b"))
+        painter.drawEllipse(QPointF(cx, cy + r * 0.16), r * 0.20, r * 0.28)
+        painter.setBrush(QColor("#eab65e"))
+        beak = QPainterPath()
+        beak.moveTo(cx, cy + r * 0.10)
+        beak.lineTo(cx + r * 0.26, cy + r * 0.26)
+        beak.lineTo(cx, cy + r * 0.40)
+        beak.closeSubpath()
+        painter.drawPath(beak)
+    elif marker == "fox":
+        head = QPainterPath()
+        head.moveTo(cx - r * 0.95, cy + r * 0.55)
+        head.lineTo(cx - r * 0.72, cy - r * 0.72)
+        head.lineTo(cx - r * 0.30, cy - r * 0.18)
+        head.lineTo(cx, cy - r * 0.42)
+        head.lineTo(cx + r * 0.30, cy - r * 0.18)
+        head.lineTo(cx + r * 0.72, cy - r * 0.72)
+        head.lineTo(cx + r * 0.95, cy + r * 0.55)
+        head.closeSubpath()
+        painter.setPen(QPen(QColor("#4f2b16"), max(1.0, size * 0.09)))
+        painter.setBrush(QColor("#df7f3e"))
+        painter.drawPath(head)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#f8e6cf"))
+        painter.drawEllipse(QPointF(cx, cy + r * 0.38), r * 0.42, r * 0.30)
+        painter.setBrush(QColor("#271b12"))
+        painter.drawEllipse(QPointF(cx - r * 0.34, cy - r * 0.02), r * 0.10, r * 0.12)
+        painter.drawEllipse(QPointF(cx + r * 0.34, cy - r * 0.02), r * 0.10, r * 0.12)
+        painter.drawEllipse(QPointF(cx, cy + r * 0.44), r * 0.12, r * 0.09)
+    else:
+        painter.setPen(outline)
+        painter.setBrush(QColor("#8b968e"))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.86, r * 0.86)
+        font = QFont("Segoe UI")
+        font.setBold(True)
+        font.setPixelSize(max(8, int(size * 0.95)))
+        painter.setFont(font)
+        painter.setPen(QColor("#101713"))
+        painter.drawText(
+            QRectF(cx - r, cy - r, 2.0 * r, 2.0 * r),
+            Qt.AlignmentFlag.AlignCenter,
+            "?",
+        )
+    painter.restore()
+
+
+class MapCanvas(QWidget):
+    """Graphical rendering of one map snapshot (no game-state mutation)."""
+
+    def __init__(
+        self,
+        tile_pixmaps: dict[int, QPixmap],
+        appearances,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tile_pixmaps = tile_pixmaps or {}
+        self._appearances = appearances or {}
+        self._state: dict | None = None
+        self._message = "正在获取地图…"
+        self._cache_image: QImage | None = None
+        self._cache_key: tuple | None = None
+        self.setMinimumSize(640, 380)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+    def set_state(self, state: dict) -> None:
+        self._state = state
+        self._message = ""
+        self._cache_image = None
+        self._cache_key = None
+        self.update()
+
+    def set_message(self, message: str) -> None:
+        self._message = message
+        self.update()
+
+    def _build_terrain_cache(self, view: dict, cell: float) -> QImage:
+        width = int(view["width"])
+        height = int(view["height"])
+        pixel_width = max(1, int(math.ceil(width * cell)))
+        pixel_height = max(1, int(math.ceil(height * cell)))
+        tile_width = width * cell
+        tile_height = height * cell
+        image = QImage(pixel_width, pixel_height, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(QColor("#07100b"))
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        tiles = view["tiles"]
+        for row in range(height):
+            for col in range(width):
+                try:
+                    code = int(tiles[row][col])
+                except (TypeError, ValueError, IndexError):
+                    code = 0
+                target = QRectF(
+                    (col / width) * tile_width,
+                    (row / height) * tile_height,
+                    tile_width / width,
+                    tile_height / height,
+                )
+                pixmap = self._tile_pixmaps.get(code)
+                if pixmap is not None and not pixmap.isNull():
+                    painter.drawPixmap(
+                        target,
+                        pixmap,
+                        QRectF(0.0, 0.0, pixmap.width(), pixmap.height()),
+                    )
+                    continue
+                terrain_id = code // VARIANTS_PER_TERRAIN
+                variant = code % VARIANTS_PER_TERRAIN
+                appearance = self._appearances.get(terrain_id)
+                if appearance is not None and appearance.palette:
+                    painter.fillRect(
+                        target,
+                        QColor(appearance.palette[variant % len(appearance.palette)][0]),
+                    )
+                else:
+                    painter.fillRect(target, QColor("#223226"))
+        painter.end()
+        return image
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#07100b"))
+        state = self._state
+        view = state.get("view") if isinstance(state, dict) else None
+        if not isinstance(view, dict):
+            painter.setPen(QColor("#a9c2b0"))
+            painter.setFont(QFont("Microsoft YaHei UI", 12))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._message)
+            painter.end()
+            return
+        try:
+            width = int(view["width"])
+            height = int(view["height"])
+            origin_x = int(view["x0"])
+            origin_y = int(view["y0"])
+            tiles = view["tiles"]
+            if (
+                width < 1
+                or height < 1
+                or not isinstance(tiles, list)
+                or len(tiles) != height
+                or any(not isinstance(row, list) or len(row) != width for row in tiles)
+            ):
+                raise ValueError("bad map dimensions")
+        except (KeyError, TypeError, ValueError):
+            painter.setPen(QColor("#ffb38a"))
+            painter.setFont(QFont("Microsoft YaHei UI", 11))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignmentFlag.AlignCenter,
+                "地图数据格式无效",
+            )
+            painter.end()
+            return
+        available = QRectF(self.rect()).adjusted(10.0, 10.0, -10.0, -10.0)
+        cell = min(available.width() / width, available.height() / height)
+        if cell <= 0.0:
+            painter.end()
+            return
+        map_width = width * cell
+        map_height = height * cell
+        map_rect = QRectF(
+            available.left() + (available.width() - map_width) / 2.0,
+            available.top() + (available.height() - map_height) / 2.0,
+            map_width,
+            map_height,
+        )
+        cache_key = (id(state), width, height, round(cell, 5))
+        if self._cache_image is None or self._cache_key != cache_key:
+            self._cache_image = self._build_terrain_cache(view, cell)
+            self._cache_key = cache_key
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawImage(map_rect, self._cache_image)
+        painter.setPen(QPen(QColor(170, 220, 190, 90), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(map_rect)
+
+        def point_for(x: int, y: int) -> QPointF | None:
+            col = x - origin_x
+            row = y - origin_y
+            if not (0 <= col < width and 0 <= row < height):
+                return None
+            return QPointF(
+                map_rect.left() + (col + 0.5) * cell,
+                map_rect.top() + (row + 0.5) * cell,
+            )
+
+        marker_size = max(10.0, min(19.0, cell * 2.2))
+        markers: list[tuple[int, str, int, int, str, bool]] = []
+        for index, entity in enumerate(state.get("entities", ()) or ()):
+            kind = str(getattr(entity, "kind", "") if not isinstance(entity, dict) else entity.get("kind", ""))
+            identity = str(
+                getattr(entity, "entity_id", None)
+                if not isinstance(entity, dict)
+                else entity.get("id", "")
+            ) or f"entity-{index}"
+            if kind == "tree":
+                marker = "tree"
+            elif kind == "raspberry_bush":
+                mature = bool(
+                    getattr(entity, "mature", True)
+                    if not isinstance(entity, dict)
+                    else entity.get("mature", True)
+                )
+                marker = "bush_mature" if mature else "bush_immature"
+            else:
+                marker = "unknown"
+            markers.append(
+                (
+                    0,
+                    marker,
+                    int(getattr(entity, "x", 0) if not isinstance(entity, dict) else entity.get("x", 0)),
+                    int(getattr(entity, "y", 0) if not isinstance(entity, dict) else entity.get("y", 0)),
+                    identity,
+                    True,
+                )
+            )
+        for index, creature in enumerate(state.get("creatures", ()) or ()):
+            kind = str(getattr(creature, "kind", "") if not isinstance(creature, dict) else creature.get("kind", ""))
+            identity = str(
+                getattr(creature, "creature_id", None)
+                if not isinstance(creature, dict)
+                else creature.get("id", "")
+            ) or f"creature-{index}"
+            marker = kind if kind in ("rabbit", "bird", "fox") else "unknown"
+            markers.append(
+                (
+                    1,
+                    marker,
+                    int(getattr(creature, "x", 0) if not isinstance(creature, dict) else creature.get("x", 0)),
+                    int(getattr(creature, "y", 0) if not isinstance(creature, dict) else creature.get("y", 0)),
+                    identity,
+                    True,
+                )
+            )
+        self_actor = state.get("self") if isinstance(state.get("self"), dict) else {}
+        self_id = str(state.get("selfActorId") or self_actor.get("actorId") or "")
+        for index, actor in enumerate(state.get("actors", ()) or ()):
+            actor_id = str(
+                getattr(actor, "actor_id", None)
+                if not isinstance(actor, dict)
+                else actor.get("actorId", "")
+            )
+            if actor_id == self_id:
+                continue
+            kind = str(getattr(actor, "kind", "") if not isinstance(actor, dict) else actor.get("kind", ""))
+            marker = (
+                "actor_human"
+                if kind == "human"
+                else "actor_ai"
+                if kind == "ai"
+                else "unknown"
+            )
+            markers.append(
+                (
+                    2,
+                    marker,
+                    int(getattr(actor, "x", 0) if not isinstance(actor, dict) else actor.get("x", 0)),
+                    int(getattr(actor, "y", 0) if not isinstance(actor, dict) else actor.get("y", 0)),
+                    actor_id or f"actor-{index}",
+                    False,
+                )
+            )
+        try:
+            self_x = int(self_actor.get("x"))
+            self_y = int(self_actor.get("y"))
+        except (TypeError, ValueError):
+            self_x = self_y = None
+        if self_x is not None and self_y is not None:
+            markers.append((3, "self", self_x, self_y, self_id or "self", False))
+        for order, marker, x, y, identity, jitter in markers:
+            point = point_for(x, y)
+            if point is None:
+                continue
+            if jitter:
+                phase = _stable_phase(identity)
+                point = QPointF(
+                    point.x() + math.cos(phase) * cell * 0.16,
+                    point.y() + math.sin(phase) * cell * 0.16,
+                )
+            _paint_map_marker(
+                painter,
+                point.x(),
+                point.y(),
+                marker,
+                marker_size,
+                mature=marker != "bush_immature",
+            )
+        painter.end()
+
+
+class _MapLegendSwatch(QWidget):
+    def __init__(
+        self,
+        *,
+        pixmap: QPixmap | None = None,
+        appearance=None,
+        marker: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._pixmap = pixmap
+        self._appearance = appearance
+        self._marker = marker
+        self.setFixedSize(22, 18)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._marker is not None:
+            _paint_map_marker(painter, 11.0, 9.0, self._marker, 14.0)
+        elif self._pixmap is not None and not self._pixmap.isNull():
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(
+                QRectF(1.0, 1.0, 20.0, 16.0),
+                self._pixmap,
+                QRectF(0.0, 0.0, self._pixmap.width(), self._pixmap.height()),
+            )
+            painter.setPen(QPen(QColor(205, 230, 215, 110), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(1.0, 1.0, 20.0, 16.0))
+        elif self._appearance is not None and self._appearance.palette:
+            top_color, bottom_color = self._appearance.palette[0]
+            gradient = QLinearGradient(0.0, 1.0, 0.0, 17.0)
+            gradient.setColorAt(0.0, QColor(top_color))
+            gradient.setColorAt(1.0, QColor(bottom_color))
+            painter.setPen(QPen(QColor(205, 230, 215, 110), 1.0))
+            painter.setBrush(QBrush(gradient))
+            painter.drawRoundedRect(QRectF(1.0, 1.0, 20.0, 16.0), 3.0, 3.0)
+        painter.end()
+
+
+class MapLegendWidget(QFrame):
+    """Readable legend for terrain styles and every map symbol."""
+
+    def __init__(
+        self,
+        appearances,
+        tile_pixmaps: dict[int, QPixmap] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("mapLegend")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.entries: list[str] = []
+        tile_pixmaps = tile_pixmaps or {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 8)
+        layout.setSpacing(4)
+        title = QLabel("图例", self)
+        title.setObjectName("mapLegendTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(title)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(3)
+        column_count = 4
+        index = 0
+
+        def add_item(label: str, *, pixmap=None, appearance=None, marker=None) -> None:
+            nonlocal index
+            item = QWidget(self)
+            row_layout = QHBoxLayout(item)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(4)
+            row_layout.addWidget(
+                _MapLegendSwatch(
+                    pixmap=pixmap,
+                    appearance=appearance,
+                    marker=marker,
+                    parent=item,
+                )
+            )
+            text = QLabel(label, item)
+            text.setObjectName("mapLegendLabel")
+            text.setTextFormat(Qt.TextFormat.PlainText)
+            row_layout.addWidget(text)
+            grid.addWidget(item, index // column_count, index % column_count)
+            self.entries.append(label)
+            index += 1
+
+        for terrain_id, appearance in appearances.items():
+            code = terrain_id * VARIANTS_PER_TERRAIN
+            label = _MAP_TERRAIN_LABELS.get(appearance.style, appearance.style)
+            add_item(
+                label,
+                pixmap=tile_pixmaps.get(code),
+                appearance=appearance,
+            )
+        for marker, label in _MAP_LEGEND_MARKERS:
+            add_item(label, marker=marker)
+        layout.addLayout(grid)
+        self.setAccessibleName("地图图例：" + "、".join(self.entries))
+
+
+class MapWindow(QDialog):
+    """Non-modal, auto-refreshing local map window for the player."""
+
+    closed = Signal()
+
+    REFRESH_INTERVAL_MS = 1600
+    RESULT_POLL_MS = 40
+
+    def __init__(
+        self,
+        world,
+        canvas,
+        parent: QWidget | None = None,
+        *,
+        fetch=None,
+        refresh_interval_ms: int = REFRESH_INTERVAL_MS,
+    ) -> None:
+        super().__init__(parent)
+        self._world = world
+        self._canvas_source = canvas
+        self._fetch = fetch if fetch is not None else world.fetch_map
+        self._refresh_interval_ms = max(50, int(refresh_interval_ms))
+        self._state: dict | None = None
+        self._closed = False
+        self._generation = 0
+        self._fetch_in_flight = False
+        self._results: queue.Queue = queue.Queue()
+        self.setModal(False)
+        self.setWindowTitle(f"本地地图 · {getattr(world, 'name', '')}")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.resize(1040, 760)
+        self.setMinimumSize(860, 600)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 14)
+        root.setSpacing(8)
+        header = QHBoxLayout()
+        self.title_label = QLabel("本地地图", self)
+        self.title_label.setObjectName("mapTitle")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.title_label)
+        header.addStretch(1)
+        self.close_hint_label = QLabel("按 M 或 Esc 关闭", self)
+        self.close_hint_label.setObjectName("mapCloseHint")
+        self.close_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.close_hint_label)
+        root.addLayout(header)
+
+        self.info_label = QLabel("", self)
+        self.info_label.setObjectName("mapInfo")
+        self.info_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.info_label.setWordWrap(True)
+        root.addWidget(self.info_label)
+
+        self.map_canvas = MapCanvas(
+            getattr(canvas, "_tile_pixmaps", {}),
+            getattr(canvas, "_appearances", {}),
+            self,
+        )
+        root.addWidget(self.map_canvas, 1)
+        self.legend = MapLegendWidget(
+            getattr(canvas, "_appearances", {}),
+            getattr(canvas, "_tile_pixmaps", {}),
+            self,
+        )
+        root.addWidget(self.legend)
+
+        footer = QHBoxLayout()
+        self.status_label = QLabel("正在获取地图…", self)
+        self.status_label.setObjectName("mapStatus")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setWordWrap(True)
+        footer.addWidget(self.status_label, 1)
+        self.refresh_button = QPushButton("立即刷新", self)
+        self.refresh_button.setObjectName("button")
+        self.refresh_button.setAutoDefault(False)
+        self.refresh_button.setDefault(False)
+        self.refresh_button.clicked.connect(self._request_refresh)
+        footer.addWidget(self.refresh_button)
+        root.addLayout(footer)
+        self.setStyleSheet(self._stylesheet())
+
+        self._result_timer = QTimer(self)
+        self._result_timer.setInterval(self.RESULT_POLL_MS)
+        self._result_timer.timeout.connect(self._drain_results)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(self._refresh_interval_ms)
+        self._refresh_timer.timeout.connect(self._request_refresh)
+        self._update_info()
+
+    @staticmethod
+    def _stylesheet() -> str:
+        return """
+        QDialog { background-color: #0b120e; color: #d8e4db; }
+        QLabel#mapTitle { color: #f1f7f2; font-family: 'Segoe UI', 'Microsoft YaHei UI'; font-size: 15pt; font-weight: 600; }
+        QLabel#mapCloseHint { color: #ffd992; background-color: #19261e; border: 1px solid #3a5243; border-radius: 10px; padding: 4px 10px; }
+        QLabel#mapInfo { color: #d8e5da; font-family: 'Segoe UI', 'Microsoft YaHei UI'; font-size: 9.5pt; }
+        QLabel#mapStatus { color: #a9e6bf; font-family: 'Segoe UI', 'Microsoft YaHei UI'; font-size: 9pt; }
+        QLabel#mapLegendTitle { color: #a9c2b0; font-family: 'Segoe UI', 'Microsoft YaHei UI'; font-size: 8.5pt; font-weight: 600; }
+        QLabel#mapLegendLabel { color: #d8e5da; font-family: 'Segoe UI', 'Microsoft YaHei UI'; font-size: 8.5pt; }
+        QFrame#mapLegend { background-color: #0d1711; border: 1px solid #22382c; border-radius: 8px; }
+        """
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().showEvent(event)
+        self._closed = False
+        self._result_timer.start()
+        self._refresh_timer.start()
+        self._request_refresh()
+        self.setFocus()
+
+    def _request_refresh(self) -> bool:
+        if self._closed or self._fetch_in_flight:
+            return False
+        self._fetch_in_flight = True
+        self._generation += 1
+        generation = self._generation
+        fetch = self._fetch
+
+        def run() -> None:
+            try:
+                state = fetch()
+            except Exception as error:  # noqa: BLE001 - shown by the UI thread
+                self._results.put((generation, None, error))
+            else:
+                self._results.put((generation, state, None))
+
+        if self._state is None:
+            self.status_label.setStyleSheet("color: #cfe3d5;")
+            self.status_label.setText("正在获取地图…")
+            self.map_canvas.set_message("正在获取地图…")
+        else:
+            self.status_label.setStyleSheet("color: #cfe3d5;")
+            self.status_label.setText("正在刷新地图…")
+        threading.Thread(
+            target=run,
+            name="adventure-map-fetch",
+            daemon=True,
+        ).start()
+        return True
+
+    def _drain_results(self) -> None:
+        while True:
+            try:
+                generation, state, error = self._results.get_nowait()
+            except queue.Empty:
+                return
+            if generation != self._generation or self._closed:
+                continue
+            self._fetch_in_flight = False
+            if error is not None:
+                self._show_map_error(error)
+                continue
+            try:
+                self._apply_state(state)
+            except Exception as error:  # noqa: BLE001 - malformed server payload
+                self._show_map_error(error)
+
+    def _apply_state(self, state) -> None:
+        if not isinstance(state, dict):
+            raise ValueError("地图数据不是对象")
+        view = state.get("view")
+        if not isinstance(view, dict):
+            raise ValueError("地图数据缺少 view")
+        width = view.get("width")
+        height = view.get("height")
+        x0 = view.get("x0")
+        y0 = view.get("y0")
+        for label, value in (("width", width), ("height", height), ("x0", x0), ("y0", y0)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"地图数据的 {label} 无效")
+        if width < 1 or height < 1:
+            raise ValueError("地图范围为空")
+        tiles = view.get("tiles")
+        if (
+            not isinstance(tiles, list)
+            or len(tiles) != height
+            or any(not isinstance(row, list) or len(row) != width for row in tiles)
+        ):
+            raise ValueError("地图地块尺寸与范围不一致")
+        self_actor = state.get("self")
+        if not isinstance(self_actor, dict):
+            raise ValueError("地图数据缺少玩家位置")
+        self._state = state
+        self.map_canvas.set_state(state)
+        self._update_info()
+        self.status_label.setStyleSheet("color: #a9e6bf;")
+        self.status_label.setText(
+            f"已更新：{time.strftime('%H:%M:%S')} · 世界版本 {state.get('revision', '?')} · "
+            f"每 {self._refresh_interval_ms / 1000:g} 秒自动刷新"
+        )
+
+    def _show_map_error(self, error: BaseException) -> None:
+        message = str(error) or error.__class__.__name__
+        self.status_label.setStyleSheet("color: #ffb38a;")
+        if self._state is None:
+            self.status_label.setText(f"地图获取失败：{message}。请稍后重试。")
+            self.map_canvas.set_message("地图暂时无法获取")
+        else:
+            self.status_label.setText(
+                f"地图刷新失败：{message}。仍显示上次成功获取的地图。"
+            )
+
+    def _update_info(self) -> None:
+        world_name = getattr(self._world, "name", "") or "未知世界"
+        state = self._state
+        if state is None:
+            self.info_label.setText(
+                f"世界：{world_name}   ·   玩家：等待数据   ·   范围：等待数据"
+            )
+            self.setWindowTitle(f"本地地图 · {world_name}")
+            return
+        view = state.get("view") or {}
+        self_actor = state.get("self") if isinstance(state.get("self"), dict) else {}
+        x0 = int(view.get("x0", 0))
+        y0 = int(view.get("y0", 0))
+        width = int(view.get("width", 0))
+        height = int(view.get("height", 0))
+        x = int(self_actor.get("x", 0))
+        y = int(self_actor.get("y", 0))
+        name = str(self_actor.get("name") or self_actor.get("actorId") or "玩家")
+        kind = str(self_actor.get("kind") or "")
+        kind_text = {"human": "人类", "ai": "AI"}.get(kind, kind or "未知")
+        self.info_label.setText(
+            f"世界：{state.get('worldName') or world_name}   ·   玩家：{name}（{kind_text}）({x}, {y})   ·   "
+            f"范围：{width}×{height} 格   ·   x {x0}…{x0 + width - 1}   ·   y {y0}…{y0 + height - 1}   ·   "
+            f"角色 {len(state.get('actors') or ())} / 实体 {len(state.get('entities') or ())}"
+            f" / 生物 {len(state.get('creatures') or ())}   ·   版本 {state.get('revision', '?')}"
+        )
+        self.setWindowTitle(f"本地地图 · {state.get('worldName') or world_name}")
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.key() in (Qt.Key.Key_M, Qt.Key.Key_Escape):
+            event.accept()
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+    def _stop(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._generation += 1
+        self._refresh_timer.stop()
+        self._result_timer.stop()
+        self.closed.emit()
+
+    def reject(self) -> None:
+        self._stop()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._stop()
+        super().closeEvent(event)
+
+
 class _ActorMotion:
     """Visual-only position and walk timeline for one actor.
 
@@ -597,6 +1406,7 @@ class GameCanvas(QWidget):
     interactRequested = Signal()
     inventoryPanelToggled = Signal()
     hotbarSelectionChanged = Signal(int)
+    mapRequested = Signal()
 
     def __init__(
         self,
@@ -888,6 +1698,11 @@ class GameCanvas(QWidget):
                 event.accept()
                 if not event.isAutoRepeat():
                     self.inventoryPanelToggled.emit()
+                return
+            if key == Qt.Key.Key_M:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.mapRequested.emit()
                 return
             key_value = int(key)
             if int(Qt.Key.Key_1) <= key_value <= int(Qt.Key.Key_9):
@@ -2603,6 +3418,7 @@ class MainWindow(QMainWindow):
         self._inventory_source: tuple[str, int] | None = None
         self.selected_hotbar_index = 0
         self._backpack_open = False
+        self.map_window: MapWindow | None = None
 
         central = QWidget(self)
         central.setObjectName("appRoot")
@@ -2620,6 +3436,7 @@ class MainWindow(QMainWindow):
         self.canvas.worldError.connect(self._on_world_error)
         self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
         self.canvas.movementBlocked.connect(self._on_movement_blocked)
+        self.canvas.mapRequested.connect(self._toggle_map)
         if session is not None:
             session.on_blocked = self._on_movement_blocked
             session.on_command_result = self._on_session_command_result
@@ -2794,6 +3611,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.stats_label)
         layout.addStretch(1)
 
+        self.map_button = QPushButton("地图 M", topbar)
+        self.map_button.setObjectName("button")
+        self.map_button.setAccessibleName("打开或关闭本地地图")
+        self.map_button.setToolTip("打开/关闭本地地图（M）；地图窗口内按 M 或 Esc 关闭")
+        self.map_button.setAutoDefault(False)
+        self.map_button.setDefault(False)
+        self.map_button.clicked.connect(self._toggle_map)
+        layout.addWidget(self.map_button)
+
         self.chunk_button = QPushButton("区块边界", topbar)
         self.chunk_button.setObjectName("button")
         self.chunk_button.setCheckable(True)
@@ -2899,6 +3725,12 @@ class MainWindow(QMainWindow):
         self._help_action.setShortcut(QKeySequence("F1"))
         self._help_action.triggered.connect(self._show_help)
         self.addAction(self._help_action)
+
+        self._map_action = QAction(self)
+        self._map_action.setShortcut(QKeySequence("M"))
+        self._map_action.setAutoRepeat(False)
+        self._map_action.triggered.connect(self._toggle_map)
+        self.addAction(self._map_action)
 
         # Window-level shortcuts keep the inventory keys working even while a
         # focusable button owns the focus. Tab in particular is otherwise eaten
@@ -3208,6 +4040,40 @@ class MainWindow(QMainWindow):
         self.chunk_button.setChecked(checked)
         self.chunk_button.blockSignals(False)
 
+    # -------------------------------------------------------------- local map UI
+
+    def _toggle_map(self) -> None:
+        if self.map_window is not None and self.map_window.isVisible():
+            self.map_window.close()
+            return
+        self._open_map()
+
+    def _open_map(self) -> None:
+        if self.map_window is not None:
+            self.map_window.show()
+            self.map_window.raise_()
+            self.map_window.activateWindow()
+            return
+        map_window = MapWindow(self.world, self.canvas, self)
+        map_window.closed.connect(self._on_map_closed)
+        self.map_window = map_window
+        # Opening the map moves focus away from the canvas; drop any held
+        # movement state so the player does not keep walking behind the map.
+        self.canvas._held_move_keys.clear()
+        self.canvas._move_repeat_timer.stop()
+        map_window.show()
+        map_window.raise_()
+        map_window.activateWindow()
+
+    def _on_map_closed(self) -> None:
+        self.map_window = None
+        QTimer.singleShot(0, self._restore_focus_after_map)
+
+    def _restore_focus_after_map(self) -> None:
+        if self.map_window is None and self.isVisible():
+            self.activateWindow()
+            self.canvas.setFocus()
+
     def _show_help(self) -> None:
         QMessageBox.information(
             self,
@@ -3216,6 +4082,8 @@ class MainWindow(QMainWindow):
             "E：采集身边一个目标（花簇，或合并后的树莓丛）；从当前格开始再检查相邻 8 格\n"
             "Tab 或 I：打开/关闭 27 格背包；数字键 1-9：选择物品栏格\n"
             "点击物品格：先点来源格再点目标格，整堆移动；同物品合并到堆叠上限，不同物品交换\n"
+            f"M：打开/关闭本地地图（以玩家为中心显示 {MAP_VIEW_MAX_WIDTH}×{MAP_VIEW_MAX_HEIGHT} 格，"
+            "地图窗口内按 M 或 Esc 关闭，并会自动刷新）\n"
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "F1 或“?”：操作说明\n\n"
             "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"
@@ -3225,6 +4093,13 @@ class MainWindow(QMainWindow):
             "关闭所有客户端后，管理界面会停止本地服务端。",
         )
         self.canvas.setFocus()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.key() == Qt.Key.Key_Escape and self.map_window is not None:
+            event.accept()
+            self.map_window.close()
+            return
+        super().keyPressEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().showEvent(event)
@@ -3238,6 +4113,8 @@ class MainWindow(QMainWindow):
             self._position_backpack_panel()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self.map_window is not None:
+            self.map_window.close()
         for timer in (
             self._poll_timer,
             self._session_pump_timer,
