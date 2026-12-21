@@ -38,10 +38,10 @@
 - 树阻挡角色移动且不可采集；树莓丛可以穿过，只有成熟（`mature: true`）的树莓丛可以采集。
 - 树莓丛被采集后变为摘净状态并记录墙钟再生时间 `regrowAt`，默认 **60 秒**后由 `World.tick(now)` 恢复成熟；再生秒数可通过 `RASPBERRY_REGROW_SECONDS` 或 `World(raspberry_regrow_seconds=...)` / `World.raspberry_regrow_seconds` 配置。
 - 采集的实体入口是 `World.harvest_for_actor(actor_id, now=None)`（从角色当前格起按顺序找）和逐格的 `World.harvest_entity_at(actor_id, x, y, now=None)`；两者都会在摘取前检查角色物品栏是否能容纳树莓，返回 `{"item": "raspberry", "count": 1, "source": {...}}` 或 `None`。`source` 是采摘后的树莓丛 payload。按 E 的 `interact` 命令逐格调用树莓 hook，并在命令结果里把来源整理为 `{"kind": "entity", "type": "raspberry_bush", ...}`，同时把树莓放进角色物品栏。
-- 生物属于区域种群：P2 默认校准下，资源足够的 local 区域约承载 **4–10 只兔、1–3 对鸟**，macro 区域 **0–1 只狐**；资源不足（如全海区）时种群为 0。**不再按区块随机刷 0–2 只生物**。草和种子/昆虫 forage 区域场有有限 `G_max`、P0 版 logistic 再生和消耗接口；P2 暂不实现 P5 的个体能量/繁殖/遗传，也不做 P4 食物网抽样。
+- 生物属于区域种群：P2 默认校准下，资源足够的 local 区域约承载 **4–10 只兔、1–3 对鸟**，macro 区域 **0–1 只狐**；资源不足（如全海区）时种群为 0。**不再按区块随机刷 0–2 只生物**。草和种子/昆虫 forage 区域场有有限 `G_max`、P0 版 logistic 再生和消耗接口；P2 暂不实现 P5 的个体能量/繁殖/遗传。P4b 在**新区域创建时**用区域 RNG 和近似 `RegionHabitat` 调用 `sample_food_web`，区域实际保存的 `FoodWeb` 决定哪些 producer 建 forage 场、哪些 consumer 有人口/个体；后续激活、tick 和存档重载不重抽。默认尺度物种池为：local 的 `grass/seeds_insects/rabbit/bird`，macro 的 `grass/rabbit/fox`（由 `PopulationTraits.region_scale / forage_species / prey_species` 与食物声明闭包得到，不写死物种 key）。
 - 兔/狐在陆地代理格上跳行/巡游，鸟可飞越任意地形；旧游荡仅作为 P5 之前的移动代理，基于区域人口而不是每区块刷新。生物不阻挡角色；地面代理不会在 tick 中生成新区块（已生成区块使用真实地形/树检查，未生成区块使用纯高程陆地代理）。
 - `World.tick(now)` 是唯一的周期模拟入口，但只推进**活跃 local 区域**：view/observe 请求矩形登记兴趣，多个请求取并集，TTL 默认 **60 秒**（可配置），默认最多 **16 个**活跃 local 区域（可配置），超出按最近兴趣确定性淘汰；非活跃区冻结。活跃区推进 forage 再生、区域内的生物个体、树莓再生、花丛再生（通过已注册的 tick 监听器）和其他监听器。真实服务端进程运行一个 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程，单元测试可以完全显式地 tick。核心 tick 变化由模拟线程按间隔保存；树莓/花丛恢复沿用各自已有的立即保存路径。
-- 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=...)` 配置）：`region_state(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`registry`、`to_payload()`。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场，不为了估计资源生成整区区块或逐格模拟。
+- 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=..., ecology_registry=...)` 配置）：`region_state(RegionKey)`、`region_habitat(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`scale_registry(scale)`、`scale_species_keys(scale)`、`registry`、`to_payload()`。`RegionState.food_web` 是保存的 `FoodWeb`（旧 P2 区域为 `None`），`RegionState.habitat` 是运行时的近似 `RegionHabitat`。`EcologyConfig(food_web_config=FoodWebConfig(...))` 可调整未来区域的 P4 抽样。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场/habitat（elevation/slope 来自样本；temperature 用纬度+高程公式；humidity/flow 是陆地比例粗代理；wind 为 0；地形只近似为 grass/wetland/ocean），不为了估计资源生成整区区块或逐格模拟。
 - 花丛再生通过 `World.add_tick_listener(callback)` 接入同一个 tick 循环（`World` 初始化时已注册）；回调签名是 `callback(world, now) -> int | bool`，返回状态变化数量。其他周期系统也应使用这个机制，不要另起线程。
 - `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。`world` 快照保持原来的字段。
 
@@ -98,7 +98,7 @@
     ]
   },
   "ecology": {
-    "version": 1,
+    "version": 2,
     "local": [
       {
         "x": 0,
@@ -108,6 +108,12 @@
           "seeds_insects": {"gMax": 29696.0, "biomass": 14848.0, "regenerationRate": 0.08}
         },
         "populations": {"bird": 2, "rabbit": 7},
+        "foodWeb": {
+          "version": 1,
+          "species": ["bird", "grass", "rabbit", "seeds_insects"],
+          "links": [{"prey": "grass", "consumer": "rabbit"}, {"prey": "seeds_insects", "consumer": "bird"}],
+          "guilds": {"bird": "flock", "grass": "field_producer", "rabbit": "grazer", "seeds_insects": "field_producer"}
+        },
         "agents": [
           {"id": "rabbit:0:0:0:0", "kind": "rabbit", "x": 7, "y": 8, "variant": 0, "facing": "east", "nextMoveAt": 1760000000.5, "sequence": 3}
         ]
@@ -119,6 +125,12 @@
         "y": 0,
         "forage": {"grass": {"gMax": 471040.0, "biomass": 235520.0, "regenerationRate": 0.05}},
         "populations": {"fox": 1},
+        "foodWeb": {
+          "version": 1,
+          "species": ["fox", "grass", "rabbit"],
+          "links": [{"prey": "grass", "consumer": "rabbit"}, {"prey": "rabbit", "consumer": "fox"}],
+          "guilds": {"fox": "predator", "grass": "field_producer", "rabbit": "grazer"}
+        },
         "homeLocal": {"fox": "0,0"}
       }
     ]
@@ -133,7 +145,7 @@
 }
 ```
 
-`entities`、`ecology`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体；`ecology` 带 `version`（当前为 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体或生态数据无效会报 `SaveError`。
+`entities`、`ecology`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体；`ecology` 带 `version`（P4b 当前写 2；仍可读 P2 version 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、区域 `foodWeb`（`FoodWeb.to_payload()`，创建时抽样，重载不重抽）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。P2 v1 区域没有保存 web，按 **legacy 区域原样保留、不补采样也不重抽**：forage/populations/agents 不丢失，之后保存的 version 2 也可以继续缺少 `foodWeb`。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体或生态数据无效会报 `SaveError`。
 
 运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 

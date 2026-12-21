@@ -1,28 +1,77 @@
-"""Cheap deterministic regional land/forage estimation for P2.
+"""Cheap deterministic regional land/forage/habitat estimation.
 
-P2 must not materialize a whole 256x256 local region (or simulate 65k cells)
-to estimate its resources.  The estimator below uses a small deterministic
-grid of pure elevation samples per region: elevation is the only field needed
-for the approved P2 land/forage proxy and is far cheaper than the full
-climate/hydrology field sample.  It never creates or reads chunks.
+P2/P4b must not materialize a whole 256x256 local region (or simulate 65k
+cells) to estimate its resources.  The estimator below uses a small
+deterministic grid of pure elevation samples per region: elevation is the only
+terrain field sampled, and ``ElevationField.sample`` gives elevation and slope
+without the expensive climate/hydrology tiles.  It never creates or reads
+chunks.
 
-The P4 food-web pass can replace or refine the per-region suitability inputs;
-P2 only needs a stable, seed-derived estimate with no chunk side effects.
+P4's :class:`RegionHabitat` only needs every field referenced by a species'
+``HabitatRule.field_bands``.  The default species use terrain rules only, and
+their grass/wetland rule is covered for every region with a positive land
+estimate.  For custom rules the habitat supplies all terrain field names with
+explicitly approximate values:
+
+* ``elevation`` / ``slope``: means of the sparse samples;
+* ``temperature``: the terrain climate latitude/lapse formula evaluated at
+  the region centre using the mean elevation;
+* ``humidity`` / ``flow``: coarse land-fraction proxies, not climate/hydrology
+  samples;
+* ``wind_x`` / ``wind_y``: neutral ``0.0`` placeholders (not sampled).
+
+Terrain presence is likewise approximated from the land estimate: any land
+means ``grass``/``wetland`` are offered, any non-full land offers ``ocean``.
+Hydrology-only terrains (river/stream/great_river) are not inferred.  A
+custom species that depends on those exact fields/terrains is therefore only
+filtered approximately until a later stage adds a cheap hydrological habitat
+sample.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..terrain.fields.climate import (
+    LAPSE_MAX,
+    LAPSE_SCALE,
+    POLAR_FLOOR_TEMPERATURE,
+    POLAR_START,
+    TROPICAL_HALF_WIDTH,
+    TROPICAL_TEMPERATURE,
+)
 from .core.region import RegionKey, RegionRandom
+from .foodweb import RegionHabitat
 
 
 @dataclass(frozen=True, slots=True)
 class LandEstimate:
-    """Sparse deterministic land estimate for one region."""
+    """Sparse deterministic land/habitat estimate for one region."""
 
     land_fraction: float
     anchor: tuple[int, int] | None
+    mean_elevation: float = 0.0
+    mean_slope: float = 0.0
+
+
+def _latitude_temperature(y: float) -> float:
+    latitude = abs(y)
+    if latitude <= TROPICAL_HALF_WIDTH:
+        return TROPICAL_TEMPERATURE
+    if latitude >= POLAR_START:
+        return POLAR_FLOOR_TEMPERATURE
+    span = POLAR_START - TROPICAL_HALF_WIDTH
+    fraction = (latitude - TROPICAL_HALF_WIDTH) / span
+    return (
+        TROPICAL_TEMPERATURE
+        + (POLAR_FLOOR_TEMPERATURE - TROPICAL_TEMPERATURE) * fraction
+    )
+
+
+def _temperature_lapse(elevation: float) -> float:
+    if elevation <= 0.0:
+        return 0.0
+    return LAPSE_MAX * elevation / (elevation + LAPSE_SCALE)
 
 
 class RegionLandEstimator:
@@ -40,6 +89,13 @@ class RegionLandEstimator:
         """Cheap pure land probe used by agent placement/movement fallback."""
         return self._is_land(x, y)
 
+    def _elevation_and_slope(self, x: int, y: int) -> tuple[float, float]:
+        sample_method = getattr(self._elevation, "sample", None)
+        if callable(sample_method):
+            sample = sample_method(x, y)
+            return float(sample.elevation), float(sample.slope)
+        return float(self._elevation.elevation(x, y)), 0.0
+
     def land_estimate(self, region: RegionKey, side: int) -> LandEstimate:
         if isinstance(side, bool) or not isinstance(side, int) or side < 1:
             raise ValueError("land sample side must be a positive integer")
@@ -50,6 +106,8 @@ class RegionLandEstimator:
         land = 0
         anchor: tuple[int, int] | None = None
         anchor_elevation = 0.0
+        total_elevation = 0.0
+        total_slope = 0.0
         for index in range(side * side):
             grid_x = index % side
             grid_y = index // side
@@ -61,16 +119,50 @@ class RegionLandEstimator:
                 region.size - 1,
                 int((grid_y + rng.unit(self._stream + "/y", index)) * step_y),
             )
-            elevation = float(self._elevation.elevation(x, y))
+            elevation, slope = self._elevation_and_slope(x, y)
+            total_elevation += elevation
+            total_slope += slope
             if elevation > 0.0:
                 land += 1
                 if anchor is None or elevation > anchor_elevation:
                     anchor = (x, y)
                     anchor_elevation = elevation
-        return LandEstimate(land_fraction=land / (side * side), anchor=anchor)
+        count = float(side * side)
+        return LandEstimate(
+            land_fraction=land / count,
+            anchor=anchor,
+            mean_elevation=total_elevation / count,
+            mean_slope=total_slope / count,
+        )
 
     def land_fraction(self, region: RegionKey, side: int) -> float:
         return self.land_estimate(region, side).land_fraction
+
+    def habitat(self, region: RegionKey, estimate: LandEstimate) -> RegionHabitat:
+        """Build the P4 region habitat from a sparse land estimate.
+
+        See the module docstring for the exact approximations and limits.
+        """
+        land = max(0.0, min(1.0, float(estimate.land_fraction)))
+        terrains: list[str] = []
+        if land > 0.0:
+            terrains.extend(("grass", "wetland"))
+        if land < 1.0:
+            terrains.append("ocean")
+        center_y = region.origin[1] + region.size / 2.0
+        temperature = _latitude_temperature(center_y) - _temperature_lapse(
+            estimate.mean_elevation
+        )
+        fields = {
+            "elevation": float(estimate.mean_elevation),
+            "slope": float(estimate.mean_slope),
+            "temperature": max(0.0, min(1.0, temperature)),
+            "humidity": max(0.0, min(1.0, 1.0 - 0.5 * land)),
+            "flow": max(0.0, min(1.0, 1.0 - land)),
+            "wind_x": 0.0,
+            "wind_y": 0.0,
+        }
+        return RegionHabitat(terrains=tuple(sorted(set(terrains))), fields=fields)
 
 
 __all__ = ["LandEstimate", "RegionLandEstimator"]

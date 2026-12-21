@@ -154,8 +154,10 @@ class P2RegionGenerationTests(_P2TestCase):
         self.assertEqual(state.populations.get("rabbit", 0), 0)
         self.assertEqual(state.populations.get("bird", 0), 0)
         self.assertEqual(state.agents.creatures, ())
-        self.assertEqual(state.forage["grass"].g_max, 0.0)
-        self.assertEqual(state.forage["grass"].biomass, 0.0)
+        self.assertEqual(state.forage, {})
+        self.assertEqual(state.populations, {})
+        self.assertIsNotNone(state.food_web)
+        self.assertEqual(state.food_web.species, ())
 
     def test_typical_local_and_macro_targets_are_calibrated(self) -> None:
         seeds = ("performance", "api-test", "first")
@@ -434,7 +436,7 @@ class P2PersistenceTests(_P2TestCase):
         ):
             self.assertIn(key, payload)
         self.assertNotIn("creatures", payload)
-        self.assertEqual(payload["ecology"]["version"], 1)
+        self.assertEqual(payload["ecology"]["version"], 2)
         self.assertTrue(payload["ecology"]["local"])
 
         loaded = World.load(self.save_path)

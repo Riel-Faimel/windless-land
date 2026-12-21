@@ -44,6 +44,12 @@ from .core.region import (
 )
 from .core.registry import EcologyRegistry
 from .defaults import DEFAULT_ECOLOGY_REGISTRY, species_traits
+from .foodweb import (
+    FoodWeb,
+    FoodWebConfig,
+    RegionHabitat,
+    sample_food_web,
+)
 from .forage import ForageField
 from .interest import (
     DEFAULT_INTEREST_TTL_SECONDS,
@@ -53,7 +59,9 @@ from .interest import (
 from .resources import RegionLandEstimator
 from .traits import ForageTraits, PopulationTraits
 
-ECOLOGY_VERSION = 1
+#: P4b adds ``foodWeb`` to region state.  Version 1 P2 saves remain readable.
+ECOLOGY_VERSION = 2
+SUPPORTED_ECOLOGY_VERSIONS = (1, 2)
 #: Maximum placement attempts before falling back to the region land anchor.
 MAX_AGENT_PLACEMENT_ATTEMPTS = 8
 
@@ -82,6 +90,8 @@ class EcologyConfig:
     local_land_sample_side: int = 4
     macro_land_sample_side: int = 6
     seconds_per_day: float = 86400.0
+    #: Optional P4 sampler settings for newly created regions.
+    food_web_config: FoodWebConfig | None = None
 
     def __post_init__(self) -> None:
         self.interest_ttl_seconds = _finite_number(
@@ -89,6 +99,12 @@ class EcologyConfig:
         )
         if self.interest_ttl_seconds <= 0.0:
             raise ValueError("interest_ttl_seconds must be positive")
+        if isinstance(self.food_web_config, Mapping):
+            self.food_web_config = FoodWebConfig(**dict(self.food_web_config))
+        elif self.food_web_config is not None and not isinstance(
+            self.food_web_config, FoodWebConfig
+        ):
+            raise TypeError("food_web_config must be a FoodWebConfig or mapping")
         self.max_active_local_regions = _positive_int(
             self.max_active_local_regions, "max_active_local_regions"
         )
@@ -116,6 +132,10 @@ class RegionState:
     last_update_at: float
     #: Macro regions only: species key -> local region hosting its projected agents.
     home_local: dict[str, RegionKey] = field(default_factory=dict)
+    #: P4b: the persisted regional food web (None only for legacy P2 regions).
+    food_web: FoodWeb | None = None
+    #: Runtime-only habitat estimate used to sample the web (never re-sampled).
+    habitat: RegionHabitat | None = None
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -130,6 +150,8 @@ class RegionState:
                 for key in sorted(self.populations)
             },
         }
+        if self.food_web is not None:
+            payload["foodWeb"] = self.food_web.to_payload()
         if self.agents is not None:
             payload["agents"] = self.agents.to_list()
         if self.home_local:
@@ -217,26 +239,21 @@ class EcologyManager:
                             f"species {spec.key!r} movement traits are invalid"
                         )
                     self._movement[spec.render_key] = movement
-        for key, traits in self._consumers.items():
-            if traits.forage_species is not None and traits.forage_species not in self._producers:
-                raise ValueError(
-                    f"species {key!r} references unknown forage producer "
-                    f"{traits.forage_species!r}"
+        # Movement profiles fall back to the built-in render kinds so a save
+        # can still load its existing agents under a narrower custom registry.
+        for default_module in DEFAULT_ECOLOGY_REGISTRY.species_modules:
+            _, _, default_movement = species_traits(default_module)
+            if default_movement is not None:
+                self._movement.setdefault(
+                    default_module.spec.render_key, default_movement
                 )
-            if traits.prey_species is not None:
-                prey = self._consumers.get(traits.prey_species)
-                if prey is None or prey.forage_species is None:
-                    raise ValueError(
-                        f"species {key!r} references prey {traits.prey_species!r} "
-                        "without forage population traits"
-                    )
-            if key not in self._consumer_kinds:
-                raise ValueError(f"species {key!r} has no render kind")
-            if self._consumer_kinds[key] not in self._movement:
-                raise ValueError(
-                    f"species {key!r} needs movement traits for render kind "
-                    f"{self._consumer_kinds[key]!r}"
-                )
+        # P4 scale pools are built from PopulationTraits/forage/prey and diet
+        # dependencies; they are fixed for this manager, so adding species to
+        # the registry only changes regions created after the change.
+        self._scale_registries: dict[str, EcologyRegistry] = {
+            SCALE_LOCAL: self._build_scale_registry(SCALE_LOCAL),
+            SCALE_MACRO: self._build_scale_registry(SCALE_MACRO),
+        }
         self._local_states: dict[RegionKey, RegionState] = {}
         self._macro_states: dict[RegionKey, RegionState] = {}
         # Runtime-only: regions that were active at the previous tick.  Used
@@ -325,7 +342,99 @@ class EcologyManager:
     def _key_order(key: RegionKey) -> tuple[int, int]:
         return (key.x, key.y)
 
-    # -------------------------------------------------------------- estimator helpers
+    def _build_scale_registry(self, scale: str) -> EcologyRegistry:
+        """Build the data-driven P4 species pool for one region scale.
+
+        Start from consumers whose ``PopulationTraits.region_scale`` matches
+        the scale, then close over their forage species, prey species and
+        dietary declarations.  No species key is hard-coded here.
+        """
+        modules = {module.spec.key: module for module in self._registry.species_modules}
+        included: set[str] = set()
+        for key, module in modules.items():
+            population = getattr(module, "population", None)
+            if (
+                isinstance(population, PopulationTraits)
+                and population.region_scale == scale
+            ):
+                included.add(key)
+        changed = True
+        while changed:
+            changed = False
+            for key in sorted(included):
+                module = modules[key]
+                population = getattr(module, "population", None)
+                dependencies: list[str | None] = []
+                if isinstance(population, PopulationTraits):
+                    dependencies.extend(
+                        (population.forage_species, population.prey_species)
+                    )
+                spec = module.spec
+                dependencies.extend(spec.diet_species)
+                for dependency in dependencies:
+                    if (
+                        dependency is not None
+                        and dependency in modules
+                        and dependency not in included
+                    ):
+                        included.add(dependency)
+                        changed = True
+                for tag in spec.diet_tags:
+                    for other_key, other in modules.items():
+                        if (
+                            other_key != key
+                            and tag in other.spec.food_tags
+                            and other_key not in included
+                        ):
+                            included.add(other_key)
+                            changed = True
+        selected = tuple(modules[key] for key in sorted(included))
+        return EcologyRegistry(selected, self._registry.behaviors)
+
+    def scale_registry(self, scale: str) -> EcologyRegistry:
+        """Return the P4 sampling registry for one region scale."""
+        try:
+            return self._scale_registries[scale]
+        except KeyError as error:
+            raise ValueError(f"unknown ecology scale {scale!r}") from error
+
+    def scale_species_keys(self, scale: str) -> tuple[str, ...]:
+        return tuple(spec.key for spec in self.scale_registry(scale).species_specs)
+
+    # -------------------------------------------------------------- estimator / food web helpers
+
+    def _habitat_for_region(
+        self, region: RegionKey, estimate: Any | None = None
+    ) -> RegionHabitat:
+        if estimate is None:
+            side = (
+                self._config.local_land_sample_side
+                if region.scale == SCALE_LOCAL
+                else self._config.macro_land_sample_side
+            )
+            estimate = self._estimator.land_estimate(region, side)
+        return self._estimator.habitat(region, estimate)
+
+    def _sample_region_food_web(
+        self, region: RegionKey, habitat: RegionHabitat
+    ) -> FoodWeb:
+        registry = self._scale_registries[region.scale]
+        return sample_food_web(
+            registry,
+            region,
+            habitat,
+            RegionRandom(self._seed_tree, region),
+            config=self._config.food_web_config,
+        )
+
+    def region_habitat(
+        self, region: RegionKey, *, now: float | None = None
+    ) -> RegionHabitat:
+        """Return the sparse region habitat estimate (P4 input)."""
+        state = self.region_state(region, now=now)
+        if state.habitat is None:
+            state.habitat = self._habitat_for_region(region)
+        return state.habitat
 
     def land_fraction(self, region: RegionKey) -> float:
         side = (
@@ -371,10 +480,18 @@ class EcologyManager:
 
     # -------------------------------------------------------------- state creation
 
-    def _new_forage_fields(self, region: RegionKey, land_fraction: float) -> dict[str, ForageField]:
+    def _new_forage_fields(
+        self,
+        region: RegionKey,
+        land_fraction: float,
+        food_web: FoodWeb | None = None,
+    ) -> dict[str, ForageField]:
         area = float(region.size * region.size)
+        allowed = None if food_web is None else set(food_web.species)
         fields: dict[str, ForageField] = {}
         for key in sorted(self._producers):
+            if allowed is not None and key not in allowed:
+                continue
             traits = self._producers[key]
             g_max = area * max(0.0, min(1.0, land_fraction)) * traits.land_cover * traits.max_biomass_per_cell
             fields[key] = ForageField(
@@ -384,6 +501,16 @@ class EcologyManager:
                 regeneration_rate=traits.regeneration_rate,
             )
         return fields
+
+    @staticmethod
+    def _has_food_link(food_web: FoodWeb | None, prey: str, consumer: str) -> bool:
+        """Whether the saved web actually feeds *consumer* from *prey*."""
+        if food_web is None:
+            return True
+        return any(
+            link.prey == prey and link.consumer == consumer
+            for link in food_web.links
+        )
 
     def _forage_capacity(
         self,
@@ -396,30 +523,53 @@ class EcologyManager:
         production = field_value.g_max * producer_traits.regeneration_rate
         return production * consumer_traits.efficiency / consumer_traits.daily_demand
 
-    def _population_capacity(self, state: RegionState, species_key: str) -> float:
+    def _population_capacity(
+        self,
+        state: RegionState,
+        species_key: str,
+        visiting: set[str] | None = None,
+    ) -> float:
+        traits = self._consumers.get(species_key)
+        if traits is None:
+            # A species absent from the active registry/web has no regional
+            # carrying capacity (rather than being an error for diagnostics).
+            return 0.0
+        food_web = state.food_web
+        if food_web is not None and species_key not in food_web.species:
+            return 0.0
+        if visiting is None:
+            visiting = set()
+        if species_key in visiting:
+            return 0.0
+        visiting.add(species_key)
         try:
-            traits = self._consumers[species_key]
-        except KeyError as error:
-            raise ValueError(f"unknown consumer species {species_key!r}") from error
-        if traits.forage_species is not None:
-            producer = self._producers.get(traits.forage_species)
-            field_value = state.forage.get(traits.forage_species)
-            if producer is None or field_value is None:
+            if traits.forage_species is not None:
+                producer = self._producers.get(traits.forage_species)
+                field_value = state.forage.get(traits.forage_species)
+                if producer is None or field_value is None:
+                    return 0.0
+                if not self._has_food_link(
+                    food_web, traits.forage_species, species_key
+                ):
+                    return 0.0
+                return self._forage_capacity(field_value, producer, traits)
+            prey_key = traits.prey_species
+            prey_traits = self._consumers.get(prey_key) if prey_key else None
+            if prey_traits is None:
                 return 0.0
-            return self._forage_capacity(field_value, producer, traits)
-        prey_key = traits.prey_species
-        prey_traits = self._consumers.get(prey_key) if prey_key else None
-        if prey_traits is None or prey_traits.forage_species is None:
-            return 0.0
-        producer = self._producers.get(prey_traits.forage_species)
-        field_value = state.forage.get(prey_traits.forage_species)
-        if producer is None or field_value is None:
-            return 0.0
-        prey_capacity = self._forage_capacity(field_value, producer, prey_traits)
-        prey_production = prey_capacity * prey_traits.turnover_rate
-        if traits.daily_demand <= 0.0:
-            return 0.0
-        return prey_production * traits.efficiency / traits.daily_demand
+            if food_web is not None and prey_key not in food_web.species:
+                return 0.0
+            if not self._has_food_link(food_web, prey_key, species_key):
+                return 0.0
+            prey_capacity = self._population_capacity(state, prey_key, visiting)
+            if prey_capacity <= 0.0:
+                return 0.0
+            prey_production = prey_capacity * prey_traits.turnover_rate
+            if traits.daily_demand <= 0.0:
+                return 0.0
+            return prey_production * traits.efficiency / traits.daily_demand
+        finally:
+            visiting.discard(species_key)
 
     def _target_units(
         self,
@@ -452,6 +602,9 @@ class EcologyManager:
             traits = self._consumers[species_key]
             if traits.region_scale != region.scale:
                 continue
+            if state.food_web is not None and species_key not in state.food_web.species:
+                # Only consumers present in the sampled regional web exist.
+                continue
             capacity = self._population_capacity(state, species_key)
             target = self._target_units(state, region, species_key, capacity)
             state.populations[species_key] = target
@@ -471,16 +624,24 @@ class EcologyManager:
     def _ensure_macro_state(self, region: RegionKey, now: float) -> RegionState:
         state = self._macro_states.get(region)
         if state is not None:
+            if state.habitat is None:
+                state.habitat = self._habitat_for_region(region)
             return state
         estimate = self._estimator.land_estimate(
             region, self._config.macro_land_sample_side
         )
+        habitat = self._habitat_for_region(region, estimate)
+        food_web = self._sample_region_food_web(region, habitat)
         state = RegionState(
             key=region,
-            forage=self._new_forage_fields(region, estimate.land_fraction),
+            forage=self._new_forage_fields(
+                region, estimate.land_fraction, food_web
+            ),
             populations={},
             agents=None,
             last_update_at=now,
+            food_web=food_web,
+            habitat=habitat,
         )
         self._macro_states[region] = state
         self._compute_populations(state, region, estimate.anchor)
@@ -489,17 +650,25 @@ class EcologyManager:
     def _ensure_local_state(self, region: RegionKey, now: float) -> RegionState:
         state = self._local_states.get(region)
         if state is not None:
+            if state.habitat is None:
+                state.habitat = self._habitat_for_region(region)
             return state
         estimate = self._estimator.land_estimate(
             region, self._config.local_land_sample_side
         )
+        habitat = self._habitat_for_region(region, estimate)
+        food_web = self._sample_region_food_web(region, habitat)
         agents = CreatureAgentPool(self._seed_tree, self._movement)
         state = RegionState(
             key=region,
-            forage=self._new_forage_fields(region, estimate.land_fraction),
+            forage=self._new_forage_fields(
+                region, estimate.land_fraction, food_web
+            ),
             populations={},
             agents=agents,
             last_update_at=now,
+            food_web=food_web,
+            habitat=habitat,
         )
         self._local_states[region] = state
         self._compute_populations(state, region, estimate.anchor)
@@ -594,6 +763,10 @@ class EcologyManager:
             return
         traits = self._consumers[species_key]
         kind = self._consumer_kinds[species_key]
+        # Population targets may exist for custom web species whose render kind
+        # has no client projection yet; those stay regional counts for now.
+        if kind not in CREATURE_VARIANTS or kind not in self._movement:
+            return
         rng = RegionRandom(self._seed_tree, region)
         salt = _species_salt(species_key)
         for unit_index in range(units):
@@ -783,9 +956,13 @@ class EcologyManager:
         if not isinstance(state, Mapping):
             raise ValueError("ecology state must be an object")
         version = state.get("version")
-        if isinstance(version, bool) or version != ECOLOGY_VERSION:
+        if (
+            isinstance(version, bool)
+            or version not in SUPPORTED_ECOLOGY_VERSIONS
+        ):
             raise ValueError(
-                f"unsupported ecology version {version!r}; current is {ECOLOGY_VERSION}"
+                f"unsupported ecology version {version!r}; supported are "
+                f"{SUPPORTED_ECOLOGY_VERSIONS}"
             )
         raw_local = state.get("local", [])
         raw_macro = state.get("macro", [])
@@ -839,6 +1016,15 @@ class EcologyManager:
                     f"ecology population {species_key!r} must be a non-negative integer"
                 )
             populations[species_key] = value
+        raw_food_web = entry.get("foodWeb")
+        food_web: FoodWeb | None = None
+        if raw_food_web is not None:
+            try:
+                food_web = FoodWeb.from_payload(raw_food_web)
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"invalid ecology foodWeb for {key!r}: {error}"
+                ) from error
         raw_updated = entry.get("updatedAt", 0.0)
         updated_at = _finite_number(raw_updated, "ecology updatedAt")
         agents: CreatureAgentPool | None = None
@@ -870,6 +1056,7 @@ class EcologyManager:
             agents=agents,
             last_update_at=updated_at,
             home_local=home_local,
+            food_web=food_web,
         )
 
 
@@ -884,6 +1071,7 @@ def _species_salt(species_key: str) -> int:
 
 __all__ = [
     "ECOLOGY_VERSION",
+    "SUPPORTED_ECOLOGY_VERSIONS",
     "EcologyConfig",
     "EcologyManager",
     "EcologyTickOutcome",

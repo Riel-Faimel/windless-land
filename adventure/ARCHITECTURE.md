@@ -21,8 +21,8 @@ World (manager)
 │         ├── GeneratorSpec + TerrainRegistry
 │         └── TerrainModule: grass, river, wetland, stream, great_river, ocean
 ├── EntityManager ── owns ── trees / raspberry bushes, lazy per-chunk placement, harvest/regrow
-├── EcologyManager ── owns ── regional ecology (local 256 / macro 1024), forage fields,
-│    │                          carrying-capacity populations, active-interest TTL/cap
+├── EcologyManager ── owns ── regional ecology (local 256 / macro 1024), sampled FoodWeb,
+│    │                          forage fields, carrying-capacity populations, active-interest TTL/cap
 │    └── per-region CreatureAgentPool ── owns ── rabbits / birds / foxes (pre-P5 movement proxy)
 ├── ActorManager ── owns ── Actor (human / ai)
 │    └── composes ── terrain probe (ChunkManager + tree blocking from EntityManager)
@@ -52,7 +52,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
 - `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。`World` 传入的探测函数同时检查地形和树，所以新角色也不会生成在树格上。
 - `Entity` 有 `id`、`kind`（`tree`/`raspberry_bush`）、`x`、`y`、`variant`；树莓丛另有 `mature` 和 `regrowAt`。`EntityManager` 按区块从 `SeedTree` 惰性生成，树阻止移动，树莓丛可走；`harvest_near` 从角色格起按顺序找成熟树莓丛并写入再生时间，`regrow(now)` 恢复成熟。
-- P2 的 `EcologyManager`（`ecology/manager.py`）为 local（256×256）和 macro（1024×1024）区域保存确定性区域状态：forage 场（`ForageField`，有限 `G_max`、P0 公式再生、`consume` 接口）、区域人口单位（兔/狐个体数、鸟对数）和区域拥有的个体 `CreatureAgentPool`。草场用 `ForageTraits`/`PopulationTraits` 数据驱动，默认物种/行为来自 `DEFAULT_ECOLOGY_REGISTRY`；P4 可替换/扩展区域物种池与承载量输入，P5 可通过 `consume_forage` 接入逐个体取食。区域资源估计只用稀疏确定性高程采样，不生成整区区块也不逐格扫描；`updatedAt` 不写入存档（活跃兴趣是运行时 TTL 状态，重启后由 view/observe 重新登记）。
+- P2 的 `EcologyManager`（`ecology/manager.py`）为 local（256×256）和 macro（1024×1024）区域保存确定性区域状态：保存的 `FoodWeb`、forage 场（`ForageField`，有限 `G_max`、P0 公式再生、`consume` 接口）、区域人口单位（兔/狐个体数、鸟对数）和区域拥有的个体 `CreatureAgentPool`。P4b 在新区域创建时按尺度物种池（由 `PopulationTraits.region_scale / forage_species / prey_species` 与食物声明闭包得到）调用 `sample_food_web`；只有 web 中的 producer 建 forage 场，只有 web 中的 consumer 才有人口目标/个体，承载量还要求 PopulationTraits 指明的食物边真实存在于 web（狐必须有兔生产量）。草场用 `ForageTraits`/`PopulationTraits` 数据驱动，默认物种/行为来自 `DEFAULT_ECOLOGY_REGISTRY`；已有区域的 web 从存档读取，激活/tick/重载不重抽，新物种注册只影响未来区域。P5 可通过 `consume_forage` 接入逐个体取食。区域资源/habitat 估计只用稀疏确定性高程采样，不生成整区区块也不逐格扫描；`updatedAt` 不写入存档（活跃兴趣是运行时 TTL 状态，重启后由 view/observe 重新登记）。
+- P4b 的 `RegionHabitat` 由稀疏样本近似：elevation/slope 为样本均值，temperature 为纬度+高程公式，humidity/flow 为陆地比例粗代理，wind 为 0；地形近似为 grass/wetland（有陆地）与 ocean（非全陆）。默认物种的 grass/wetland `HabitatRule` 被覆盖；依赖水文专属地形（river/stream/great_river）或精确气候字段的自定义物种只能近似过滤。`ecology.version` 升到 2；P2 v1 区域**保留 legacy 不补采样**（`RegionState.food_web is None`，原 forage/populations/agents 不变），新区域才创建并持久化 web。
 - `Creature` 有 `id`、`kind`（`rabbit`/`bird`/`fox`）、`x`、`y`、`variant`、`facing`、`nextMoveAt`、`sequence`。`CreatureAgentPool.advance(now, probe)` 用 seed tree + 稳定 ID + `sequence` 做确定性游荡，移动参数来自 `MovementTraits`（数据驱动）；地面代理在已生成区块使用真实地形/树检查，在未生成区块只用纯高程陆地代理，tick 不会生成新区块；鸟忽略地形；生物不阻挡角色。
 - 活跃兴趣：`InterestTracker` 记录 view/observe 矩形覆盖的 local 区域，TTL 默认 60 秒、默认上限 16 个活跃区；多个请求取并集，过期删除，超限按 `(last_at, sequence, x, y)` 淘汰最旧项。`World.view_snapshot` / `observation_snapshot` 在锁定状态下登记兴趣；显式 `now` 或注入 `ecology_clock` 可完全控制 TTL 测试。
 - `World` 组合地形、实体、区域生态、角色和物品栏，处理锁、revision、保存和新 API 快照。新世界通过 `ChunkManager.find_initial_walkable` 放置初始人类角色：优先在原点附近寻找可走格，原点为海洋或附近找不到时探测附近大陆板块中心；`World` 不保存“主角色”状态，也没有 `human`、`companion` 或 `move_player` 分支。
@@ -115,8 +116,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 ## 存档
 
-- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选顶层键 `entities`（`{"populatedChunks": [...], "list": [...]}`，payload 形状见 README）、`ecology`（`version`, `local`/`macro` 区域 forage/人口/个体列表，见 README）、`inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。新存档不写顶层 `creatures`。
-- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。缺少 `entities`/`ecology` 的旧 format 5 存档仍能加载，缺的层按空状态处理并在之后按区块/兴趣惰性生成；旧顶层 `creatures` 会被识别并忽略（不迁移旧动物数量）；旧存档缺少 `inventories`/`flower_regrowth` 时按所有角色空物品栏、无待再生花读取。已存在的键若结构、物品、时间、实体或生态数据无效则报 `SaveError`（未知 `ecology.version` 也报错）。
+- 当前只写、只读 **format 5**：`worldId`、`worldName`、`generator`、`actors` 列表、`chunks`、时间戳，以及可选顶层键 `entities`（`{"populatedChunks": [...], "list": [...]}`，payload 形状见 README）、`ecology`（`version=2`, `local`/`macro` 区域 forage/人口/`foodWeb`/个体列表，见 README）、`inventories`（全部角色物品栏）和 `flower_regrowth`（被采花格的 `"x,y"` → 墙钟再生秒数）。新存档不写顶层 `creatures`。
+- 格式 5 要求 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 actor 列表；字段无效会抛 `SaveError`。缺少 `entities`/`ecology` 的旧 format 5 存档仍能加载，缺的层按空状态处理并在之后按区块/兴趣惰性生成；旧顶层 `creatures` 会被识别并忽略（不迁移旧动物数量）；旧存档缺少 `inventories`/`flower_regrowth` 时按所有角色空物品栏、无待再生花读取。`ecology.version` 1 的 P2 存档仍可读取，区域没有 `foodWeb` 时按 legacy 保留（不补采样、不丢已有 forage/populations/agents，之后保存 version 2 时也可继续缺该键）；新区域保存 `foodWeb`。已存在的键若结构、物品、时间、实体或生态数据无效则报 `SaveError`（未知 `ecology.version` 或无效 `foodWeb` 也报错）。
 - 运行时不为旧格式（`player`/`companion`）提供读取或迁移分支，也不扫描 `saves/adventure.json`；旧数据需要先单独转换。
 - 当前只注册 `terrain-v2`；未知 generator、`empty-v1`、`terrain-v1`（需先用迁移工具转换）和超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容。
 
@@ -140,7 +141,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`world.py`](world.py) | `World`、format 5、通用命令、物品栏/采集、实体/生物接入、共享 `tick`、view/observe 快照 |
 | [`entities.py`](entities.py) | 树/树莓丛的惰性生成、阻挡查询、采集与再生 |
 | [`creatures.py`](creatures.py) | `Creature` 数据形状、`MovementTraits` 和区域个体池 `CreatureAgentPool`（确定性游荡代理） |
-| [`ecology/`](ecology/) | P1 核心（物种/行为/注册表/区域随机）与 P2 区域生态（`manager.py`、`interest.py`、`forage.py`、`traits.py`、`defaults.py`、`resources.py`） |
+| [`ecology/`](ecology/) | P1 核心（物种/行为/注册表/区域随机）、P2 区域生态（`manager.py`、`interest.py`、`forage.py`、`traits.py`、`defaults.py`、`resources.py`）与 P4 食物网抽样（`foodweb.py`，P4b 已接入区域状态） |
 | [`simulation.py`](simulation.py) | 服务端共享 `WorldSimulation` 后台 tick 与保存节奏 |
 | [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |
