@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 import queue
 import sys
@@ -36,14 +37,16 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from .client import MAP_VIEW_MAX_HEIGHT, MAP_VIEW_MAX_WIDTH
+from .client import MAX_CHAT_MESSAGES, MAP_VIEW_MAX_HEIGHT, MAP_VIEW_MAX_WIDTH
 from .errors import WorldError
 from .client_session import ClientSession
 from .inventory import (
@@ -63,7 +66,7 @@ if TYPE_CHECKING:
 CELL_SIZE = 30
 WINDOW_TITLE = "冒险世界"
 HINT_TEXT = (
-    "方向键 / WASD 移动   ·   E 采集   ·   Tab / I 背包   ·   "
+    "方向键 / WASD 移动   ·   E 采集   ·   Enter 聊天   ·   Tab / I 背包   ·   "
     "1-9 选择物品栏   ·   M 地图   ·   C 区块边界   ·   F1 帮助"
 )
 INVENTORY_SLOT_SIZE = 42
@@ -1499,6 +1502,7 @@ class GameCanvas(QWidget):
     inventoryPanelToggled = Signal()
     hotbarSelectionChanged = Signal(int)
     mapRequested = Signal()
+    chatRequested = Signal()
 
     def __init__(
         self,
@@ -1795,6 +1799,11 @@ class GameCanvas(QWidget):
                 event.accept()
                 if not event.isAutoRepeat():
                     self.mapRequested.emit()
+                return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.chatRequested.emit()
                 return
             key_value = int(key)
             if int(Qt.Key.Key_1) <= key_value <= int(Qt.Key.Key_9):
@@ -3832,6 +3841,42 @@ class GameCanvas(QWidget):
         painter.end()
 
 
+class ChatLineEdit(QLineEdit):
+    """Single-line chat composer with explicit Escape and focus-loss signals."""
+
+    escapePressed = Signal()
+    focusLost = Signal()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            self.escapePressed.emit()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # Let QLineEdit emit returnPressed, then keep the same event from
+            # bubbling to the canvas' Enter fallback after the canvas regains
+            # focus inside the send handler.
+            super().keyPressEvent(event)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().focusOutEvent(event)
+        self.focusLost.emit()
+
+
+def _chat_field(message: object, name: str, default=None):
+    """Read a chat field from either the parsed object or a raw mapping."""
+    if isinstance(message, dict):
+        keys = ("actorId", "actor_id") if name == "actor_id" else (name,)
+        for key in keys:
+            if key in message:
+                return message[key]
+        return default
+    return getattr(message, name, default)
+
+
 class MainWindow(QMainWindow):
     connectionLost = Signal(str)
 
@@ -3853,6 +3898,9 @@ class MainWindow(QMainWindow):
         self.selected_hotbar_index = 0
         self._backpack_open = False
         self.map_window: MapWindow | None = None
+        self._chat_active = False
+        self._chat_signature_value: object | None = None
+        self._chat_status_source: str | None = None
 
         central = QWidget(self)
         central.setObjectName("appRoot")
@@ -3865,12 +3913,14 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_topbar(central))
         root.addWidget(self.canvas, 1)
         self._build_inventory_widgets(central, root)
+        self._build_chat_widgets()
         root.addWidget(self._build_bottombar(central))
         self.canvas.worldChanged.connect(self._refresh_hud)
         self.canvas.worldError.connect(self._on_world_error)
         self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
         self.canvas.movementBlocked.connect(self._on_movement_blocked)
         self.canvas.mapRequested.connect(self._toggle_map)
+        self.canvas.chatRequested.connect(self._focus_chat_input)
         if session is not None:
             session.on_blocked = self._on_movement_blocked
             session.on_command_result = self._on_session_command_result
@@ -4008,6 +4058,46 @@ class MainWindow(QMainWindow):
             font-family: 'Cascadia Mono', 'Consolas';
             font-size: 8pt;
         }
+        QFrame#chatPanel {
+            background-color: rgba(9, 17, 12, 226);
+            border: 1px solid #2c4435;
+            border-radius: 10px;
+        }
+        QLabel#chatTitle {
+            color: #a9c2b0;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+            font-weight: 600;
+        }
+        QLabel#chatHint {
+            color: #7f9585;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8pt;
+        }
+        QTextBrowser#chatLog {
+            background-color: rgba(7, 14, 10, 180);
+            border: 1px solid #1f3327;
+            border-radius: 6px;
+            color: #e5f0e7;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9pt;
+            padding: 3px 5px;
+        }
+        QLineEdit#chatInput {
+            background-color: #14241a;
+            border: 1px solid #4f8c6a;
+            border-radius: 6px;
+            color: #f1f7f2;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9.5pt;
+            padding: 4px 6px;
+            selection-background-color: #327150;
+        }
+        QLabel#chatStatus {
+            color: #a9c6d8;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8pt;
+        }
         """
 
     def _build_topbar(self, parent: QWidget) -> QFrame:
@@ -4130,6 +4220,275 @@ class MainWindow(QMainWindow):
         panel.move(x, y)
         panel.raise_()
 
+    def _build_chat_widgets(self) -> None:
+        """Create the always-visible nearby-chat log and hidden composer."""
+        panel = QFrame(self.canvas)
+        panel.setObjectName("chatPanel")
+        panel.setFrameShape(QFrame.Shape.NoFrame)
+        panel.setFixedWidth(360)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 7, 10, 9)
+        layout.setSpacing(4)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("附近聊天", panel)
+        title.setObjectName("chatTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(title)
+        header.addStretch(1)
+        self.chat_hint_label = QLabel("Enter 发言", panel)
+        self.chat_hint_label.setObjectName("chatHint")
+        self.chat_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.chat_hint_label)
+        layout.addLayout(header)
+        self.chat_log = QTextBrowser(panel)
+        self.chat_log.setObjectName("chatLog")
+        self.chat_log.setReadOnly(True)
+        self.chat_log.setOpenLinks(False)
+        self.chat_log.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chat_log.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.chat_log.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.chat_log.setFixedHeight(126)
+        layout.addWidget(self.chat_log)
+        self.chat_input = ChatLineEdit(panel)
+        self.chat_input.setObjectName("chatInput")
+        self.chat_input.setPlaceholderText("输入消息，Enter 发送，Esc 取消")
+        self.chat_input.setMaxLength(160)
+        self.chat_input.returnPressed.connect(self._submit_chat)
+        self.chat_input.escapePressed.connect(self._cancel_chat_input)
+        self.chat_input.focusLost.connect(self._on_chat_input_focus_lost)
+        self.chat_input.hide()
+        layout.addWidget(self.chat_input)
+        self.chat_status_label = QLabel("", panel)
+        self.chat_status_label.setObjectName("chatStatus")
+        self.chat_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.chat_status_label.setWordWrap(True)
+        self.chat_status_label.hide()
+        layout.addWidget(self.chat_status_label)
+        self.chat_panel = panel
+        panel.adjustSize()
+        panel.show()
+        panel.raise_()
+
+    def _position_chat_panel(self) -> None:
+        if not hasattr(self, "chat_panel"):
+            return
+        panel = self.chat_panel
+        panel.adjustSize()
+        x = 12
+        y = max(8, self.canvas.height() - panel.height() - 10)
+        panel.move(x, y)
+        panel.raise_()
+
+    def _set_game_shortcuts_enabled(
+        self,
+        enabled: bool,
+        *,
+        include_chat: bool = True,
+    ) -> None:
+        actions = list(getattr(self, "_inventory_actions", ()))
+        names = ["_map_action", "_help_action"]
+        if include_chat:
+            names.append("_chat_action")
+        for name in names:
+            action = getattr(self, name, None)
+            if action is not None:
+                actions.append(action)
+        for action in actions:
+            action.setEnabled(bool(enabled))
+
+    def _restore_chat_shortcut(self) -> None:
+        action = getattr(self, "_chat_action", None)
+        if action is not None and not self._chat_active:
+            action.setEnabled(True)
+
+    def _focus_chat_input(self) -> None:
+        if self._chat_active:
+            self.chat_input.setFocus()
+            return
+        self._chat_active = True
+        self._show_chat_status("")
+        self.chat_input.clear()
+        self.chat_input.show()
+        self._set_game_shortcuts_enabled(False)
+        # Entering chat moves focus away from the canvas; stop any held-key
+        # walk so the character does not keep moving while the user types.
+        self.canvas._held_move_keys.clear()
+        self.canvas._move_repeat_timer.stop()
+        self.chat_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._position_chat_panel()
+
+    def _deactivate_chat_input(
+        self,
+        *,
+        restore_focus: bool = True,
+        clear: bool = False,
+    ) -> None:
+        if clear:
+            self.chat_input.clear()
+        self._chat_active = False
+        self.chat_input.hide()
+        # Re-enable the Enter shortcut only after the current Return/Escape
+        # key event has finished; otherwise that same key can immediately
+        # reopen the composer from the canvas focus we just restored.
+        self._set_game_shortcuts_enabled(True, include_chat=False)
+        QTimer.singleShot(0, self._restore_chat_shortcut)
+        self._position_chat_panel()
+        if restore_focus and hasattr(self, "canvas"):
+            self.canvas.setFocus()
+
+    def _on_chat_input_focus_lost(self) -> None:
+        if not self._chat_active:
+            return
+        # Focus moved elsewhere (for example a deliberate click on another
+        # control): leave edit mode without stealing focus back.
+        self._deactivate_chat_input(restore_focus=False)
+
+    def _cancel_chat_input(self) -> None:
+        self.chat_input.clear()
+        self._deactivate_chat_input(restore_focus=True)
+
+    def _show_chat_status(
+        self,
+        message: str,
+        *,
+        error: bool = False,
+        source: str = "local",
+    ) -> None:
+        if not hasattr(self, "chat_status_label"):
+            return
+        self._chat_status_source = source if message else None
+        if not message:
+            self.chat_status_label.clear()
+            self.chat_status_label.hide()
+        else:
+            self.chat_status_label.setText(message)
+            self.chat_status_label.setStyleSheet(
+                "color: #ffb38a;" if error else "color: #a9c6d8;"
+            )
+            self.chat_status_label.show()
+        self._position_chat_panel()
+
+    def _submit_chat(self) -> None:
+        if not self._chat_active and not self.chat_input.isVisible():
+            return
+        text = self.chat_input.text().strip()
+        if not text:
+            self._show_chat_status("消息不能为空；输入内容后按 Enter 发送，Esc 取消。")
+            self.chat_input.setFocus()
+            return
+        if self.session is not None:
+            try:
+                self.session.queue_command({"action": "say", "text": text})
+            except (RuntimeError, ValueError) as error:
+                self._show_chat_status(f"聊天发送失败：{error}", error=True)
+                self.chat_input.setFocus()
+                return
+            self.chat_input.clear()
+            self._deactivate_chat_input(restore_focus=True)
+            self._show_chat_status("已发送，等待服务器确认…", source="send")
+            return
+        try:
+            self.world.command({"action": "say", "text": text})
+        except (WorldError, OSError) as error:
+            self._show_chat_status(f"聊天发送失败：{error}", error=True)
+            self.chat_input.setFocus()
+            return
+        self.chat_input.clear()
+        self._deactivate_chat_input(restore_focus=True)
+        self._show_chat_status("已发送", source="send")
+        try:
+            self.world.refresh_view(*self.canvas.view_size())
+        except (WorldError, OSError) as error:
+            self._show_chat_status(f"已发送，但刷新聊天失败：{error}", error=True)
+            return
+        self._refresh_hud()
+        self.canvas.update()
+
+    def _scroll_chat_to_bottom(self) -> None:
+        if not hasattr(self, "chat_log"):
+            return
+        scrollbar = self.chat_log.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def _refresh_chat(self) -> None:
+        if not hasattr(self, "chat_log"):
+            return
+        raw_messages = getattr(self.world, "chat", ()) or ()
+        try:
+            messages = tuple(raw_messages)[-MAX_CHAT_MESSAGES:]
+        except TypeError:
+            messages = ()
+        signature = tuple(
+            tuple(
+                _chat_field(message, field, None)
+                for field in ("id", "at", "actor_id", "name", "kind", "text", "x", "y")
+            )
+            for message in messages
+        )
+        if signature == self._chat_signature_value:
+            return
+        self._chat_signature_value = signature
+        self_actor_id = str(getattr(self.world, "actor_id", "") or "")
+        blocks: list[str] = []
+        for message in messages:
+            raw_at = _chat_field(message, "at", None)
+            actor_id = str(_chat_field(message, "actor_id", "") or "")
+            name = _chat_field(message, "name", None)
+            if not isinstance(name, str) or not name.strip():
+                name = actor_id or "?"
+            kind = str(_chat_field(message, "kind", "") or "")
+            text = _chat_field(message, "text", "")
+            if not isinstance(text, str) or text.strip() == "":
+                continue
+            stamp = ""
+            if not isinstance(raw_at, bool) and isinstance(raw_at, (int, float)):
+                try:
+                    if math.isfinite(float(raw_at)):
+                        stamp = time.strftime(
+                            "%H:%M",
+                            time.localtime(float(raw_at)),
+                        )
+                except (OSError, OverflowError, ValueError):
+                    stamp = ""
+            if actor_id == self_actor_id:
+                name_color = "#bfe0ff"
+            elif kind == "ai":
+                name_color = "#ffd992"
+            else:
+                name_color = "#d8e4db"
+            time_html = (
+                f'<span style="color:#7f9585;">[{stamp}]</span> '
+                if stamp
+                else ""
+            )
+            text_html = html.escape(text).replace("\n", "<br>")
+            blocks.append(
+                '<div style="margin:1px 0;">'
+                f"{time_html}"
+                f'<span style="color:{name_color}; font-weight:600;">'
+                f"{html.escape(name)}</span>"
+                '<span style="color:#7f9585;">：</span>'
+                f'<span style="color:#e5f0e7;">{text_html}</span>'
+                "</div>"
+            )
+        if blocks:
+            self.chat_log.setHtml("".join(blocks))
+        else:
+            self.chat_log.setHtml(
+                '<span style="color:#819586;">'
+                "附近还没有公开聊天。按 Enter 发言。"
+                "</span>"
+            )
+        self._scroll_chat_to_bottom()
+        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        if self._chat_status_source == "send":
+            self._show_chat_status("")
+
     def _build_bottombar(self, parent: QWidget) -> QFrame:
         bottombar = QFrame(parent)
         bottombar.setObjectName("bottombar")
@@ -4165,6 +4524,14 @@ class MainWindow(QMainWindow):
         self._map_action.setAutoRepeat(False)
         self._map_action.triggered.connect(self._toggle_map)
         self.addAction(self._map_action)
+
+        self._chat_action = QAction(self)
+        self._chat_action.setShortcuts(
+            [QKeySequence("Return"), QKeySequence("Enter")]
+        )
+        self._chat_action.setAutoRepeat(False)
+        self._chat_action.triggered.connect(self._focus_chat_input)
+        self.addAction(self._chat_action)
 
         # Window-level shortcuts keep the inventory keys working even while a
         # focusable button owns the focus. Tab in particular is otherwise eaten
@@ -4260,6 +4627,8 @@ class MainWindow(QMainWindow):
     def _on_session_command_result(self, action, payload, error) -> None:
         if error is not None:
             self._show_hint(f"操作失败：{error}")
+            if action == "say":
+                self._show_chat_status(f"聊天发送失败：{error}", error=True)
         else:
             self._show_command_result(action, payload)
         self._refresh_inventory_views()
@@ -4411,11 +4780,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{WINDOW_TITLE} · {world.name} · {actor_name}")
         self._known_revision = world.revision
         self._refresh_inventory_views()
+        self._refresh_chat()
 
     def _poll_world(self) -> None:
         try:
             self.world.refresh_view(*self.canvas.view_size())
         except (WorldError, OSError) as error:
+            self._show_chat_status(
+                f"聊天连接失败：{error}",
+                error=True,
+                source="connection",
+            )
             self._poll_timer.stop()
             self.connectionLost.emit(str(error))
             return
@@ -4428,6 +4803,9 @@ class MainWindow(QMainWindow):
         if speech != self._speech_signature_value:
             self._speech_signature_value = speech
             self.canvas.update()
+        self._refresh_chat()
+        if self._chat_status_source == "connection":
+            self._show_chat_status("")
 
     def _pump_session(self) -> None:
         """Apply background network results without blocking the UI thread."""
@@ -4439,10 +4817,15 @@ class MainWindow(QMainWindow):
         if status != self._last_session_status:
             self._last_session_status = status
             changed = True
+            if status:
+                self._show_chat_status(f"聊天连接：{status}", source="session")
+            elif self._chat_status_source == "session":
+                self._show_chat_status("")
         if changed:
             self._refresh_hud()
             self._speech_signature_value = self._speech_signature()
             self.canvas.update()
+        self._refresh_chat()
 
     def _request_session_view(self) -> None:
         if self.session is not None:
@@ -4468,6 +4851,11 @@ class MainWindow(QMainWindow):
     def _on_world_error(self, message: str) -> None:
         print(f"[adventure] {message}", file=sys.stderr)
         self.path_label.setText(f"存档错误：{message}")
+        self._show_chat_status(
+            f"聊天连接失败：{message}",
+            error=True,
+            source="connection",
+        )
 
     def _sync_chunk_button(self, checked: bool) -> None:
         self.chunk_button.blockSignals(True)
@@ -4513,6 +4901,8 @@ class MainWindow(QMainWindow):
             self,
             "操作说明",
             "方向键或 WASD：移动一格；按住可连续移动，同时按住两个方向可斜向移动\n"
+            "Enter：打开附近公开聊天输入框；输入文字后 Enter 发送，Esc 取消并返回游戏\n"
+            "  输入框有焦点时，字母、数字、E、M 等会正常输入文字，不会触发行走或物品栏等快捷键\n"
             "E：采集身边一个目标（花簇，或合并后的树莓丛）；从当前格开始再检查相邻 8 格\n"
             "Tab 或 I：打开/关闭 27 格背包；数字键 1-9：选择物品栏格\n"
             "点击物品格：先点来源格再点目标格，整堆移动；同物品合并到堆叠上限，不同物品交换\n"
@@ -4529,22 +4919,38 @@ class MainWindow(QMainWindow):
         self.canvas.setFocus()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.key() == Qt.Key.Key_Escape and self._chat_active:
+            event.accept()
+            self._cancel_chat_input()
+            return
         if event.key() == Qt.Key.Key_Escape and self.map_window is not None:
             event.accept()
             self.map_window.close()
             return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                event.accept()
+                if self._chat_active:
+                    self._submit_chat()
+                else:
+                    self._focus_chat_input()
+                return
         super().keyPressEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().showEvent(event)
         self._position_backpack_panel()
+        self._position_chat_panel()
         QTimer.singleShot(0, self.canvas.setFocus)
         QTimer.singleShot(0, self._position_backpack_panel)
+        QTimer.singleShot(0, self._position_chat_panel)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
         if hasattr(self, "backpack_panel"):
             self._position_backpack_panel()
+        if hasattr(self, "chat_panel"):
+            self._position_chat_panel()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if self.map_window is not None:
