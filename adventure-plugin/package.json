@@ -2,7 +2,7 @@
   "name": "@local/yam-adventure",
   "version": "2.0.0",
   "private": true,
-  "description": "Let one or more AI agents each control their own actor in a multi-actor local Adventure world, with actor/controller bindings, harvesting and inventory tools, graded events, fixed say/follow actions, and compact API v3 observation streaming.",
+  "description": "Let one or more AI agents each control their own actor in a multi-actor local Adventure world, with actor/controller bindings, harvesting and inventory tools, graded events, fixed say/follow actions, and compact API v4 binary MessagePack observation streaming.",
   "type": "module",
   "exports": {
     ".": "./index.js",

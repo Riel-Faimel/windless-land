@@ -17,6 +17,7 @@ try {
         'adventure-plugin\lib\adventure-tools.js',
         'adventure-plugin\lib\adventure-watcher.js',
         'adventure-plugin\lib\game-service.js',
+        'adventure-plugin\lib\wire.js',
         'adventure-plugin\tests\actions.test.mjs',
         'adventure-plugin\tests\attention-dispatcher.test.mjs',
         'adventure-plugin\tests\attention-tools.test.mjs',
@@ -25,6 +26,7 @@ try {
         'adventure-plugin\tests\dispatcher.test.mjs',
         'adventure-plugin\tests\event-log.test.mjs',
         'adventure-plugin\tests\events.test.mjs',
+        'adventure-plugin\tests\http-fixtures.mjs',
         'adventure-plugin\tests\http-service.test.mjs',
         'adventure-plugin\tests\index-helpers.test.mjs',
         'adventure-plugin\tests\inventory-tools.test.mjs',
@@ -33,7 +35,8 @@ try {
         'adventure-plugin\tests\policy.test.mjs',
         'adventure-plugin\tests\prompt.test.mjs',
         'adventure-plugin\tests\tools.test.mjs',
-        'adventure-plugin\tests\watcher.test.mjs'
+        'adventure-plugin\tests\watcher.test.mjs',
+        'adventure-plugin\tests\wire.test.mjs'
     )
     foreach ($file in $files) {
         node --check (Join-Path $root $file)
@@ -57,12 +60,15 @@ try {
         'adventure-plugin\tests\policy.test.mjs',
         'adventure-plugin\tests\prompt.test.mjs',
         'adventure-plugin\tests\tools.test.mjs',
-        'adventure-plugin\tests\watcher.test.mjs'
+        'adventure-plugin\tests\watcher.test.mjs',
+        'adventure-plugin\tests\wire.test.mjs'
     )
+    $testArguments = @('--test', '--test-force-exit')
     foreach ($testFile in $tests) {
-        node --test-force-exit (Join-Path $root $testFile)
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $testArguments += (Join-Path $root $testFile)
     }
+    & node @testArguments
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
 }
