@@ -495,6 +495,13 @@ class SnapshotTests(_TempDirTestCase):
                 "facing",
                 "nextMoveAt",
                 "sequence",
+                "species",
+                "energy",
+                "age",
+                "genes",
+                "nextReproduceAt",
+                "nextFeedAt",
+                "lastUpdateAt",
             },
         )
 
@@ -549,7 +556,7 @@ class PersistenceTests(_TempDirTestCase):
         self.assertNotIn("creatures", payload)
         self.assertIn("actors", payload)
         self.assertIn("chunks", payload)
-        self.assertEqual(payload["ecology"]["version"], 2)
+        self.assertEqual(payload["ecology"]["version"], 3)
         self.assertEqual(payload["entities"]["populatedChunks"], ["0,0"])
 
         loaded = World.load(self.save_path)

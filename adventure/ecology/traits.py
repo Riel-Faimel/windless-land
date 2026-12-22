@@ -11,14 +11,16 @@ species key:
   population units are limited by a forage guild (herbivore) or by prey
   production (predator), and how many rendered individuals one unit represents.
 
-The structures are deliberately minimal placeholders for P4 (food web
-sampling) and P5 (per-agent energy, feeding, reproduction and genetics); they
-only carry the carrying-capacity inputs P2 needs.
+P2 uses the first two as carrying-capacity inputs.  P5 adds the optional
+:class:`LifeHistoryTraits` for individual energy, feeding, reproduction and
+inheritance parameters while keeping the P1 EnergySpec/ReproductionSpec and
+GeneSpec as the primary declarations.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .core.region import SCALES, SCALE_LOCAL
@@ -148,4 +150,93 @@ class PopulationTraits:
         object.__setattr__(self, "turnover_rate", turnover)
 
 
-__all__ = ["ForageTraits", "PopulationTraits"]
+@dataclass(frozen=True, slots=True)
+class LifeHistoryTraits:
+    """P5 individual energy, feeding, reproduction and inheritance inputs.
+
+    The P1 ``EnergySpec`` (maintenance/activity/max_reserve),
+    ``ReproductionSpec`` (min_age/energy_threshold/litter_size/interval) and
+    ``GeneSpec`` list remain the primary declarations.  This optional trait
+    supplies the P5-only details without adding species-key branches to the
+    central scheduler:
+
+    * assimilation/foraging efficiency and daily intake cap;
+    * initial/newborn energy and initial-age fractions;
+    * reproduction energy cost;
+    * predator feeding interval/hunger threshold;
+    * which optional gene loci modulate phenotype (missing genes default to
+      0.5, so a minimal species module works).
+    """
+
+    initial_energy_fraction: float = 0.65
+    initial_age_fraction_min: float = 0.5
+    initial_age_fraction_max: float = 0.9
+    assimilation_efficiency: float = 0.05
+    max_intake_multiplier: float = 1.25
+    rest_activity_fraction: float = 0.25
+    reproduction_cost: float = 5.0
+    newborn_energy_fraction: float = 0.4
+    feeding_interval_days: float = 0.0
+    hunger_fraction: float = 0.9
+    carcass_energy_fraction: float = 0.75
+    activity_gene: str = "activity"
+    foraging_gene: str = "foraging"
+    gene_combine: Callable[[object, float, float, float], float] | None = None
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("initial_energy_fraction", self.initial_energy_fraction),
+            ("initial_age_fraction_min", self.initial_age_fraction_min),
+            ("initial_age_fraction_max", self.initial_age_fraction_max),
+            ("rest_activity_fraction", self.rest_activity_fraction),
+            ("newborn_energy_fraction", self.newborn_energy_fraction),
+            ("hunger_fraction", self.hunger_fraction),
+            ("carcass_energy_fraction", self.carcass_energy_fraction),
+        ):
+            number = _unit_interval(value, f"life_history {label}")
+            object.__setattr__(self, label, number)
+        if self.initial_age_fraction_min > self.initial_age_fraction_max:
+            raise ValueError(
+                "life_history initial_age_fraction_min must not exceed maximum"
+            )
+        efficiency = _positive(
+            self.assimilation_efficiency, "life_history assimilation_efficiency"
+        )
+        if efficiency > 1.0:
+            raise ValueError("life_history assimilation_efficiency must be <= 1")
+        object.__setattr__(self, "assimilation_efficiency", efficiency)
+        object.__setattr__(
+            self,
+            "max_intake_multiplier",
+            _positive(
+                self.max_intake_multiplier, "life_history max_intake_multiplier"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "reproduction_cost",
+            _nonnegative(self.reproduction_cost, "life_history reproduction_cost"),
+        )
+        object.__setattr__(
+            self,
+            "feeding_interval_days",
+            _nonnegative(
+                self.feeding_interval_days, "life_history feeding_interval_days"
+            ),
+        )
+        for label in ("activity_gene", "foraging_gene"):
+            value = getattr(self, label)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"life_history {label} must be a non-empty string")
+        if self.gene_combine is not None and not callable(self.gene_combine):
+            raise TypeError("life_history gene_combine must be callable or None")
+
+
+def _nonnegative(value: object, label: str) -> float:
+    number = _finite(value, label)
+    if number < 0.0:
+        raise ValueError(f"{label} must be non-negative")
+    return number
+
+
+__all__ = ["ForageTraits", "LifeHistoryTraits", "PopulationTraits"]

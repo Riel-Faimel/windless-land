@@ -296,12 +296,12 @@ class P2ForageTests(_P2TestCase):
         ecology = _ecology_state(
             local=(
                 _local_state(
-                    agents=(_creature("rabbit", 5, 5, "rabbit:active"),),
+                    agents=(_creature("bird", 5, 5, "bird:active"),),
                     forage={"grass": _forage()},
                 ),
                 _local_state(
                     x=1,
-                    agents=(_creature("rabbit", 300, 5, "rabbit:frozen"),),
+                    agents=(_creature("bird", 300, 5, "bird:frozen"),),
                     forage={"grass": _forage()},
                 ),
             )
@@ -454,7 +454,7 @@ class P2PersistenceTests(_P2TestCase):
         ):
             self.assertIn(key, payload)
         self.assertNotIn("creatures", payload)
-        self.assertEqual(payload["ecology"]["version"], 2)
+        self.assertEqual(payload["ecology"]["version"], 3)
         self.assertTrue(payload["ecology"]["local"])
 
         loaded = World.load(self.save_path)
