@@ -260,7 +260,7 @@ class P4bScaleAndWebTests(_P4bTestCase):
 
         first.save()
         payload = json.loads(first_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["ecology"]["version"], 2)
+        self.assertEqual(payload["ecology"]["version"], 3)
         self.assertNotIn("creatures", payload)
         self.assertIn("foodWeb", payload["ecology"]["local"][0])
         self.assertIn("foodWeb", payload["ecology"]["macro"][0])
@@ -446,7 +446,7 @@ class P4bPersistenceTests(_P4bTestCase):
 
         loaded = World.load(self.save_path)
         loaded_payload = loaded.ecology.to_payload()
-        self.assertEqual(loaded_payload["version"], 2)
+        self.assertEqual(loaded_payload["version"], 3)
         self.assertEqual(
             _strip_web(loaded_payload["local"][0]),
             _strip_web(_local_entries(original)[0]),
@@ -469,7 +469,7 @@ class P4bPersistenceTests(_P4bTestCase):
         # A legacy region keeps its state and is saved missing the web field.
         loaded.save()
         saved = json.loads(self.save_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["ecology"]["version"], 2)
+        self.assertEqual(saved["ecology"]["version"], 3)
         self.assertNotIn("creatures", saved)
         self.assertNotIn("foodWeb", saved["ecology"]["local"][0])
 

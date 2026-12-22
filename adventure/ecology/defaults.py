@@ -22,6 +22,8 @@ from ..creatures import (
 from .core.registry import EcologyRegistry
 from .core.region import SCALE_LOCAL, SCALE_MACRO
 from .core.spec import (
+    GENE_INHERITANCE_BLEND,
+    GENE_INHERITANCE_PICK,
     REPRESENTATION_AGENT,
     REPRESENTATION_ENTITY,
     REPRESENTATION_FIELD,
@@ -30,11 +32,12 @@ from .core.spec import (
     ROLE_STRUCTURE,
     BehaviorSpec,
     EnergySpec,
+    GeneSpec,
     HabitatRule,
     ReproductionSpec,
     SpeciesSpec,
 )
-from .traits import ForageTraits, PopulationTraits
+from .traits import ForageTraits, LifeHistoryTraits, PopulationTraits
 
 #: Reference conversion used by the P0 carrying-capacity example.
 GEU_KJ = 100.0
@@ -58,6 +61,13 @@ BIRD_EFFICIENCY = 0.05
 BIRD_PAIR_DAILY_DEMAND = 44.0
 OCCUPANCY_MIN = 0.85
 OCCUPANCY_MAX = 1.0
+#: P5 individual feeding/reproduction calibration.  Assimilation here is the
+#: individual gut/hunt conversion, not the P2 regional carrying-capacity η.
+RABBIT_INDIVIDUAL_ASSIMILATION = 0.05
+FOX_INDIVIDUAL_ASSIMILATION = 0.8
+RABBIT_REPRODUCTION_COST = 5.0
+FOX_REPRODUCTION_COST = 20.0
+FOX_FEEDING_INTERVAL_DAYS = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +76,7 @@ class _SpeciesModule:
     forage: ForageTraits | None = None
     population: PopulationTraits | None = None
     movement: MovementTraits | None = None
+    life_history: LifeHistoryTraits | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +155,39 @@ RABBIT_SPECIES = _SpeciesModule(
         reproduction=ReproductionSpec(
             min_age=20.0, energy_threshold=15.0, litter_size=3, interval=30.0
         ),
+        genes=(
+            GeneSpec(
+                key="activity",
+                initial=0.5,
+                minimum=0.0,
+                maximum=1.0,
+                mutation_rate=0.02,
+                mutation_sigma=0.04,
+                inheritance=GENE_INHERITANCE_BLEND,
+            ),
+            GeneSpec(
+                key="foraging",
+                initial=0.5,
+                minimum=0.0,
+                maximum=1.0,
+                mutation_rate=0.02,
+                mutation_sigma=0.04,
+                inheritance=GENE_INHERITANCE_PICK,
+            ),
+        ),
+    ),
+    life_history=LifeHistoryTraits(
+        initial_energy_fraction=0.65,
+        initial_age_fraction_min=0.5,
+        initial_age_fraction_max=0.9,
+        assimilation_efficiency=RABBIT_INDIVIDUAL_ASSIMILATION,
+        max_intake_multiplier=1.25,
+        rest_activity_fraction=0.25,
+        reproduction_cost=RABBIT_REPRODUCTION_COST,
+        newborn_energy_fraction=0.4,
+        feeding_interval_days=0.0,
+        activity_gene="activity",
+        foraging_gene="foraging",
     ),
     population=PopulationTraits(
         region_scale=SCALE_LOCAL,
@@ -220,6 +264,41 @@ FOX_SPECIES = _SpeciesModule(
         reproduction=ReproductionSpec(
             min_age=30.0, energy_threshold=60.0, litter_size=2, interval=60.0
         ),
+        genes=(
+            GeneSpec(
+                key="activity",
+                initial=0.5,
+                minimum=0.0,
+                maximum=1.0,
+                mutation_rate=0.02,
+                mutation_sigma=0.04,
+                inheritance=GENE_INHERITANCE_BLEND,
+            ),
+            GeneSpec(
+                key="hunting",
+                initial=0.5,
+                minimum=0.0,
+                maximum=1.0,
+                mutation_rate=0.02,
+                mutation_sigma=0.04,
+                inheritance=GENE_INHERITANCE_PICK,
+            ),
+        ),
+    ),
+    life_history=LifeHistoryTraits(
+        initial_energy_fraction=0.65,
+        initial_age_fraction_min=0.5,
+        initial_age_fraction_max=0.9,
+        assimilation_efficiency=FOX_INDIVIDUAL_ASSIMILATION,
+        max_intake_multiplier=1.25,
+        rest_activity_fraction=0.25,
+        reproduction_cost=FOX_REPRODUCTION_COST,
+        newborn_energy_fraction=0.4,
+        feeding_interval_days=FOX_FEEDING_INTERVAL_DAYS,
+        hunger_fraction=0.9,
+        carcass_energy_fraction=0.75,
+        activity_gene="activity",
+        foraging_gene="hunting",
     ),
     population=PopulationTraits(
         region_scale=SCALE_MACRO,
@@ -327,6 +406,11 @@ def species_traits(module: Any) -> tuple[ForageTraits | None, PopulationTraits |
     )
 
 
+def life_history_traits(module: Any) -> LifeHistoryTraits | None:
+    """Read the optional P5 life-history trait of a consumer module."""
+    return getattr(module, "life_history", None)
+
+
 __all__ = [
     "BIRD_FORAGE_LAND_COVER",
     "BIRD_FORAGE_REGEN_RATE",
@@ -337,6 +421,9 @@ __all__ = [
     "FOX_DAILY_DEMAND_GEU",
     "FOX_DAILY_DEMAND_RABBIT_EQUIVALENTS",
     "FOX_EFFICIENCY",
+    "FOX_FEEDING_INTERVAL_DAYS",
+    "FOX_INDIVIDUAL_ASSIMILATION",
+    "FOX_REPRODUCTION_COST",
     "GEU_KJ",
     "GRASS_LAND_COVER",
     "GRASS_REGEN_RATE",
@@ -344,11 +431,14 @@ __all__ = [
     "OCCUPANCY_MIN",
     "RABBIT_DAILY_DEMAND_GEU",
     "RABBIT_EFFICIENCY",
+    "RABBIT_INDIVIDUAL_ASSIMILATION",
+    "RABBIT_REPRODUCTION_COST",
     "RABBIT_TURNOVER_RATE",
     "RASPBERRY_BUSH_SPECIES",
     "ROCK_SPECIES",
     "STUMP_SPECIES",
     "TREE_SPECIES",
     "default_ecology_registry",
+    "life_history_traits",
     "species_traits",
 ]

@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..creatures import (
@@ -34,8 +34,9 @@ from ..creatures import (
     CreatureAgentPool,
     MovementTraits,
 )
+from ..seeds import seed_value
 from ..terrain import chunk_key, parse_chunk_key
-from ..terrain.root.derive import SeedTree
+from ..terrain.root.derive import SeedTree, unit_from_seed
 from .core.region import (
     SCALE_LOCAL,
     SCALE_MACRO,
@@ -43,7 +44,12 @@ from .core.region import (
     RegionRandom,
 )
 from .core.registry import EcologyRegistry
-from .defaults import DEFAULT_ECOLOGY_REGISTRY, species_traits
+from .core.spec import SpeciesSpec
+from .defaults import (
+    DEFAULT_ECOLOGY_REGISTRY,
+    life_history_traits,
+    species_traits,
+)
 from .foodweb import (
     FoodWeb,
     FoodWebConfig,
@@ -56,12 +62,18 @@ from .interest import (
     DEFAULT_MAX_ACTIVE_LOCAL_REGIONS,
     InterestTracker,
 )
+from .lifecycle import (
+    gene_value,
+    inherit_genes,
+    initial_gene_values,
+    validate_gene_values,
+)
 from .resources import RegionLandEstimator
-from .traits import ForageTraits, PopulationTraits
+from .traits import ForageTraits, LifeHistoryTraits, PopulationTraits
 
-#: P4b adds ``foodWeb`` to region state.  Version 1 P2 saves remain readable.
-ECOLOGY_VERSION = 2
-SUPPORTED_ECOLOGY_VERSIONS = (1, 2)
+#: P5 adds individual life-history state.  P2 v1 / P4b v2 saves remain readable.
+ECOLOGY_VERSION = 3
+SUPPORTED_ECOLOGY_VERSIONS = (1, 2, 3)
 #: Maximum placement attempts before falling back to the region land anchor.
 MAX_AGENT_PLACEMENT_ATTEMPTS = 8
 
@@ -173,6 +185,9 @@ class EcologyTickOutcome:
     active_regions: int = 0
     regions_advanced: int = 0
     state_changed: bool = False
+    creatures_born: int = 0
+    creatures_died: int = 0
+    predation_kills: int = 0
 
 
 class EcologyManager:
@@ -221,9 +236,13 @@ class EcologyManager:
         self._consumers: dict[str, PopulationTraits] = {}
         self._movement: dict[str, MovementTraits] = {}
         self._consumer_kinds: dict[str, str] = {}
+        self._species_specs: dict[str, SpeciesSpec] = {}
+        self._life: dict[str, LifeHistoryTraits] = {}
         for module in self._registry.species_modules:
             spec = module.spec
+            self._species_specs[spec.key] = spec
             forage, population, movement = species_traits(module)
+            life = life_history_traits(module)
             if forage is not None:
                 if not isinstance(forage, ForageTraits):
                     raise TypeError(f"species {spec.key!r} forage traits are invalid")
@@ -241,6 +260,25 @@ class EcologyManager:
                             f"species {spec.key!r} movement traits are invalid"
                         )
                     self._movement[spec.render_key] = movement
+            if life is not None:
+                if not isinstance(life, LifeHistoryTraits):
+                    raise TypeError(
+                        f"species {spec.key!r} life_history traits are invalid"
+                    )
+                if spec.role != "consumer" or spec.representation != "agent":
+                    raise ValueError(
+                        f"species {spec.key!r} with life_history must be a consumer agent"
+                    )
+                if population is None:
+                    raise ValueError(
+                        f"species {spec.key!r} with life_history needs population traits"
+                    )
+                if spec.energy is None or spec.reproduction is None:
+                    raise ValueError(
+                        f"species {spec.key!r} with life_history needs "
+                        "EnergySpec and ReproductionSpec"
+                    )
+                self._life[spec.key] = life
         # Movement profiles fall back to the built-in render kinds so a save
         # can still load its existing agents under a narrower custom registry.
         for default_module in DEFAULT_ECOLOGY_REGISTRY.species_modules:
@@ -688,6 +726,7 @@ class EcologyManager:
                     units,
                     estimate.anchor,
                     used_cells,
+                    now,
                 )
         # Macro-region predators project their individuals into one host local
         # region (P8 will add migration/offline macro handling).
@@ -705,6 +744,7 @@ class EcologyManager:
                     units,
                     estimate.anchor,
                     used_cells,
+                    now,
                 )
         return state
 
@@ -760,11 +800,14 @@ class EcologyManager:
         units: int,
         anchor: tuple[int, int] | None,
         used_cells: set[tuple[int, int]],
+        now: float = 0.0,
     ) -> None:
         if state.agents is None or units <= 0:
             return
         traits = self._consumers[species_key]
         kind = self._consumer_kinds[species_key]
+        life = self._life.get(species_key)
+        spec = self._species_specs.get(species_key)
         # Population targets may exist for custom web species whose render kind
         # has no client projection yet; those stay regional counts for now.
         if kind not in CREATURE_VARIANTS or kind not in self._movement:
@@ -791,8 +834,19 @@ class EcologyManager:
                     "ecology-p2/agent/facing", salt, unit_index, member_index
                 )
                 facing = FACINGS[int(facing_roll * len(FACINGS)) % len(FACINGS)]
+                creature_id = (
+                    f"{species_key}:{region.x}:{region.y}:{unit_index}:{member_index}"
+                )
+                life_fields: dict[str, Any] = {}
+                if life is not None and spec is not None:
+                    # Founder lastUpdateAt is deterministic (0) so two worlds
+                    # with the same seed are byte-identical before their first
+                    # active tick; ticks stamp the real/simulated event time.
+                    life_fields = self._initial_life_fields(
+                        species_key, creature_id, 0.0
+                    )
                 creature = Creature(
-                    f"{species_key}:{region.x}:{region.y}:{unit_index}:{member_index}",
+                    creature_id,
                     kind,
                     x,
                     y,
@@ -800,8 +854,442 @@ class EcologyManager:
                     facing,
                     next_move_at=0.0,
                     sequence=0,
+                    species_key=species_key,
+                    **life_fields,
                 )
                 state.agents.add(creature)
+
+    # -------------------------------------------------------------- P5 life histories
+
+    def _initial_life_fields(
+        self, species_key: str, creature_id: str, now: float
+    ) -> dict[str, Any]:
+        """Deterministic founder/migration state: reserves, age, genes."""
+        life = self._life[species_key]
+        spec = self._species_specs[species_key]
+        energy_spec = spec.energy
+        reproduction = spec.reproduction
+        if energy_spec is None or reproduction is None:
+            raise ValueError(f"life species {species_key!r} lacks energy/reproduction")
+        age_roll = unit_from_seed(
+            self._seed_tree.derive(
+                "ecology-p5/initial-age", seed_value(creature_id)
+            )
+        )
+        fraction = life.initial_age_fraction_min + (
+            life.initial_age_fraction_max - life.initial_age_fraction_min
+        ) * age_roll
+        genes = initial_gene_values(self._seed_tree, spec, creature_id)
+        return {
+            "energy": energy_spec.max_reserve * life.initial_energy_fraction,
+            "age": reproduction.min_age * fraction,
+            "genes": genes,
+            "next_reproduce_at": 0.0,
+            "next_feed_at": 0.0,
+            "last_update_at": now,
+        }
+
+    @staticmethod
+    def _gene_factor(creature: Creature, key: str) -> float:
+        """Phenotype multiplier: a 0..1 gene centered on 0.5 gives 0.5..1.5."""
+        return 0.5 + max(0.0, min(1.0, gene_value(creature.genes, key)))
+
+    def _activity_factor(self, creature: Creature, life: LifeHistoryTraits) -> float:
+        return self._gene_factor(creature, life.activity_gene)
+
+    def _effective_assimilation(
+        self, creature: Creature, life: LifeHistoryTraits
+    ) -> float:
+        efficiency = life.assimilation_efficiency * self._gene_factor(
+            creature, life.foraging_gene
+        )
+        return max(0.001, min(1.0, efficiency))
+
+    def _life_web(
+        self, state: RegionState, region: RegionKey, species_key: str
+    ) -> FoodWeb | None:
+        traits = self._consumers.get(species_key)
+        if traits is None:
+            return None
+        if traits.region_scale == SCALE_LOCAL:
+            return state.food_web
+        macro_state = self._macro_states.get(
+            RegionKey.macro(region.origin[0], region.origin[1])
+        )
+        if macro_state is None:
+            return None
+        return macro_state.food_web
+
+    def _life_link_ok(
+        self,
+        state: RegionState,
+        region: RegionKey,
+        species_key: str,
+        food_species: str,
+    ) -> bool:
+        return self._has_food_link(
+            self._life_web(state, region, species_key), food_species, species_key
+        )
+
+    @staticmethod
+    def _prey_body_energy(
+        prey: Creature,
+        life: LifeHistoryTraits,
+        specs: Mapping[str, SpeciesSpec],
+    ) -> float:
+        # Actual prey reserve is the real energy payoff.  A non-life proxy
+        # (for example a future bird prey) uses its declared body reserve as a
+        # fallback, never regional production.
+        if prey.energy is not None:
+            return float(prey.energy)
+        spec = specs.get(prey.species_key or "")
+        if spec is None or spec.energy is None:
+            return 0.0
+        return spec.energy.max_reserve * life.carcass_energy_fraction
+
+    def _offspring_position(
+        self, region: RegionKey, parent: Creature, index: int
+    ) -> tuple[int, int]:
+        occupied = set()
+        try:
+            occupied = self._world._actor_positions()
+        except Exception:  # noqa: BLE001 - actor probe is optional for tests
+            occupied = set()
+        offsets = (
+            (0, 0),
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (-1, 1),
+            (1, -1),
+            (-1, -1),
+        )
+        start = index % len(offsets)
+        for step in range(len(offsets)):
+            dx, dy = offsets[(start + step) % len(offsets)]
+            x, y = parent.x + dx, parent.y + dy
+            if not (
+                region.origin[0] <= x < region.origin[0] + region.size
+                and region.origin[1] <= y < region.origin[1] + region.size
+            ):
+                continue
+            if (x, y) in occupied:
+                continue
+            if self._estimator.is_land(x, y):
+                return x, y
+        return parent.x, parent.y
+
+    def _offspring_id(
+        self,
+        species_key: str,
+        region: RegionKey,
+        parent_a: Creature,
+        parent_b: Creature,
+        now: float,
+        index: int,
+    ) -> str:
+        digest = seed_value(
+            f"{parent_a.creature_id}|{parent_b.creature_id}|{now!r}"
+        )
+        return (
+            f"{species_key}:{region.x}:{region.y}:born:"
+            f"{digest:x}:{index}"
+        )
+
+    def _sync_life_populations(
+        self, state: RegionState, region: RegionKey
+    ) -> None:
+        """Keep saved population counts equal to actual live individuals."""
+        if state.agents is None:
+            return
+        counts: dict[str, int] = {}
+        for creature in state.agents.creatures:
+            if creature.energy is not None:
+                counts[creature.species_key or creature.kind] = (
+                    counts.get(creature.species_key or creature.kind, 0) + 1
+                )
+        for species_key, traits in self._consumers.items():
+            if species_key not in self._life:
+                continue
+            if traits.region_scale == SCALE_LOCAL:
+                if species_key in state.populations or counts.get(species_key, 0) > 0:
+                    state.populations[species_key] = counts.get(species_key, 0)
+            elif region.scale == SCALE_LOCAL:
+                macro_state = self._macro_states.get(
+                    RegionKey.macro(region.origin[0], region.origin[1])
+                )
+                if macro_state is not None and macro_state.home_local.get(
+                    species_key
+                ) == region:
+                    macro_state.populations[species_key] = counts.get(species_key, 0)
+
+    def _simulate_life(
+        self,
+        state: RegionState,
+        region: RegionKey,
+        now: float,
+        dt_days: float,
+        moved_ids: set[str],
+    ) -> tuple[int, int, int, int]:
+        """Central P5 scheduler: metabolism/feeding, births, starvation.
+
+        Returns ``(changed, born, died, predation_kills)``.  All randomness is
+        limited to deterministic birth-time inheritance/mutation; ticks re-use
+        the stored web and never resample it.
+        """
+        if dt_days <= 0.0 or state.agents is None or not self._life:
+            return 0, 0, 0, 0
+        seconds_per_day = self._config.seconds_per_day
+        changed = born = died = kills = 0
+        live_species = sorted(
+            {
+                creature.species_key or creature.kind
+                for creature in state.agents.creatures
+                if creature.energy is not None
+                and (creature.species_key or creature.kind) in self._life
+            }
+        )
+        # Trophic order: forage consumers before predators, using the same
+        # stored PopulationTraits/links as the rest of the ecology.
+        live_species.sort(
+            key=lambda key: (
+                0
+                if self._consumers[key].forage_species is not None
+                else 1,
+                key,
+            )
+        )
+
+        # 1. Maintenance/activity, real feeding, ageing and starvation.
+        for species_key in live_species:
+            population = self._consumers[species_key]
+            life = self._life[species_key]
+            spec = self._species_specs[species_key]
+            energy_spec = spec.energy
+            reproduction = spec.reproduction
+            if energy_spec is None or reproduction is None:
+                continue
+            candidates = sorted(
+                (
+                    creature
+                    for creature in state.agents.creatures
+                    if (creature.species_key or creature.kind) == species_key
+                    and creature.energy is not None
+                ),
+                key=lambda creature: creature.creature_id,
+            )
+            for candidate in candidates:
+                creature = state.agents.get(candidate.creature_id)
+                if creature is None or creature.energy is None:
+                    # Already killed by an earlier predator in this tick.
+                    continue
+                activity_factor = self._activity_factor(creature, life)
+                moved = creature.creature_id in moved_ids
+                energy = creature.energy - (
+                    energy_spec.maintenance * dt_days
+                    + energy_spec.activity
+                    * activity_factor
+                    * dt_days
+                    * (1.0 if moved else life.rest_activity_fraction)
+                )
+                next_feed_at = creature.next_feed_at
+
+                if population.forage_species is not None:
+                    if self._life_link_ok(
+                        state, region, species_key, population.forage_species
+                    ):
+                        field_value = state.forage.get(population.forage_species)
+                        if field_value is not None:
+                            efficiency = self._effective_assimilation(creature, life)
+                            gross_cap = (
+                                life.max_intake_multiplier
+                                * (
+                                    energy_spec.maintenance
+                                    + energy_spec.activity * activity_factor
+                                )
+                                * activity_factor
+                                * dt_days
+                                / max(efficiency, 0.001)
+                            )
+                            deficit = max(0.0, energy_spec.max_reserve - energy)
+                            request = min(gross_cap, deficit / max(efficiency, 0.001))
+                            if request > 0.0:
+                                taken = field_value.consume(request)
+                                energy += taken * efficiency
+                elif population.prey_species is not None:
+                    if (
+                        now >= creature.next_feed_at
+                        and energy
+                        < energy_spec.max_reserve * life.hunger_fraction
+                    ) and self._life_link_ok(
+                        state, region, species_key, population.prey_species
+                    ):
+                        prey = [
+                            item
+                            for item in state.agents.creatures
+                            if (item.species_key or item.kind)
+                            == population.prey_species
+                            and item.creature_id != creature.creature_id
+                            and item.energy != 0.0
+                        ]
+                        if prey:
+                            prey.sort(
+                                key=lambda item: (
+                                    abs(item.x - creature.x)
+                                    + abs(item.y - creature.y),
+                                    item.creature_id,
+                                )
+                            )
+                            victim = prey[0]
+                            body_energy = self._prey_body_energy(
+                                victim, life, self._species_specs
+                            )
+                            state.agents.remove(victim.creature_id)
+                            died += 1
+                            kills += 1
+                            changed += 1
+                            if body_energy > 0.0:
+                                energy = min(
+                                    energy_spec.max_reserve,
+                                    energy
+                                    + body_energy
+                                    * self._effective_assimilation(creature, life),
+                                )
+                            interval_days = (
+                                life.feeding_interval_days
+                                / max(activity_factor, 0.1)
+                            )
+                            next_feed_at = now + interval_days * seconds_per_day
+
+                age = creature.age + dt_days
+                if energy <= 0.0:
+                    state.agents.remove(creature.creature_id)
+                    died += 1
+                    changed += 1
+                else:
+                    updated = replace(
+                        creature,
+                        energy=energy,
+                        age=age,
+                        next_feed_at=next_feed_at,
+                        last_update_at=now,
+                    )
+                    state.agents.update(updated)
+                    changed += 1
+
+        # 2. Reproduction: only two different, mature, energy-qualified parents.
+        for species_key in sorted(self._life):
+            population = self._consumers.get(species_key)
+            life = self._life[species_key]
+            spec = self._species_specs[species_key]
+            reproduction = spec.reproduction
+            energy_spec = spec.energy
+            if reproduction is None or energy_spec is None:
+                continue
+            candidates = sorted(
+                (
+                    creature
+                    for creature in state.agents.creatures
+                    if (creature.species_key or creature.kind) == species_key
+                    and creature.energy is not None
+                    and creature.age >= reproduction.min_age
+                    and creature.energy >= reproduction.energy_threshold
+                    and now >= creature.next_reproduce_at
+                ),
+                key=lambda creature: creature.creature_id,
+            )
+            for pair_index in range(0, len(candidates) - 1, 2):
+                parent_a = state.agents.get(candidates[pair_index].creature_id)
+                parent_b = state.agents.get(candidates[pair_index + 1].creature_id)
+                if (
+                    parent_a is None
+                    or parent_b is None
+                    or parent_a.creature_id == parent_b.creature_id
+                    or parent_a.energy is None
+                    or parent_b.energy is None
+                ):
+                    continue
+                cost = life.reproduction_cost
+                if (
+                    parent_a.energy < reproduction.energy_threshold
+                    or parent_b.energy < reproduction.energy_threshold
+                ):
+                    continue
+                kind = self._consumer_kinds[species_key]
+                variants = CREATURE_VARIANTS.get(kind, 1)
+                for offspring_index in range(reproduction.litter_size):
+                    offspring_id = self._offspring_id(
+                        species_key,
+                        region,
+                        parent_a,
+                        parent_b,
+                        now,
+                        offspring_index,
+                    )
+                    x, y = self._offspring_position(
+                        region, parent_a, offspring_index
+                    )
+                    variant = int(
+                        unit_from_seed(
+                            self._seed_tree.derive(
+                                "ecology-p5/born/variant",
+                                seed_value(offspring_id),
+                            )
+                        )
+                        * variants
+                    )
+                    genes = inherit_genes(
+                        self._seed_tree,
+                        spec,
+                        parent_a.genes,
+                        parent_b.genes,
+                        offspring_id,
+                        combine=life.gene_combine,
+                    )
+                    baby = Creature(
+                        offspring_id,
+                        kind,
+                        x,
+                        y,
+                        variant,
+                        parent_a.facing,
+                        next_move_at=now,
+                        sequence=0,
+                        species_key=species_key,
+                        energy=energy_spec.max_reserve
+                        * life.newborn_energy_fraction,
+                        age=0.0,
+                        genes=genes,
+                        next_reproduce_at=0.0,
+                        next_feed_at=0.0,
+                        last_update_at=now,
+                    )
+                    state.agents.add(baby)
+                    born += 1
+                    changed += 1
+
+                next_reproduce_at = (
+                    now + reproduction.interval * seconds_per_day
+                )
+                for parent in (parent_a, parent_b):
+                    remaining = max(0.0, parent.energy - cost)
+                    updated_parent = replace(
+                        parent,
+                        energy=remaining,
+                        next_reproduce_at=next_reproduce_at,
+                        last_update_at=now,
+                    )
+                    if remaining <= 0.0:
+                        state.agents.remove(parent.creature_id)
+                        died += 1
+                    else:
+                        state.agents.update(updated_parent)
+                    changed += 1
+
+        self._sync_life_populations(state, region)
+        return changed, born, died, kills
 
     # -------------------------------------------------------------- interest / active regions
 
@@ -868,6 +1356,9 @@ class EcologyManager:
         generated = 0
         forage_changed = 0
         regions_advanced = 0
+        creatures_born = 0
+        creatures_died = 0
+        predation_kills = 0
         for key in active:
             state = self._local_states.get(key)
             if state is None:
@@ -886,10 +1377,30 @@ class EcologyManager:
             state.last_update_at = current
             regions_advanced += 1
             if state.agents is not None:
+                before_positions = {
+                    creature.creature_id: (creature.x, creature.y)
+                    for creature in state.agents.creatures
+                    if creature.energy is not None
+                }
                 outcome = state.agents.advance(current, probe)
                 creatures_changed += outcome.changed
                 creatures_moved += outcome.moved
                 generated += outcome.generated
+                moved_ids = set()
+                for creature_id, old_position in before_positions.items():
+                    moved_creature = state.agents.get(creature_id)
+                    if moved_creature is not None and (
+                        moved_creature.x,
+                        moved_creature.y,
+                    ) != old_position:
+                        moved_ids.add(creature_id)
+                life_changed, born, died, kills = self._simulate_life(
+                    state, key, current, days, moved_ids
+                )
+                creatures_changed += life_changed
+                creatures_born += born
+                creatures_died += died
+                predation_kills += kills
         self._last_active_keys = active_set
         return EcologyTickOutcome(
             creatures_changed=creatures_changed,
@@ -899,6 +1410,9 @@ class EcologyManager:
             active_regions=len(active),
             regions_advanced=regions_advanced,
             state_changed=regions_advanced > 0,
+            creatures_born=creatures_born,
+            creatures_died=creatures_died,
+            predation_kills=predation_kills,
         )
 
     # -------------------------------------------------------------- projection
@@ -942,6 +1456,8 @@ class EcologyManager:
     # -------------------------------------------------------------- persistence
 
     def to_payload(self) -> dict[str, Any]:
+        for state in self._local_states.values():
+            self._sync_life_populations(state, state.key)
         return {
             "version": ECOLOGY_VERSION,
             "local": [
@@ -980,6 +1496,62 @@ class EcologyManager:
             if region_state.key in self._macro_states:
                 raise ValueError(f"duplicate macro ecology region {region_state.key!r}")
             self._macro_states[region_state.key] = region_state
+        for state in self._local_states.values():
+            self._sync_life_populations(state, state.key)
+
+    def _load_life_agent(
+        self, item: Any, region: RegionKey, updated_at: float
+    ) -> Creature:
+        """Read a P5 agent or migrate an old P2 agent without resampling."""
+        creature = Creature.from_dict(item)
+        raw_species = item.get("species") if isinstance(item, Mapping) else None
+        if isinstance(raw_species, str) and raw_species:
+            species_key = raw_species
+        else:
+            prefix = creature.creature_id.split(":", 1)[0]
+            if prefix in self._consumers:
+                species_key = prefix
+            elif creature.creature_kind in self._consumers:
+                species_key = creature.creature_kind
+            else:
+                species_key = next(
+                    (
+                        key
+                        for key, kind in self._consumer_kinds.items()
+                        if kind == creature.creature_kind
+                    ),
+                    creature.creature_kind,
+                )
+        if species_key not in self._life:
+            if creature.species_key == species_key:
+                return creature
+            return replace(creature, species_key=species_key)
+        spec = self._species_specs[species_key]
+        has_full_life = (
+            isinstance(item, Mapping)
+            and all(key in item for key in ("species", "energy", "age", "genes"))
+            and raw_species == species_key
+            and creature.energy is not None
+        )
+        if has_full_life:
+            try:
+                genes = validate_gene_values(spec, creature.genes)
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"invalid life genes for {creature.creature_id!r}: {error}"
+                ) from error
+            return replace(creature, genes=genes)
+        fields = self._initial_life_fields(species_key, creature.creature_id, updated_at)
+        return replace(
+            creature,
+            species_key=species_key,
+            energy=fields["energy"],
+            age=fields["age"],
+            genes=fields["genes"],
+            next_reproduce_at=0.0,
+            next_feed_at=0.0,
+            last_update_at=updated_at,
+        )
 
     def _load_region_state(self, entry: Any, scale: str) -> RegionState:
         if not isinstance(entry, Mapping):
@@ -1034,8 +1606,12 @@ class EcologyManager:
             raw_agents = entry.get("agents", [])
             if not isinstance(raw_agents, list):
                 raise ValueError(f"ecology region {key!r} agents must be a list")
-            agents = CreatureAgentPool.from_list(
-                self._seed_tree, self._movement, raw_agents
+            creatures = [
+                self._load_life_agent(item, key, updated_at)
+                for item in raw_agents
+            ]
+            agents = CreatureAgentPool(
+                self._seed_tree, self._movement, creatures
             )
         home_local: dict[str, RegionKey] = {}
         raw_home = entry.get("homeLocal", {})

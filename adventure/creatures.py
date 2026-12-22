@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any
 
 from .seeds import seed_value
@@ -149,6 +150,31 @@ def _normalize_next_move_at(value: Any) -> float:
     return number
 
 
+def _normalize_nonnegative_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise ValueError(f"{label} must be finite and non-negative")
+    return number
+
+
+def _normalize_genes(value: Any) -> Mapping[str, float]:
+    if not isinstance(value, Mapping):
+        raise TypeError("creature.genes must be a mapping")
+    genes: dict[str, float] = {}
+    for key, raw in value.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("creature gene keys must be non-empty strings")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"creature gene {key!r} must be a number")
+        number = float(raw)
+        if not math.isfinite(number):
+            raise ValueError(f"creature gene {key!r} must be finite")
+        genes[key] = number
+    return MappingProxyType(genes)
+
+
 @dataclass(frozen=True, slots=True)
 class Creature:
     """One wandering creature (individual projected into snapshots)."""
@@ -161,6 +187,15 @@ class Creature:
     facing: str = "south"
     next_move_at: float = 0.0
     sequence: int = 0
+    # P5 individual life-history state.  ``energy is None`` keeps a P2/P7
+    # movement proxy (currently birds); rabbit/fox life agents always carry it.
+    species_key: str | None = None
+    energy: float | None = None
+    age: float = 0.0
+    genes: Mapping[str, float] = field(default_factory=dict)
+    next_reproduce_at: float = 0.0
+    next_feed_at: float = 0.0
+    last_update_at: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -184,14 +219,39 @@ class Creature:
         sequence = require_int(self.sequence, "creature.sequence")
         if sequence < 0:
             raise ValueError("creature.sequence must not be negative")
+        species_key = self.species_key
+        if species_key is None:
+            species_key = self.creature_kind
+        if not isinstance(species_key, str) or not species_key:
+            raise ValueError("creature.species must be a non-empty string")
+        if self.energy is not None:
+            energy = _normalize_nonnegative_number(self.energy, "creature.energy")
+        else:
+            energy = None
+        age = _normalize_nonnegative_number(self.age, "creature.age")
+        genes = _normalize_genes(self.genes)
+        next_reproduce_at = _normalize_next_move_at(self.next_reproduce_at)
+        next_feed_at = _normalize_next_move_at(self.next_feed_at)
+        last_update_at = _normalize_next_move_at(self.last_update_at)
         object.__setattr__(self, "sequence", sequence)
+        object.__setattr__(self, "species_key", species_key)
+        object.__setattr__(self, "energy", energy)
+        object.__setattr__(self, "age", age)
+        object.__setattr__(self, "genes", genes)
+        object.__setattr__(self, "next_reproduce_at", next_reproduce_at)
+        object.__setattr__(self, "next_feed_at", next_feed_at)
+        object.__setattr__(self, "last_update_at", last_update_at)
 
     @property
     def kind(self) -> str:
         return self.creature_kind
 
+    @property
+    def species(self) -> str:
+        return self.species_key or self.creature_kind
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.creature_id,
             "kind": self.creature_kind,
             "x": self.x,
@@ -201,6 +261,21 @@ class Creature:
             "nextMoveAt": self.next_move_at,
             "sequence": self.sequence,
         }
+        if self.energy is not None:
+            payload.update(
+                {
+                    "species": self.species_key,
+                    "energy": self.energy,
+                    "age": self.age,
+                    "genes": {
+                        key: self.genes[key] for key in sorted(self.genes)
+                    },
+                    "nextReproduceAt": self.next_reproduce_at,
+                    "nextFeedAt": self.next_feed_at,
+                    "lastUpdateAt": self.last_update_at,
+                }
+            )
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Any) -> "Creature":
@@ -209,6 +284,8 @@ class Creature:
         kind = payload.get("kind")
         if kind not in CREATURE_KINDS:
             raise ValueError(f"unknown creature kind {kind!r}")
+        raw_species = payload.get("species")
+        raw_genes = payload.get("genes", {})
         return cls(
             creature_id=payload.get("id"),
             creature_kind=kind,
@@ -218,6 +295,13 @@ class Creature:
             facing=payload.get("facing", "south"),
             next_move_at=payload.get("nextMoveAt", 0.0),
             sequence=payload.get("sequence", 0),
+            species_key=raw_species,
+            energy=payload.get("energy"),
+            age=payload.get("age", 0.0),
+            genes=raw_genes,
+            next_reproduce_at=payload.get("nextReproduceAt", 0.0),
+            next_feed_at=payload.get("nextFeedAt", 0.0),
+            last_update_at=payload.get("lastUpdateAt", 0.0),
         )
 
 
@@ -290,6 +374,20 @@ class CreatureAgentPool:
 
     def remove(self, creature_id: str) -> Creature | None:
         return self._creatures.pop(creature_id, None)
+
+    def update(self, creature: Creature) -> None:
+        """Replace an existing individual (stable id) in place."""
+        if not isinstance(creature, Creature):
+            raise TypeError("creature must be a Creature")
+        if creature.creature_id not in self._creatures:
+            raise ValueError(
+                f"unknown creature id {creature.creature_id!r}"
+            )
+        if creature.creature_kind not in self._movement:
+            raise ValueError(
+                f"creature kind {creature.creature_kind!r} has no movement traits"
+            )
+        self._creatures[creature.creature_id] = creature
 
     # -------------------------------------------------------------- movement
 

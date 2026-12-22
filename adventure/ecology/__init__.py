@@ -60,6 +60,13 @@ from .interest import (
     InterestRecord,
     InterestTracker,
 )
+from .lifecycle import (
+    default_gene_combination,
+    gene_value,
+    inherit_genes,
+    initial_gene_values,
+    validate_gene_values,
+)
 from .manager import (
     ECOLOGY_VERSION,
     SUPPORTED_ECOLOGY_VERSIONS,
@@ -69,7 +76,7 @@ from .manager import (
     RegionState,
 )
 from .resources import LandEstimate, RegionLandEstimator
-from .traits import ForageTraits, PopulationTraits
+from .traits import ForageTraits, LifeHistoryTraits, PopulationTraits
 
 __all__ = [
     "DEFAULT_BEHAVIOR_MODULES",
@@ -100,7 +107,13 @@ __all__ = [
     "InterestRecord",
     "InterestTracker",
     "LandEstimate",
+    "LifeHistoryTraits",
     "PopulationTraits",
+    "default_gene_combination",
+    "gene_value",
+    "inherit_genes",
+    "initial_gene_values",
+    "validate_gene_values",
     "RegionLandEstimator",
     "RegionState",
     "default_ecology_registry",
