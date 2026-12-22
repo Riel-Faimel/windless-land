@@ -138,7 +138,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 - `AdventureHttpService` 实现共享服务：世界/控制器 claim、host 读取、controller 命令和 token 刷新。`bindAdventureService(service, {worldId, actorId})` 把服务收窄到一个角色。
 - 绑定文件 v3 是 `{version, bindings: { agentId: { worldId, actorId } }}`，支持多个 AI 智能体。读取时要求 version 3 和 map 结构；其他结构按无效文件处理。
-- 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库 **v3** 以 `worldId/actorId` 为键保存（v2 读取时自动迁移：补 `attentionRules=[]`、`retentionMaxEvents=500`，只把未修改的旧默认 `terrain_changed` L2 降为 L1；下一次写入为 v3；外部解析脚本需接受 v3）。每个绑定的 JSONL 事件日志与 `.meta.json` 存在插件数据目录，不写入游戏存档。
+- 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库当前为 **v4**，以 `worldId/actorId` 为键保存。读取 v2/v3 时自动迁移（v3 补 `actor_said` 并在已有 `attentionRules` 末尾追加默认人类对话规则；v2 另补 `retentionMaxEvents=500`，只把未修改的旧默认 `terrain_changed` L2 降为 L1），下一次写入为 v4；外部解析脚本需接受 v4。每个绑定的 JSONL 事件日志与 `.meta.json` 存在插件数据目录，不写入游戏存档。
 - 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的是八个 `adventure_*` 工具；除了 `adventure_interact`（采集）和 `adventure_inventory`（查看/移动物品，槽位从 1 开始），还有 `adventure_events`（持久化日志查询/单条覆写）。
 - 每智能体的系统提示词会显示当前绑定、完整注意力/事件策略，并提醒所有语义事件先入日志、低等级走脚本/记录、高等级通知、L4 是 `[special]`，用定时器/调度或主动 `adventure_events` 查询稍后复查，不要把所有事件调高或依赖逐次地形唤醒；未绑定的智能体不会收到提示词或自动事件。
 - 绑定文件、策略库、事件日志、watcher 和 controller token 都不写入游戏存档；host token 和 controller token 只在本地。
