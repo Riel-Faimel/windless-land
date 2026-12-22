@@ -105,10 +105,7 @@ function actorKind(actor) {
   return typeof actor?.kind === 'string' ? actor.kind : 'actor'
 }
 
-/**
- * One-glyph-per-cell map legend. The original terrain/actor meanings are kept
- * as a prefix so older prompts and readers keep working.
- */
+/** One-glyph-per-cell map legend. */
 export const MAP_LEGEND = 'A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, R=rock, S=stump, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature'
 
 /** Higher-ranked objects win a shared map cell; every object is still detailed. */
@@ -226,16 +223,15 @@ function classifyCreature(creature) {
 }
 
 /**
- * Normalize state.entities/state.creatures into typed visible objects.
- * Returns null when an old server omitted both arrays; malformed individual
- * entries are ignored, while unknown kinds are kept and marked as unknown.
+ * Normalize the current v4 API state.entities/state.creatures arrays into typed
+ * visible objects. Malformed individual entries are ignored, while unknown
+ * kinds are kept and marked as unknown.
  */
 function collectVisibleObjects(state, self) {
-  const hasEntities = Array.isArray(state?.entities)
-  const hasCreatures = Array.isArray(state?.creatures)
-  if (!hasEntities && !hasCreatures) return null
-  if (!self || !Number.isInteger(self.x) || !Number.isInteger(self.y)) return null
+  const entities = Array.isArray(state?.entities) ? state.entities : []
+  const creatures = Array.isArray(state?.creatures) ? state.creatures : []
   const objects = []
+  if (!self || !Number.isInteger(self.x) || !Number.isInteger(self.y)) return objects
   const add = (raw, family) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
     if (!Number.isInteger(raw.x) || !Number.isInteger(raw.y)) return
@@ -259,8 +255,8 @@ function collectVisibleObjects(state, self) {
       regrowAt,
     })
   }
-  for (const raw of hasEntities ? state.entities : []) add(raw, 'entity')
-  for (const raw of hasCreatures ? state.creatures : []) add(raw, 'creature')
+  for (const raw of entities) add(raw, 'entity')
+  for (const raw of creatures) add(raw, 'creature')
   return objects
 }
 
@@ -310,7 +306,6 @@ function formatKindCounts(groups, limit) {
  */
 export function describeVisibleObjects(state, self) {
   const objects = collectVisibleObjects(state, self)
-  if (objects === null) return null
   if (objects.length === 0) return ['Visible entities & creatures: none visible.']
   objects.sort(compareVisibleObjects)
   const groups = groupVisibleObjects(objects)
@@ -454,8 +449,7 @@ export function formatState(state) {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     lines.push(...describeOthers(state))
     lines.push(...describeRecentChat(state.chat))
-    const visibleLines = describeVisibleObjects(state, self)
-    if (visibleLines !== null) lines.push(...visibleLines)
+    lines.push(...describeVisibleObjects(state, self))
   }
 
   const view = state.view

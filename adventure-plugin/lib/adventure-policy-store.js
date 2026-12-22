@@ -4,8 +4,6 @@ import { dirname } from 'node:path'
 import { normalizePolicy } from './adventure-policy.js'
 
 export const POLICY_LIBRARY_VERSION = 4
-// Version 2 and 3 libraries are migrated in memory by normalizePolicy() when read.
-const SUPPORTED_LIBRARY_VERSIONS = new Set([2, 3, POLICY_LIBRARY_VERSION])
 
 function writeAtomically(file, content) {
   mkdirSync(dirname(file), { recursive: true })
@@ -52,7 +50,7 @@ export function readPolicyLibrary(file) {
   } catch (error) {
     throw new Error(`Adventure event policy is not valid JSON: ${file}`)
   }
-  if (!data || !SUPPORTED_LIBRARY_VERSIONS.has(data.version)
+  if (!data || data.version !== POLICY_LIBRARY_VERSION
     || !data.policies || typeof data.policies !== 'object' || Array.isArray(data.policies)) {
     throw new Error(`Adventure event policy is invalid or unsupported: ${file}`)
   }
@@ -61,7 +59,8 @@ export function readPolicyLibrary(file) {
     try {
       policies[key] = normalizePolicy(policy)
     } catch (error) {
-      // A bad entry should not prevent other agents from loading their policy.
+      // Invalid/stale entries are discarded instead of migrated; other agents
+      // can still load valid current-version entries.
       continue
     }
   }

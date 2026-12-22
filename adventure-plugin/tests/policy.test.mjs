@@ -47,9 +47,9 @@ test('default v4 policy keeps routine events low, includes actor_said and the bu
 })
 
 test('policy validation rejects invalid levels, actions, events and versions', () => {
-  assert.throws(() => normalizePolicy({ wakeAt: 4 }), /wakeAt must be between 0 and 3/)
-  assert.throws(() => normalizePolicy({ events: { actor_moved: { level: -1 } } }), /actor_moved.level/)
-  assert.throws(() => normalizePolicy({ events: { nope: { level: 1 } } }), /unknown event type/)
+  assert.throws(() => normalizePolicy({ version: 4, wakeAt: 4 }), /wakeAt must be between 0 and 3/)
+  assert.throws(() => normalizePolicy({ version: 4, events: { actor_moved: { level: -1 } } }), /actor_moved.level/)
+  assert.throws(() => normalizePolicy({ version: 4, events: { nope: { level: 1 } } }), /unknown event type/)
   assert.throws(() => normalizePolicy({ version: 1 }), /unsupported event policy version/)
   assert.throws(() => normalizeAction({ type: 'dance' }), /unsupported action/)
   assert.throws(() => normalizeAction({ type: 'say', text: ' ' }), /must not be empty/)
@@ -149,50 +149,16 @@ test('policy descriptions expose levels and handlers for prompts and tools', () 
   assert.match(summarizePolicy(policy), /actor_entered L2 say "hi"/)
 })
 
-test('v2 policies migrate attention fields and only lower the untouched terrain default', () => {
-  const v2Default = {
-    version: 2,
-    wakeAt: 2,
-    events: {
-      actor_entered: { level: 2, action: null, cooldownMs: 0 },
-      actor_left: { level: 3, action: null, cooldownMs: 0 },
-      actor_moved: { level: 1, action: null, cooldownMs: 0 },
-      terrain_changed: { level: 2, action: null, cooldownMs: 0 },
-    },
+test('old policy versions and policies without a version are rejected, not migrated', () => {
+  for (const version of [1, 2, 3, 5, '4']) {
+    assert.throws(
+      () => normalizePolicy({ ...defaultPolicy(), version }),
+      /unsupported event policy version/,
+    )
   }
-  const migrated = normalizePolicy(v2Default)
-  assert.equal(migrated.version, 4)
-  assert.equal(migrated.attentionRules.length, 1)
-  assert.equal(migrated.attentionRules[0].id, 'default-human-dialogue')
-  assert.equal(migrated.attentionRules[0].level, 2)
-  assert.equal(migrated.retentionMaxEvents, 500)
-  assert.equal(migrated.events.terrain_changed.level, 1)
-  assert.equal(migrated.events.actor_entered.level, 2)
-  assert.equal(migrated.events.actor_left.level, 3)
-  assert.equal(migrated.events.actor_said.level, 1)
-
-  // Missing terrain rule means the old default too, so it lowers to L1.
-  assert.equal(normalizePolicy({ version: 2, wakeAt: 2 }).events.terrain_changed.level, 1)
-  // An explicit v3 L2 terrain rule is preserved.
-  assert.equal(
-    normalizePolicy({ version: 3, events: { terrain_changed: { level: 2 } } }).events.terrain_changed.level,
-    2,
-  )
-  // Any customized v2 terrain rule keeps its own level.
-  for (const customized of [
-    { level: 2, action: 'notify', cooldownMs: 0 },
-    { level: 3, action: null, cooldownMs: 0 },
-    { level: 2, action: { type: 'say', text: 'flowers' }, cooldownMs: 0 },
-    { level: 2, action: null, cooldownMs: 1000 },
-  ]) {
-    const policy = normalizePolicy({
-      ...v2Default,
-      events: { ...v2Default.events, terrain_changed: customized },
-    })
-    assert.equal(policy.events.terrain_changed.level, customized.level)
-    assert.deepEqual(policy.events.terrain_changed.action, customized.action)
-    assert.equal(policy.events.terrain_changed.cooldownMs, customized.cooldownMs)
-  }
+  const missingVersion = defaultPolicy()
+  delete missingVersion.version
+  assert.throws(() => normalizePolicy(missingVersion), /unsupported event policy version/)
 })
 
 test('attentionRules are validated strictly and replace the whole list', () => {
@@ -437,43 +403,7 @@ test('default actor_said notifies for human speakers and only logs other AI spea
   assert.match(summarizePolicy(policy), /attentionRules=1; retentionMaxEvents=500/)
 })
 
-test('v3 policies migrate to v4 with the human dialogue rule appended after custom rules', () => {
-  const v3Policy = {
-    version: 3,
-    wakeAt: 2,
-    events: {
-      actor_entered: { level: 2, action: null, cooldownMs: 0 },
-      actor_left: { level: 3, action: null, cooldownMs: 0 },
-      actor_moved: { level: 1, action: null, cooldownMs: 0 },
-      terrain_changed: { level: 2, action: null, cooldownMs: 0 },
-    },
-    attentionRules: [
-      { id: 'custom-rule', when: { types: ['actor_entered'] }, level: 1 },
-      { id: 'mute-dialogue', when: { types: ['actor_said'] }, level: 0 },
-      {
-        id: 'harvest-custom',
-        when: { types: ['terrain_changed'], terrainChange: 'appearance' },
-        level: 1,
-        script: ['interact'],
-      },
-    ],
-    retentionMaxEvents: 321,
-  }
-  const migrated = normalizePolicy(v3Policy)
-  assert.equal(migrated.version, 4)
-  // v3 is not the old v2 terrain default, so its explicit L2 terrain rule stays.
-  assert.equal(migrated.events.terrain_changed.level, 2)
-  assert.equal(migrated.events.actor_said.level, 1)
-  assert.equal(migrated.retentionMaxEvents, 321)
-  assert.deepEqual(migrated.attentionRules.map((rule) => rule.id), [
-    'custom-rule', 'mute-dialogue', 'harvest-custom', 'default-human-dialogue',
-  ])
-  assert.equal(migrated.attentionRules[3].level, 2)
-  assert.deepEqual(migrated.attentionRules[3].when, {
-    types: ['actor_said'],
-    actorKinds: ['human'],
-  })
-
+test('current v4 attention rules keep custom priority, reset defaults and the 33-rule limit', () => {
   const humanSaid = {
     type: 'actor_said',
     messageId: 1,
@@ -481,36 +411,50 @@ test('v3 policies migrate to v4 with the human dialogue rule appended after cust
     actor: { actorId: 'human-1', kind: 'human', name: 'Human' },
     text: 'hello',
   }
-  // Existing custom rule comes first and still wins over the appended default.
-  let planned = planEventHandling(migrated, [humanSaid])
+  const customRule = {
+    id: 'mute-dialogue',
+    when: { types: ['actor_said'], actorKinds: ['human'] },
+    level: 0,
+  }
+  const withCustom = normalizePolicy({
+    ...defaultPolicy(),
+    attentionRules: [customRule, defaultPolicy().attentionRules[0]],
+  })
+  assert.deepEqual(withCustom.attentionRules.map((rule) => rule.id), [
+    'mute-dialogue', 'default-human-dialogue',
+  ])
+  let planned = planEventHandling(withCustom, [humanSaid])
   assert.equal(planned[0].ruleId, 'mute-dialogue')
   assert.equal(planned[0].level, 0)
   assert.equal(planned[0].mode, 'ignore')
 
-  // Without a custom dialogue rule, the appended default notifies for humans.
-  const plainV3 = {
-    ...v3Policy,
-    attentionRules: [{ id: 'harvest-custom', when: { types: ['terrain_changed'] }, level: 1 }],
-  }
-  const plainMigrated = normalizePolicy(plainV3)
-  assert.equal(plainMigrated.attentionRules.at(-1).id, 'default-human-dialogue')
-  planned = planEventHandling(plainMigrated, [humanSaid])
+  // Without a custom dialogue rule, the current built-in default notifies for humans.
+  planned = planEventHandling(defaultPolicy(), [humanSaid])
   assert.equal(planned[0].ruleId, 'default-human-dialogue')
   assert.equal(planned[0].mode, 'notify')
 
-  // An old policy with the previous maximum of 32 custom rules still receives
-  // the built-in rule without dropping any custom rule.
-  const maxedV3 = {
-    ...plainV3,
-    attentionRules: Array.from({ length: 32 }, (_, index) => ({
-      id: `r-${index}`,
-      when: { types: ['actor_entered'] },
+  // Replacing attentionRules replaces the built-in rule; reset restores it.
+  const replaced = applyPolicyPatch(defaultPolicy(), {
+    attentionRules: [{
+      id: 'only-custom',
+      when: { types: ['actor_said'], actorKinds: ['human'] },
       level: 1,
-    })),
-  }
-  const maxedMigrated = normalizePolicy(maxedV3)
-  assert.equal(maxedMigrated.attentionRules.length, 33)
-  assert.equal(maxedMigrated.attentionRules[0].id, 'r-0')
-  assert.equal(maxedMigrated.attentionRules[32].id, 'default-human-dialogue')
-  assert.equal(planEventHandling(maxedMigrated, [humanSaid])[0].ruleId, 'default-human-dialogue')
+    }],
+  })
+  assert.deepEqual(replaced.attentionRules.map((rule) => rule.id), ['only-custom'])
+  assert.equal(planEventHandling(replaced, [humanSaid])[0].ruleId, 'only-custom')
+  assert.equal(applyPolicyPatch(replaced, { reset: true }).attentionRules[0].id, 'default-human-dialogue')
+
+  const rules33 = Array.from({ length: 33 }, (_, index) => ({
+    id: `r-${index}`,
+    when: { types: ['actor_entered'] },
+    level: 1,
+  }))
+  assert.equal(applyPolicyPatch(defaultPolicy(), { attentionRules: rules33 }).attentionRules.length, 33)
+  assert.throws(
+    () => applyPolicyPatch(defaultPolicy(), {
+      attentionRules: [...rules33, { when: { types: ['actor_entered'] }, level: 1 }],
+    }),
+    /at most 33 rules/,
+  )
 })
