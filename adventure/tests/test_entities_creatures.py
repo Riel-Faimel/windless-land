@@ -167,8 +167,15 @@ class _TempDirTestCase(unittest.TestCase):
 
 class EntityGenerationTests(_TempDirTestCase):
     def test_same_seed_generates_the_same_entities_and_creatures(self) -> None:
-        first = _natural_world("performance", Path(self.temp.name) / "first.json")
-        second = _natural_world("performance", Path(self.temp.name) / "second.json")
+        # P8 persists interest lastAt; use one fixed clock on both worlds.
+        first = _natural_world(
+            "performance", Path(self.temp.name) / "first.json",
+            ecology_clock=lambda: 1000.0,
+        )
+        second = _natural_world(
+            "performance", Path(self.temp.name) / "second.json",
+            ecology_clock=lambda: 1000.0,
+        )
         first_view = first.view_snapshot(first.actors[0].actor_id, 31, 17)
         second_view = second.view_snapshot(second.actors[0].actor_id, 31, 17)
         self.assertEqual(first_view["entities"], second_view["entities"])
@@ -555,7 +562,7 @@ class PersistenceTests(_TempDirTestCase):
         self.assertNotIn("creatures", payload)
         self.assertIn("actors", payload)
         self.assertIn("chunks", payload)
-        self.assertEqual(payload["ecology"]["version"], 4)
+        self.assertEqual(payload["ecology"]["version"], 5)
         self.assertEqual(payload["entities"]["populatedChunks"], ["0,0"])
 
         loaded = World.load(self.save_path)
@@ -590,7 +597,7 @@ class PersistenceTests(_TempDirTestCase):
         )
         legacy_path.write_text(json.dumps(payload), encoding="utf-8")
 
-        legacy = World.load(legacy_path)
+        legacy = World.load(legacy_path, ecology_clock=lambda: 1000.0)
         self.assertEqual(legacy.entities, ())
         self.assertEqual(legacy.creatures, ())
         self.assertEqual(legacy.ecology.local_states(), ())
@@ -599,7 +606,10 @@ class PersistenceTests(_TempDirTestCase):
         self.assertTrue(legacy.creatures)
         self.assertNotIn("rabbit:old-save", {c.creature_id for c in legacy.creatures})
 
-        fresh = _natural_world("performance", Path(self.temp.name) / "fresh.json")
+        fresh = _natural_world(
+            "performance", Path(self.temp.name) / "fresh.json",
+            ecology_clock=lambda: 1000.0,
+        )
         fresh_view = fresh.view_snapshot(fresh.actors[0].actor_id, 31, 17)
         self.assertEqual(legacy_view["entities"], fresh_view["entities"])
         self.assertEqual(

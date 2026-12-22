@@ -456,7 +456,7 @@ class P2PersistenceTests(_P2TestCase):
         ):
             self.assertIn(key, payload)
         self.assertNotIn("creatures", payload)
-        self.assertEqual(payload["ecology"]["version"], 4)
+        self.assertEqual(payload["ecology"]["version"], 5)
         self.assertTrue(payload["ecology"]["local"])
 
         loaded = World.load(self.save_path)
