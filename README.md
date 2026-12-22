@@ -39,6 +39,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 
 测试使用 `QT_QPA_PLATFORM=offscreen`，并通过真实的 `RemoteWorld → HTTP → World` 路径运行 UI 测试。冻结版本的打包数据和进程行为都有独立的启动流程与 API 冒烟验证。
 
+开发时优先只跑相关模块。`scripts/run_adventure_tests.py` 为每个测试模块启动独立子进程并行运行（默认 `min(8, CPU)` 个 worker，`QT_QPA_PLATFORM=offscreen`、UTF-8），逐模块汇总耗时；失败时把完整输出写到 `.cache/test-runner/<run-id>/<module>.log`。任一模块失败或超时会返回非零退出码。
+
+```powershell
+python scripts/run_adventure_tests.py adventure.tests.test_api adventure.tests.test_chat
+python scripts/run_adventure_tests.py --pattern "*ecology*"
+python scripts/run_adventure_tests.py --serial --timeout 900
+.\scripts\test-adventure.ps1 -Modules adventure.tests.test_api,adventure.tests.test_chat
+.\scripts\test-adventure.ps1 -Pattern "*chat*"
+.\scripts\test-adventure.ps1 -Serial
+```
+
 ## 目录
 
 ```text
