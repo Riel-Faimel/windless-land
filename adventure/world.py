@@ -201,6 +201,10 @@ class World:
             chunks=chunks,
             generator=self._generator,
         )
+        # P9 hot-path cache: elevation-only land proxy for cells whose chunk is
+        # still absent.  Existing chunks always take the exact terrain path;
+        # a later view/entity chunk generation therefore bypasses stale data.
+        self._creature_land_cache: dict[tuple[int, int], bool] = {}
         if actors is None:
             spawn = self._chunk_manager.find_initial_walkable()
             if spawn is None:
@@ -753,11 +757,20 @@ class World:
                     if self._entity_manager.blocking_at(x, y) is not None:
                         walkable = False
                 return walkable, False
+            key = (x, y)
+            cached = self._creature_land_cache.get(key)
+            if cached is not None:
+                return cached, False
             try:
                 elevation = self._chunk_manager.field_model.elevation.elevation(x, y)
             except Exception:  # noqa: BLE001 - fall back to blocked if proxy fails
                 return False, False
-            return float(elevation) > 0.0, False
+            walkable = float(elevation) > 0.0
+            if len(self._creature_land_cache) >= 16384:
+                # Cache only affects speed, never world state; bounded reset.
+                self._creature_land_cache.clear()
+            self._creature_land_cache[key] = walkable
+            return walkable, False
 
     def tile_code(self, x: int, y: int) -> int:
         with self._lock:

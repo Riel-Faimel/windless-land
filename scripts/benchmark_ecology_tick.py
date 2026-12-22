@@ -5,6 +5,14 @@ The scenario builds a deterministic local-region pool from a world seed,
 selects 16 agent-rich active local regions plus 48 inactive regions, and times
 real ``World.tick(now)`` calls.  State creation is setup, not a tick, and the
 first timed tick is reported separately as the cold tick.
+
+``--target-agents`` targets the stored agent count (the P9 default checks
+362 stored / 99 active in block mode).  Natural initial P2 density cannot put
+~360 active agents in 16 locals (per-local initial targets are bounded), so
+``--stress-active-agents 360`` is a separate synthetic over-density stress:
+it clones existing rabbit individuals (new stable IDs, setup only) until the
+16 active locals hold that many active agents.  It does not alter tick logic
+or pass criteria and is reported with ``stress_added_agents``.
 """
 
 from __future__ import annotations
@@ -15,6 +23,7 @@ import statistics
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +82,7 @@ def run(
     budget_ms: float = DEFAULT_BUDGET_MS,
     active_mode: str = DEFAULT_ACTIVE_MODE,
     target_agents: int = DEFAULT_TARGET_AGENTS,
+    stress_active_agents: int = 0,
 ) -> dict[str, object]:
     if grid * grid < active + inactive:
         raise ValueError("grid must contain active + inactive local regions")
@@ -139,6 +149,55 @@ def run(
         if len(inactive_cells) != inactive:
             raise ValueError("not enough regions for the requested inactive count")
 
+        # Optional synthetic load stress: natural P2 founders per local are
+        # bounded, so ~360 active agents need an over-density setup.  Clone
+        # real rabbit records with unique ids (no tick logic changes).
+        stress_added = 0
+        if stress_active_agents > 0:
+            active_states = [
+                (item[3], world.ecology.region_state(item[3], now=base_time))
+                for item in active_cells
+            ]
+            current = sum(_agent_count(state) for _key, state in active_states)
+            needed = max(0, stress_active_agents - current)
+            cursor = 0
+            per_region = 0
+            while needed > 0 and active_states:
+                region, state = active_states[cursor % len(active_states)]
+                cursor += 1
+                if cursor > len(active_states) * 2:
+                    per_region += 1
+                    if per_region > 200:
+                        break
+                if state.agents is None:
+                    continue
+                template = next(
+                    (
+                        creature
+                        for creature in state.agents.creatures
+                        if creature.kind == "rabbit" and creature.energy is not None
+                    ),
+                    None,
+                )
+                if template is None:
+                    continue
+                new_id = f"rabbit:stress:{region.x}:{region.y}:{needed}"
+                state.agents.add(
+                    replace(
+                        template,
+                        creature_id=new_id,
+                        x=template.x,
+                        y=template.y,
+                        age=0.0,
+                        next_move_at=base_time,
+                        next_reproduce_at=base_time + 10**9,
+                        sequence=0,
+                    )
+                )
+                world.ecology._sync_life_populations(state, region)
+                stress_added += 1
+                needed -= 1
+
         for _gx, _gy, _count, region in active_cells:
             origin_x, origin_y = region.origin
             world.register_interest_rect(
@@ -149,6 +208,10 @@ def run(
                 now=base_time,
             )
         setup_seconds = time.perf_counter() - setup_started
+        active_agent_count = sum(
+            _agent_count(world.ecology.region_state(item[3], now=base_time))
+            for item in active_cells
+        )
 
         tick_times: list[float] = []
         for index in range(ticks):
@@ -157,6 +220,10 @@ def run(
             world.tick(now)
             tick_times.append((time.perf_counter() - started) * 1000.0)
         active_now = len(world.ecology.active_local_regions(now=base_time + dt * ticks))
+        active_agent_end = sum(
+            _agent_count(world.ecology.region_state(item[3], now=base_time + dt * ticks))
+            for item in active_cells
+        )
 
     all_stats = _stats(tick_times)
     warm_stats = _stats(tick_times[1:])
@@ -167,10 +234,13 @@ def run(
         "target_agents": target_agents,
         "active_regions": active,
         "inactive_regions": inactive,
-        "active_agents": sum(item[2] for item in active_cells),
+        "active_agents": active_agent_count,
         "inactive_agents": sum(item[2] for item in inactive_cells),
-        "stored_agents": sum(item[2] for item in active_cells)
+        "stored_agents": active_agent_count
         + sum(item[2] for item in inactive_cells),
+        "stress_active_agents": stress_active_agents,
+        "stress_added_agents": stress_added,
+        "active_agents_end": active_agent_end,
         "grid_agents": sum(item[2] for item in cells),
         "setup_seconds": setup_seconds,
         "ticks": ticks,
@@ -201,6 +271,12 @@ def main() -> int:
         default=DEFAULT_ACTIVE_MODE,
     )
     parser.add_argument("--target-agents", type=int, default=DEFAULT_TARGET_AGENTS)
+    parser.add_argument(
+        "--stress-active-agents",
+        type=int,
+        default=0,
+        help="synthetic over-density: clone rabbits until 16 active locals hold this many active agents",
+    )
     args = parser.parse_args()
     result = run(
         seed=args.seed,
@@ -212,6 +288,7 @@ def main() -> int:
         budget_ms=args.budget_ms,
         active_mode=args.active_mode,
         target_agents=args.target_agents,
+        stress_active_agents=args.stress_active_agents,
     )
     print(
         f"scenario: seed={result['seed']} grid={result['grid']}x{result['grid']} "
@@ -219,7 +296,9 @@ def main() -> int:
         f"active_regions={result['active_regions']} inactive_regions={result['inactive_regions']} "
         f"stored_agents={result['stored_agents']} "
         f"(active={result['active_agents']}, inactive={result['inactive_agents']}, "
-        f"grid_total={result['grid_agents']})"
+        f"grid_total={result['grid_agents']}, "
+        f"stress_added={result['stress_added_agents']}, "
+        f"active_agents_end={result['active_agents_end']})"
     )
     print(
         f"setup: {result['setup_seconds']:.3f}s, ticks={result['ticks']} "
