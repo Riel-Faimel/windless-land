@@ -57,6 +57,7 @@ def main() -> int:
 
     environment = os.environ.copy()
     environment["YAM_ADVENTURE_STDIO_LOG"] = str(server_log)
+    environment["YAM_NATIVE_DIAGNOSTICS"] = "1"
     process = subprocess.Popen(
         [str(exe), "server", "--save", str(save), "--session-file", str(session_file)],
         cwd=str(ROOT),
@@ -115,6 +116,20 @@ def main() -> int:
         print(f"server_exited=True exit={exit_code}", flush=True)
         if exit_code != 0:
             return 1
+        log_text = server_log.read_text(encoding="utf-8", errors="replace")
+        native_line = next(
+            (
+                line
+                for line in log_text.splitlines()
+                if line.startswith("native acceleration:")
+            ),
+            "",
+        )
+        print(f"frozen native diagnostic: {native_line}", flush=True)
+        assert "mode=native" in native_line and "available=True" in native_line, (
+            "frozen server did not report a loaded native extension: "
+            + repr(native_line)
+        )
         return 0
     except subprocess.TimeoutExpired:
         print("server did not exit after shutdown", file=sys.stderr)

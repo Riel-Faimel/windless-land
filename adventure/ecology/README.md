@@ -1,6 +1,6 @@
 # 草地生态框架设计（P0）
 
-> **状态：P0 设计文档（已批准方向），已按实现进展同步。** P0–P8 已完成并合入（P8 含非活跃 local lazy 粗推进、macro 狐同 macro 内迁移、兴趣持久化、debug summary 与 F3 debug UI；`ecology.version=5`）。P9 验收记录见 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)：Python 477 tests（36 modules，优化前）与插件 120 tests 功能通过；性能优化后默认 block 与 densest 场景全部 tick ≤50ms，360-active 合成 stress 的 warm 通过但 cold 仍 >50ms，并发/最坏情况为残余风险。onefile frozen 冒烟失败后已改用 onedir 并通过 server API 冒烟；**不标为无条件 P9 PASS**。P7 鸟为独立 `seeds_insects` 觅食 guild 的真实能量个体（小群 boids、飞行/停栖/取食状态机、两亲本繁殖与能量代谢）。
+> **状态：P0 设计文档（已批准方向），已按实现进展同步。** P0–P8 已完成并合入（P8 含非活跃 local lazy 粗推进、macro 狐同 macro 内迁移、兴趣持久化、debug summary 与 F3 debug UI；`ecology.version=5`）。P9 验收记录见 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)：Python 477 tests（36 modules，优化前）与插件 120 tests 功能通过；性能优化后默认 block 与 densest 场景全部 tick ≤50ms，360-active 合成 stress 的 warm 通过但 cold 仍 >50ms，并发/最坏情况为残余风险。onefile frozen 冒烟失败后已改用 onedir 并通过 server API 冒烟；**不标为无条件 P9 PASS**。P7 鸟为独立 `seeds_insects` 觅食 guild 的真实能量个体（小群 boids、飞行/停栖/取食状态机、两亲本繁殖与能量代谢）。**后续更新**：P9 之后的 [`NATIVE_ACCELERATION.md`](NATIVE_ACCELERATION.md) 加入了 C++20 原生地形/生态内核与 Python 回退；本机最新对照中 block/densest/360-active stress 的全部 60 tick（含 cold）均 ≤50ms，详见该文。
 >
 > 本文定义目标模型、边界和接口方向，**不是实现说明**。具体类型签名、字段名、钩子名和默认值以已合入代码和后续实现为准；如实现与本文冲突，先更新本文。科学依据、参数范围与取舍见 [`LITERATURE.md`](LITERATURE.md)。相关背景见 [`../ARCHITECTURE.md`](../ARCHITECTURE.md)、[`../terrain/README.md`](../terrain/README.md) 与 [`../README.md`](../README.md)。
 
@@ -156,9 +156,9 @@ K_F     = P_R × η_C / d_F                    # 狐的承载量；d_F 用兔当
 
 ### 9.1 技术栈
 
-- **纯 Python**；本计划**不引入 C++/Rust**。
-- 当前环境只有 MinGW，而 Python 是 MSVC 构建；native 扩展会引入 ABI/工具链风险。目标规模只有几百个活动对象，优先用 Python 实现。
-- 保留未来 benchmark 失败再评估 native 的入口：**只有 P9 性能验收不达标时才评估**，不在本计划内提前引入 native。P9 独立 benchmark 的 cold/stress 缺口记录在 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)；本轮没有实施 native 迁移。
+- 原计划为纯 Python；P9 后按新要求增加 C++20 扩展加速，Python 实现保留为参考路径和运行时回退。
+- Windows/Python 3.13 使用 MinGW-w64 g++ 构建 `adventure.native._native`，C++ 标准库运行时静态链接；ABI、wheel 和 onedir 打包细节见 [`NATIVE_ACCELERATION.md`](NATIVE_ACCELERATION.md)。
+- 只迁移 profile 确认的热点（terrain elevation/slope、life pass 1、movement proxy 与 `_fast_replace`）；公开 API、存档格式、确定性和生态语义保持不变。
 
 ### 9.2 非目标
 

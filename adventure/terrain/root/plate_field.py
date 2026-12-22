@@ -342,6 +342,11 @@ class PlateField:
             tuple[int, int], tuple[tuple[_Plate, float, float], ...]
         ] = {}
 
+    @property
+    def root_key(self) -> int:
+        """Root key of the owning SeedTree (for optional native sampling)."""
+        return self._seeds.root
+
     @lru_cache(maxsize=65536)
     def _neighborhood(
         self, base_x: int, base_y: int

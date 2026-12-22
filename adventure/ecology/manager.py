@@ -35,6 +35,7 @@ from ..creatures import (
     CreatureAgentPool,
     MovementTraits,
 )
+from ..native import life as native_life
 from ..seeds import seed_value
 from ..terrain import chunk_key, parse_chunk_key
 from ..terrain.root.derive import SeedTree, unit_from_seed
@@ -1279,151 +1280,164 @@ class EcologyManager:
             )
         )
 
-        # 1. Maintenance/activity, real feeding, ageing and starvation.
-        for species_key in live_species:
-            population = self._consumers[species_key]
-            life = self._life[species_key]
-            spec = self._species_specs[species_key]
-            energy_spec = spec.energy
-            reproduction = spec.reproduction
-            if energy_spec is None or reproduction is None:
-                continue
-            flock = self._flock.get(species_key)
-            metabolic = life.metabolic_scale
-            maintenance_per_day = energy_spec.maintenance * metabolic
-            activity_per_day = energy_spec.activity * metabolic
-            forage_species = population.forage_species
-            prey_species = population.prey_species
-            forage_field = (
-                state.forage.get(forage_species)
-                if forage_species is not None
-                else None
-            )
-            forage_link_ok = (
-                forage_species is not None
-                and forage_field is not None
-                and self._life_link_ok(
-                    state, region, species_key, forage_species
-                )
-            )
-            prey_link_ok = (
-                prey_species is not None
-                and self._life_link_ok(
-                    state, region, species_key, prey_species
-                )
-            )
-            # Pool order is already sorted by stable creature_id.
-            candidates = [
-                creature
-                for creature in state.agents.creatures
-                if (creature.species_key or creature.kind) == species_key
-                and creature.energy is not None
-            ]
-            for candidate in candidates:
-                creature = state.agents.get(candidate.creature_id)
-                if creature is None or creature.energy is None:
-                    # Already killed by an earlier predator in this tick.
+        native_result = native_life.run_pass1(
+            self,
+            state,
+            live_species,
+            now=now,
+            dt_days=dt_days,
+            moved_ids=moved_ids,
+        )
+        if native_result is not None:
+            changed += native_result[0]
+            died += native_result[1]
+            kills += native_result[2]
+        else:
+            # 1. Maintenance/activity, real feeding, ageing and starvation.
+            for species_key in live_species:
+                population = self._consumers[species_key]
+                life = self._life[species_key]
+                spec = self._species_specs[species_key]
+                energy_spec = spec.energy
+                reproduction = spec.reproduction
+                if energy_spec is None or reproduction is None:
                     continue
-                activity_factor, assimilation = self._behavior_factors(creature, life)
-                moved = creature.creature_id in moved_ids
-                if flock is not None:
-                    bird_state = creature.behavior_state or "perched"
-                    if bird_state == "perched":
-                        activity_multiplier = flock.perch_activity_fraction
-                    elif bird_state == "foraging":
-                        activity_multiplier = flock.foraging_activity_fraction
-                    else:
-                        activity_multiplier = flock.flight_activity_fraction
-                else:
-                    bird_state = None
-                    activity_multiplier = (
-                        1.0 if moved else life.rest_activity_fraction
-                    )
-                energy = creature.energy - (
-                    maintenance_per_day * dt_days
-                    + activity_per_day
-                    * activity_factor
-                    * dt_days
-                    * activity_multiplier
+                flock = self._flock.get(species_key)
+                metabolic = life.metabolic_scale
+                maintenance_per_day = energy_spec.maintenance * metabolic
+                activity_per_day = energy_spec.activity * metabolic
+                forage_species = population.forage_species
+                prey_species = population.prey_species
+                forage_field = (
+                    state.forage.get(forage_species)
+                    if forage_species is not None
+                    else None
                 )
-                next_feed_at = creature.next_feed_at
-
-                if forage_species is not None and (
-                    flock is None or bird_state == "foraging"
-                ):
-                    if forage_link_ok and forage_field is not None:
-                        efficiency = assimilation
-                        gross_cap = (
-                            life.max_intake_multiplier
-                            * (
-                                maintenance_per_day
-                                + activity_per_day * activity_factor
-                            )
-                            * activity_factor
-                            * dt_days
-                            / max(efficiency, 0.001)
-                        )
-                        deficit = max(0.0, energy_spec.max_reserve - energy)
-                        request = min(gross_cap, deficit / max(efficiency, 0.001))
-                        if request > 0.0:
-                            taken = forage_field.consume(request)
-                            energy += taken * efficiency
-                elif prey_species is not None:
-                    if (
-                        now >= creature.next_feed_at
-                        and energy
-                        < energy_spec.max_reserve * life.hunger_fraction
-                    ) and prey_link_ok:
-                        prey = [
-                            item
-                            for item in state.agents.creatures
-                            if (item.species_key or item.kind)
-                            == prey_species
-                            and item.creature_id != creature.creature_id
-                            and item.energy != 0.0
-                        ]
-                        if prey:
-                            prey.sort(
-                                key=lambda item: (
-                                    abs(item.x - creature.x)
-                                    + abs(item.y - creature.y),
-                                    item.creature_id,
-                                )
-                            )
-                            victim = prey[0]
-                            body_energy = self._prey_body_energy(
-                                victim, life, self._species_specs
-                            )
-                            state.agents.remove(victim.creature_id)
-                            died += 1
-                            kills += 1
-                            changed += 1
-                            if body_energy > 0.0:
-                                energy = min(
-                                    energy_spec.max_reserve,
-                                    energy
-                                    + body_energy * assimilation,
-                                )
-                            interval_days = (
-                                life.feeding_interval_days
-                                / max(activity_factor, 0.1)
-                            )
-                            next_feed_at = now + interval_days * seconds_per_day
-
-                age = creature.age + dt_days
-                if energy <= 0.0:
-                    state.agents.remove(creature.creature_id)
-                    died += 1
-                    changed += 1
-                else:
-                    updated = creature._fast_replace(
-                        energy=energy,
-                        age=age,
-                        next_feed_at=next_feed_at,
-                        last_update_at=now,
+                forage_link_ok = (
+                    forage_species is not None
+                    and forage_field is not None
+                    and self._life_link_ok(
+                        state, region, species_key, forage_species
                     )
-                    state.agents.update(updated)
-                    changed += 1
+                )
+                prey_link_ok = (
+                    prey_species is not None
+                    and self._life_link_ok(
+                        state, region, species_key, prey_species
+                    )
+                )
+                # Pool order is already sorted by stable creature_id.
+                candidates = [
+                    creature
+                    for creature in state.agents.creatures
+                    if (creature.species_key or creature.kind) == species_key
+                    and creature.energy is not None
+                ]
+                for candidate in candidates:
+                    creature = state.agents.get(candidate.creature_id)
+                    if creature is None or creature.energy is None:
+                        # Already killed by an earlier predator in this tick.
+                        continue
+                    activity_factor, assimilation = self._behavior_factors(creature, life)
+                    moved = creature.creature_id in moved_ids
+                    if flock is not None:
+                        bird_state = creature.behavior_state or "perched"
+                        if bird_state == "perched":
+                            activity_multiplier = flock.perch_activity_fraction
+                        elif bird_state == "foraging":
+                            activity_multiplier = flock.foraging_activity_fraction
+                        else:
+                            activity_multiplier = flock.flight_activity_fraction
+                    else:
+                        bird_state = None
+                        activity_multiplier = (
+                            1.0 if moved else life.rest_activity_fraction
+                        )
+                    energy = creature.energy - (
+                        maintenance_per_day * dt_days
+                        + activity_per_day
+                        * activity_factor
+                        * dt_days
+                        * activity_multiplier
+                    )
+                    next_feed_at = creature.next_feed_at
+
+                    if forage_species is not None and (
+                        flock is None or bird_state == "foraging"
+                    ):
+                        if forage_link_ok and forage_field is not None:
+                            efficiency = assimilation
+                            gross_cap = (
+                                life.max_intake_multiplier
+                                * (
+                                    maintenance_per_day
+                                    + activity_per_day * activity_factor
+                                )
+                                * activity_factor
+                                * dt_days
+                                / max(efficiency, 0.001)
+                            )
+                            deficit = max(0.0, energy_spec.max_reserve - energy)
+                            request = min(gross_cap, deficit / max(efficiency, 0.001))
+                            if request > 0.0:
+                                taken = forage_field.consume(request)
+                                energy += taken * efficiency
+                    elif prey_species is not None:
+                        if (
+                            now >= creature.next_feed_at
+                            and energy
+                            < energy_spec.max_reserve * life.hunger_fraction
+                        ) and prey_link_ok:
+                            prey = [
+                                item
+                                for item in state.agents.creatures
+                                if (item.species_key or item.kind)
+                                == prey_species
+                                and item.creature_id != creature.creature_id
+                                and item.energy != 0.0
+                            ]
+                            if prey:
+                                prey.sort(
+                                    key=lambda item: (
+                                        abs(item.x - creature.x)
+                                        + abs(item.y - creature.y),
+                                        item.creature_id,
+                                    )
+                                )
+                                victim = prey[0]
+                                body_energy = self._prey_body_energy(
+                                    victim, life, self._species_specs
+                                )
+                                state.agents.remove(victim.creature_id)
+                                died += 1
+                                kills += 1
+                                changed += 1
+                                if body_energy > 0.0:
+                                    energy = min(
+                                        energy_spec.max_reserve,
+                                        energy
+                                        + body_energy * assimilation,
+                                    )
+                                interval_days = (
+                                    life.feeding_interval_days
+                                    / max(activity_factor, 0.1)
+                                )
+                                next_feed_at = now + interval_days * seconds_per_day
+
+                    age = creature.age + dt_days
+                    if energy <= 0.0:
+                        state.agents.remove(creature.creature_id)
+                        died += 1
+                        changed += 1
+                    else:
+                        updated = creature._fast_replace(
+                            energy=energy,
+                            age=age,
+                            next_feed_at=next_feed_at,
+                            last_update_at=now,
+                        )
+                        state.agents.update(updated)
+                        changed += 1
 
         # 2. Reproduction: only two different, mature, energy-qualified parents.
         for species_key in sorted(self._life):

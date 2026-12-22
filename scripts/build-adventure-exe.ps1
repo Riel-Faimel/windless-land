@@ -21,6 +21,15 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
+    # The accelerator is optional for source runs (Python fallback) but the
+    # distributable build must include it.  A missing extension would otherwise
+    # only show up as a silent Python-fallback performance regression in the
+    # frozen app.
+    python -c "from adventure.native import status; info=status(); print('native acceleration:', info); raise SystemExit(0 if info['available'] else 1)"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Native extension is not importable. Run scripts\build-native.ps1 -Inplace before building the exe.'
+    }
+
     python -m PyInstaller --noconfirm --clean packaging\adventure.spec
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $bundleDir = Join-Path $root 'dist\YamAdventure'
