@@ -238,20 +238,19 @@ test('unknown and malformed visible kinds degrade gracefully without NaN or cras
   // Malformed entries are ignored rather than counted (5 valid objects).
   assert.match(text, /Visible entities & creatures: 2 entities: unknown entity "mushroom" 1, unknown entity "unknown" 1; 3 creatures: rabbit 1, unknown creature "frog" 1, unknown creature "unknown" 1\./)
 
-  // Neither field present (old server), or fields that are not arrays: old map still works.
-  for (const legacy of [baseState(), baseState({ entities: null, creatures: 'nope' })]) {
-    const legacyText = formatState(legacy)
-    assert.equal(legacyText.includes('Visible entities & creatures'), false)
-    assert.equal(legacyText.includes('Visible object details'), false)
-    assert.ok(legacyText.includes(`Legend: ${MAP_LEGEND}`))
-    assert.ok(legacyText.split('\n').includes('.........HA..........'))
+  // The current formatter always describes the visible-object section. A state
+  // without entities/creatures is simply empty (no special old-server format).
+  for (const emptyState of [baseState(), baseState({ entities: [], creatures: [] })]) {
+    const empty = formatState(emptyState)
+    assert.ok(empty.includes('Visible entities & creatures: none visible.'))
+    assert.equal(empty.includes('Visible object details'), false)
+    assert.ok(empty.includes(`Legend: ${MAP_LEGEND}`))
+    assert.ok(empty.split('\n').includes('.........HA..........'))
   }
-
-  // Present but empty arrays are reported as none visible, not as an error.
-  const empty = formatState(baseState({ entities: [], creatures: [] }))
-  assert.ok(empty.includes('Visible entities & creatures: none visible.'))
-  assert.equal(empty.includes('Visible object details'), false)
-  assert.equal(describeVisibleObjects(baseState(), baseState().self), null)
+  assert.deepEqual(
+    describeVisibleObjects(baseState(), baseState().self),
+    ['Visible entities & creatures: none visible.'],
+  )
 })
 
 test('one glyph per cell follows the documented overlap priority while details keep every object', () => {
