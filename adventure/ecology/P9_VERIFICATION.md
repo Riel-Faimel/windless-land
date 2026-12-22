@@ -1,15 +1,15 @@
 # P9 验收报告
 
 日期：2026-12-23
-分支/基线：`feature/ecology-p9`，起点 `main` `2eadb1a`（P0–P8 已合入）
+分支/基线：`feature/ecology-p9`，起点 `main` `2eadb1a`（P0–P8 已合入）；打包修复：`feature/packaging-fix`，起点 `main` `fd578e4`
 
 ## 结论
 
 - **功能验收：通过。** 并行 runner 的一次全量运行包含 **36 个模块、477 个 Python tests**，墙钟 **266.60s**（约 4 分 27 秒）；其中 34 个模块一次通过，2 个模块因并行 CPU 争用失败，**均已按 lead 要求只做单模块串行重跑并全部通过**。插件测试 **120 tests pass**（约 3.8s）。
 - **性能验收：部分通过，不能标为无条件 P9 PASS。** 16 个活跃 local、362 个存储 agents（99 active / 263 inactive）的 P8 形状场景中，warm ticks 的 avg/median/p95/max 均低于 50ms；但 **cold first tick = 60.56ms > 50ms**。另一个把 16 个活跃区选为高密度区的压力变体（360 stored agents，220 active）warm p95 = 53.03ms、max = 70.41ms、cold = 118.34ms，也未达标。未隐藏这两个超预算结果。
-- **打包/冻结：构建成功，运行冒烟未通过。** PyInstaller 成功产出 `dist/YamAdventure.exe`（49,402,454 bytes），但直接启动 `server` 时未创建 session 文件、未写出任何 Python 日志，进程停在启动错误对话框；用户报告窗口文本为 “can not create temp”。本机 shell 的 `%TEMP%` 可创建/写入目录，故障发生在 Python entrypoint 执行之前，符合 PyInstaller onefile bootloader 无法创建临时目录的症状；本次未继续无限重试，也未把冻结运行声称为通过。
+- **打包/冻结：onefile 初次冒烟失败，packaging-fix 改用 onedir 后通过。** 原 onefile PyInstaller 构建成功但启动 `server` 时未创建 session 文件、未写出 Python 日志，进程停在启动错误对话框；用户报告窗口文本 “can not create temp”。后续 `feature/packaging-fix` 切换为 onedir，构建后 `dist\YamAdventure.exe` + `dist\_internal` 通过 binary v4 API 冒烟（`/api/world`、`/api/world/ecology`、`/api/shutdown`，server exit 0）；详见第 5 节保留的失败记录和修复结果。
 
-因此：**Python/插件功能与二进制协议通过；稳态 warm 性能通过；cold-start 性能、densest 压力变体和 frozen exe 冒烟保留为风险。**
+因此：**Python/插件功能与二进制协议通过；稳态 warm 性能通过；frozen server API 冒烟通过（onedir）；cold-start 性能与 densest 压力变体仍保留为风险。**
 
 ## 1. 全量 Python 测试（只跑一次）
 
@@ -101,7 +101,9 @@ python scripts/benchmark_ecology_tick.py --active-mode densest --target-agents 3
 
 这与 P8 阶段报告过的 “16 active/48 inactive、434 agents、avg ~10.8ms/p95 15.3ms” 不是同一次运行：本报告是独立脚本、独立区域选择/机器状态的结果；**没有复现旧报告数字，也没有把旧数字当作本轮通过证据**。稳态 block 场景达标，cold-first 与 densest 场景不达标，需如实保留。
 
-## 5. 打包 / 冻结验收
+## 5. 打包 / 冻结验收（含 packaging-fix 更正）
+
+### 5.1 原 onefile 构建与失败记录（保留）
 
 构建命令：
 
@@ -127,10 +129,27 @@ dist\YamAdventure.exe server --save <temp>\world.json --session-file <temp>\sess
 
 判断：失败发生在 **PyInstaller onefile bootloader 解包/创建临时目录阶段，或该环境的 temp/权限层**，早于 Python entrypoint 和 server 代码；因此不能确认冻结 API 或打包配置完全可用。未在 P9 时间内继续无限重试；需要后续排查（可用 onedir 构建或调整/排查 TEMP、ACL、杀软环境），或将 frozen 运行时验收作为发布阻塞项。**不把 frozen 运行声称为通过。**
 
+### 5.2 packaging-fix：onedir 修复与复验
+
+- 环境检查：`%TEMP%` 路径 34 字符、C 盘约 28GB 空闲、`icacls` 显示当前用户 `F` 权限，PowerShell 创建/写入临时文件成功；onefile 失败时没有产生任何 Python 日志，支持故障在 bootloader 解包阶段而非应用代码。
+- 修复：`packaging/adventure.spec` 改为 PyInstaller **onedir**（`EXE(exclude_binaries=True)` + `COLLECT`）；`scripts/build-adventure-exe.ps1` 将 `dist\YamAdventure\YamAdventure.exe` 和 `_internal` 提升到既有启动路径 `dist\YamAdventure.exe` / `dist\_internal`，并在 `-Msix` 布局中包含 `_internal`。启动参数和 exe 名称不变。
+- 重建命令：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-adventure-exe.ps1` → 退出码 0。
+- `-Msix` 布局也已重建验证：退出码 0，`dist\msix\` 含 `YamAdventure.exe`、`_internal\`（64 条目）、`Assets\` 和 `AppxManifest.xml`；未签名、未实际安装 MSIX。
+- 新产物：`dist\YamAdventure.exe` **2,577,343 bytes** + `dist\_internal\`（64 个条目，不再需要 onefile 临时解包）；旧 49.4MB onefile 被替换。
+- 冒烟命令：`python scripts/smoke-adventure-exe.py`（可复现脚本，创建临时 world，启动 frozen server，调用二进制 API 并 shutdown）
+  - `session apiVersion=4`
+  - `GET /api/world 200 ok=True actors=1`
+  - `GET /api/world/ecology 200 ok=True version=5`
+  - `POST /api/shutdown 200 ok=True`
+  - `server_exited=True exit=0`
+- launcher 检查：以 `QT_QPA_PLATFORM=offscreen`、临时 `YAM_ADVENTURE_DATA_DIR` 启动 `dist\YamAdventure.exe`（manager 模式），8 秒后进程仍存活；由于 offscreen，未把“可见桌面窗口”当作已验证；未做交互式人工操作。
+
+结论更正：**onedir frozen server 冒烟通过**；需要分发整个 `dist\YamAdventure.exe` 与其 `dist\_internal\` 目录，不能只拷贝 exe。onefile 原始失败记录保留，未隐藏。
+
 ## 6. 保留风险
 
 1. **cold first tick = 60.56ms > 50ms**；densest 活跃区压力变体 p95/max 也超 50ms。稳态 block 场景通过，但不能写无条件 P9 PASS。
 2. **并行 runner 的 CPU 争用**：`test_hydrology` 的 5s 时间断言和 `test_entities_creatures` 的 client 请求超时在 `--jobs 12` 下各失败一次，单模块串行均通过。未来可考虑默认更低 jobs、重模块串行或失败自动串行重试；本轮未改 runner，避免扩大范围。
-3. **frozen exe 冒烟失败**：构建成功但 onefile bootloader 临时目录/环境问题未解决，冻结运行与打包 API 验收未完成。
+3. **frozen exe**：原 onefile 冒烟失败已通过 onedir 修复；发布时必须同时携带 `_internal`，且本次只验证 server API 与 offscreen manager 启动，未做可见 launcher 交互或 MSIX 安装包。
 4. **性能环境差异**：独立 benchmark 与 P8 旧报告（avg 10.8ms/p95 15.3ms/434 agents）数字差异较大；本报告保留所有实测值及脚本，不隐藏失败。
 5. 全量测试只跑了一次并行运行；两个失败模块串行确认后未重新跑整套（遵循 lead 要求）。没有执行全量串行、MSIX 打包或 native 性能迁移。

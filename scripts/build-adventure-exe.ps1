@@ -23,10 +23,27 @@ try {
 
     python -m PyInstaller --noconfirm --clean packaging\adventure.spec
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    if (-not (Test-Path 'dist\YamAdventure.exe')) {
-        throw 'PyInstaller finished without producing dist\YamAdventure.exe.'
+    $bundleDir = Join-Path $root 'dist\YamAdventure'
+    $bundleExe = Join-Path $bundleDir 'YamAdventure.exe'
+    $bundleInternal = Join-Path $bundleDir '_internal'
+    if (-not (Test-Path $bundleExe) -or -not (Test-Path $bundleInternal)) {
+        throw 'PyInstaller finished without producing dist\YamAdventure\YamAdventure.exe and _internal.'
     }
-    Write-Host "Built: $root\dist\YamAdventure.exe"
+
+    # Keep the established dist\YamAdventure.exe launch path by hoisting the
+    # onedir bundle one level: exe and _internal must still be siblings.
+    $targetExe = Join-Path $root 'dist\YamAdventure.exe'
+    $targetInternal = Join-Path $root 'dist\_internal'
+    if (Test-Path $targetExe) { Remove-Item -LiteralPath $targetExe -Force }
+    if (Test-Path $targetInternal) {
+        Remove-Item -LiteralPath $targetInternal -Recurse -Force
+    }
+    Move-Item -LiteralPath $bundleExe -Destination $targetExe
+    Move-Item -LiteralPath $bundleInternal -Destination $targetInternal
+    if ((Get-ChildItem -LiteralPath $bundleDir -Force | Measure-Object).Count -eq 0) {
+        Remove-Item -LiteralPath $bundleDir -Force
+    }
+    Write-Host "Built: $targetExe (+ $targetInternal)"
 
     if ($Msix) {
         $stage = Join-Path $root 'dist\msix'
@@ -34,6 +51,7 @@ try {
         New-Item -ItemType Directory -Path $stage | Out-Null
         Copy-Item -LiteralPath (Join-Path $root 'packaging\msix\AppxManifest.xml') -Destination $stage
         Copy-Item -LiteralPath (Join-Path $root 'dist\YamAdventure.exe') -Destination $stage
+        Copy-Item -LiteralPath (Join-Path $root 'dist\_internal') -Destination (Join-Path $stage '_internal') -Recurse
         Copy-Item -LiteralPath (Join-Path $root 'packaging\msix\Assets') -Destination $stage -Recurse
         Write-Host "MSIX layout prepared at: $stage"
         Write-Host 'Edit Identity/@Publisher in AppxManifest.xml to match your signing certificate before packaging.'

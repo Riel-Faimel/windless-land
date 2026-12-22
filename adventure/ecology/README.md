@@ -1,6 +1,6 @@
 # 草地生态框架设计（P0）
 
-> **状态：P0 设计文档（已批准方向），已按实现进展同步。** P0/P1/P2/P3/P4b/P5/P6/P7/P8 已完成并合入（P8 含非活跃 local lazy 粗推进、macro 狐同 macro 内迁移、兴趣持久化、只读 debug summary 与 F3 debug UI；`ecology.version=5`）。P9 验收记录见 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)：Python 477 tests（36 modules）与插件 120 tests 功能通过；16 活跃 local / 362 agents 的稳态 warm tick 达标，但 cold first tick 60.56ms 及 densest 压力变体超过 50ms 目标，列为保留风险；final exe 构建成功但 frozen 冒烟在 PyInstaller 临时目录阶段失败，**不标为无条件 P9 PASS**。P7 鸟为独立 `seeds_insects` 觅食 guild 的真实能量个体（小群 boids、飞行/停栖/取食状态机、两亲本繁殖与能量代谢）。
+> **状态：P0 设计文档（已批准方向），已按实现进展同步。** P0/P1/P2/P3/P4b/P5/P6/P7/P8 已完成并合入（P8 含非活跃 local lazy 粗推进、macro 狐同 macro 内迁移、兴趣持久化、只读 debug summary 与 F3 debug UI；`ecology.version=5`）。P9 验收记录见 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)：Python 477 tests（36 modules）与插件 120 tests 功能通过；16 活跃 local / 362 agents 的稳态 warm tick 达标，但 cold first tick 60.56ms 及 densest 压力变体超过 50ms 目标，列为保留风险；onefile frozen 冒烟失败后已改用 onedir 并验证 server API 冒烟通过，**不标为无条件 P9 PASS**。P7 鸟为独立 `seeds_insects` 觅食 guild 的真实能量个体（小群 boids、飞行/停栖/取食状态机、两亲本繁殖与能量代谢）。
 >
 > 本文定义目标模型、边界和接口方向，**不是实现说明**。具体类型签名、字段名、钩子名和默认值以已合入代码和后续实现为准；如实现与本文冲突，先更新本文。科学依据、参数范围与取舍见 [`LITERATURE.md`](LITERATURE.md)。相关背景见 [`../ARCHITECTURE.md`](../ARCHITECTURE.md)、[`../terrain/README.md`](../terrain/README.md) 与 [`../README.md`](../README.md)。
 
@@ -199,7 +199,7 @@ K_F     = P_R × η_C / d_F                    # 狐的承载量；d_F 用兔当
 | P5 | 动物：能量/取食/繁殖/遗传；真实出生、死亡、取食 | 已完成并合入 |
 | P6 | 行为选择：可遗传行为、饥饿/取食/繁殖的选择；小种群限制 | 已完成并合入（校准/选择验证） |
 | P7 | 鸟群：独立种子/昆虫 forage guild、小群 boids、飞行/停栖/能量 | 已完成并合入 |
-| P8 | 离线/宏观：非活跃区粗推进、迁移、兴趣持久化、debug summary；F3 UI | 核心与 F3 UI 已完成并合入；final exe 构建成功但 frozen 冒烟失败（见 P9 报告） |
+| P8 | 离线/宏观：非活跃区粗推进、迁移、兴趣持久化、debug summary；F3 UI | 核心与 F3 UI 已完成并合入；onefile frozen 冒烟失败后已改用 onedir 并通过 server API 冒烟（见 P9 报告） |
 | P9 | 全量验收：确定性、存档回放、能量/承载量、性能目标 | 验收报告已完成；功能/插件测试通过；稳态 warm 性能达标，cold/stress 超 50ms（见报告） |
 
-当前 **P0–P8 已完成并合入**；P9 验收记录见 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)。Python/插件功能测试通过；性能验收的 cold/stress 缺口、并行 runner 争用风险和 frozen exe 冒烟失败见报告。
+当前 **P0–P8 已完成并合入**；P9 验收记录见 [`P9_VERIFICATION.md`](P9_VERIFICATION.md)。Python/插件功能测试通过；性能验收的 cold/stress 缺口和并行 runner 争用风险见报告；frozen server API 冒烟已在 onedir 构建上通过。

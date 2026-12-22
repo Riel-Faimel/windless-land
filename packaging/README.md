@@ -2,8 +2,7 @@
 
 The Python game has one source entry point per mode (`python -m adventure`,
 `python -m adventure.server`, `python -m adventure.client`). A release build
-uses PyInstaller's one-file mode to put all three modes into a single Windows
-executable:
+uses PyInstaller's onedir mode to put all three modes into one Windows folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1
@@ -15,10 +14,17 @@ Output:
 
 ```text
 dist\YamAdventure.exe
+dist\_internal\             (runtime files; keep next to the exe)
 dist\msix\                 (only with -Msix)
 ```
 
-Inside the executable the manager launches the same file as:
+The build keeps the established `dist\YamAdventure.exe` launch path but uses a
+onedir bundle (the executable is a small launcher and `_internal\` holds the
+Python runtime and Qt libraries). **Copy or install the exe and `_internal\`
+together; do not copy the exe alone.** Unlike a one-file build, onedir does
+not extract a `_MEI…` temporary directory at startup.
+
+Inside the packaged build, the manager launches the same file as:
 
 ```text
 YamAdventure.exe server --save <world.json> --session-file <session.json>
@@ -59,15 +65,27 @@ process for a custom location.
 
 The manager still controls the lifecycle. Closing a client releases that
 client's controller but leaves the server and other clients running; when all
-clients are gone the manager stops the world. On Windows, one-file builds are a
-bootloader plus an application child process; stopping a packaged client/server
-uses `taskkill /T` so no orphaned GUI/server process remains. The PyInstaller
-bootloader and server use the standard `%TEMP%` extraction unless it is
-overridden by the environment. If a restricted launcher reports “Could not
-create temporary directory”, set `TEMP` and `TMP` to a writable directory.
+clients are gone the manager stops the world. On Windows, packaged builds are
+a bootloader plus an application child process; stopping a packaged
+client/server uses `taskkill /T` so no orphaned GUI/server process remains. The
+onedir bundle uses `dist\_internal\` next to the exe and does not require a
+temporary extraction directory. The executable is not code-signed; local
+Windows launches of an unsigned build do not require a `.pfx`. Sign the exe
+(and the MSIX) before distributing a release.
+
+For a reproducible packaged-server check after building:
+
+```powershell
+python scripts\smoke-adventure-exe.py
+```
+
+The smoke script creates a temporary world under `.cache\`, starts the frozen
+server, verifies `GET /api/world`, `GET /api/world/ecology` and binary API v4
+shutdown, and waits for a clean exit.
 
 ## MSIX
 
 See [`msix/README.md`](msix/README.md) for the provided `AppxManifest.xml`,
-assets, and MSIX Packaging Tool steps. The portable `YamAdventure.exe` is not
-code-signed; sign it (and the MSIX) before distributing a release.
+assets, and MSIX Packaging Tool steps. The onedir `YamAdventure.exe` and
+`_internal\` are not code-signed; sign them (and the MSIX) before distributing
+a release.
