@@ -4,6 +4,8 @@
 分支/基线：`feature/ecology-p9`，起点 `main` `2eadb1a`（P0–P8 已合入）；打包修复：`feature/packaging-fix`，起点 `main` `fd578e4`
 
 > **后续更新**：性能优化 `feature/ecology-perf`（`9653444`，现行 `main` `28251a3`）已合入。原本的 block 与 densest 场景在优化后全部 tick 通过；新增的 360-active 合成 stress 的 warm tick 通过、cold 仍超过 50ms。性能最终数据与限制见文末 **§7**，不隐藏剩余风险。
+>
+> **再后续（C++20 native）**：`feature/native-ecology`（`414278c`，merge `485fc30`）已合入。可选 `adventure.native._native` 加速 terrain elevation/slope、life pass1、deterministic movement 与 fast_replace，完整 Python fallback 保留。Native 对照下 block/densest/360-active stress 三轮全部 60 tick（含 cold）≤50ms；例如 stress cold 从 126.8ms 降至 32.2ms，warm avg 37.8→13.4ms。详见 [`NATIVE_ACCELERATION.md`](NATIVE_ACCELERATION.md)。当前 native 未覆盖鸟状态机/boids、繁殖遗传、迁移、离线 catch-up、MessagePack；扩展仅在本机 cp313-win_amd64 构建验证。
 
 ## 结论
 

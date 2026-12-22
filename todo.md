@@ -1,6 +1,6 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9 已实现并完成验收/收尾**。当前 `main` 为 `28251a3`（本状态更新随后提交），远端已同步；没有必须继续的未完成阶段。
+> 状态：**P0–P9 已实现并完成验收/收尾；C++20 native 加速已合入**。当前 `main` 为 `485fc30`（本状态更新随后提交），远端已同步；没有必须继续的未完成阶段。
 > 2026-12-23：用户启动的 `python -m adventure` + server + client 进程当时仍在运行；不要擅自杀掉。用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。
 
 ## 已完成并合入 main
@@ -25,11 +25,13 @@
 | P9 验收 | 一次性并行全量 36 modules / 477 tests（266.60s；34 pass，2 个并行争用 flake 均已串行确认 PASS）；插件 120 tests pass；独立 benchmark；P9 报告与验收记录 | `c0b34bc`、`fd578e4` |
 | 打包修复 | PyInstaller 改 **onedir**（解决 onefile “can not create temp”）；`dist\YamAdventure.exe` + `dist\_internal\`；`scripts/smoke-adventure-exe.py`；server binary API 冒烟通过；MSIX 布局已重建（未签名） | `58298a8` |
 | P9 性能优化 | `Creature._fast_replace`、pool 排序/seed 缓存、每物种 link/草场/系数快路径、未生成区块 land-probe 缓存；新增 `--stress-active-agents 360`；block/densest 优化后全部 tick ≤50ms | `9653444` |
+| Native C++20 | 可选 `adventure.native._native`：terrain elevation/slope、life pass1、deterministic movement、fast_replace；Python fallback；`YAM_NATIVE=0/1`；wheel + onedir exe 实测加载 native；block/densest/stress 全部 60 tick（含 cold）≤50ms（stress cold 32.2ms） | `414278c`（merge `485fc30`） |
 
 ## 最终验证/残余风险（不要再隐藏）
 
 - **功能/协议/插件/打包冒烟通过**；完整 Python 全量为优化前 477 tests，优化后跑了定向 `test_ecology_p5-p8`（53）+ `test_ecology_p2/p4b` + movement determinism（25）均 OK。**优化后没有再跑 477 全量**。
 - 性能（quiet，60 ticks×0.25s）：优化后 block（stored362/active99）cold 23.8ms, warm avg 6.6/p95 11.7/max 16.2；densest（stored360/active220）cold 47.8ms, warm 13.6/20.2/27.4；两组全部 tick ≤50ms。**360-active 合成 stress**（stored500/active360）warm 21.9/p95 29.7/max 34.7 通过，但 **cold 73.6ms（另一次59.6ms）>50ms**。有用户游戏并发负载时 cold/部分 max 也可能 >50ms。仍不声称无条件/最坏情况保证。
+- **C++20 native（merge `485fc30`，源 `414278c`）**：Pybind11/CPython 扩展；同机同 session 对照（用户游戏仍在后台）block cold 12.7ms / warm avg 5.69 / p95 7.17；densest cold 23.5 / warm avg 10.77 / p95 13.98；360-active stress cold 32.18 / warm avg 13.44 / p95 16.52，全部 tick ≤50ms。当前 native 仅覆盖 terrain elevation/slope、life pass1、movement advance、fast_replace；鸟状态机/boids、繁殖、迁移、离线 catch-up、MessagePack 仍为 Python。只构建 cp313-win_amd64；浮点 parity 误差在 1e-12 容差内，生态/存档测试输出一致；其他 Python/架构需重建扩展。
 - 16 local 自然初始密度上限约 272 active；360 active 是合成过密度 stress；`--target-agents 360` 原义是 stored agents。详见 `adventure/ecology/P9_PERF_OPTIMIZATION.md` 与 `P9_VERIFICATION.md` §7。
 - 并行 runner 在 `--jobs 12` 下曾出现 2 个 CPU 争用时序 flake（hydrology 时间断言、client view timeout），两个单模块串行均过；如用户正在玩游戏，尽量用 `--jobs 4` 或只跑相关模块；不建议反复全量。
 - P8 离线是 **lazy catch-up**：只在再次进入活跃兴趣或作为迁移候选/宿主被探测时按 `updatedAt` gap 做一次有界粗推进；从未再探测的区域不全局后台推进。粗模型不等于活跃精确模拟；>offline_agent_budget=128 的 agents 确定性截断。
@@ -46,6 +48,7 @@
 - 传输：`adventure/wire.py` 与 `adventure-plugin/lib/wire.js` 为零依赖标准 MessagePack 子集；`Content-Type/Accept: application/x-msgpack`；错误也为 binary。
 - 打包：必须同时分发 `dist\YamAdventure.exe` 和 `dist\_internal\`；不要回到 onefile（此环境 bootstrap temp 失败）。
 - 测试：按改动定向跑相关模块；完整验收用并行 runner 仅必要时跑；用户很在意测试耗时。
+- **Native 加速（2026-12-23 用户追加）**：C++20 扩展为可选快路径，纯 Python fallback 保留；分布/打包必须经 `scripts/build-native.ps1 -Inplace` 并确认 `adventure.native.status()` available。本地 `.pyd` 与 `dist` 是构建产物，不入 git；`build-adventure-exe.ps1` 已要求 native。
 
 ## 常用命令
 
@@ -67,12 +70,18 @@ python scripts/benchmark_ecology_tick.py --active-mode densest
 python scripts/benchmark_ecology_tick.py --active-mode densest --stress-active-agents 360
 
 # 打包与冻结 server 冒烟
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Inplace
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-adventure-exe.ps1
 python scripts/smoke-adventure-exe.py
+
+# native parity/回归（当前 9 tests OK；用户游戏并发时注意 CPU）
+python -m unittest adventure.tests.test_native_acceleration
+YAM_NATIVE=0 python -c "from adventure.native import status; print(status())"
 ```
 
 ## 工作区 / 分支
 
 - `E:\projects\ds_work\yam`：main（clean；P0–P9 全部合入，本状态文档提交后继续同步）。
 - 已合入分支：`yam-wt-entities` 的 `feature/ecology-p5/p6/p7/p8/perf`；`_scratch/wt-ecology` 的 `feature/chat-backend`、`binary-wire`、`test-runner`、`ecology-p9`、`packaging-fix`；`yam-wt-ui-map` 的 `feature/chat-enter-dialog`、`binary-client-ui`、`ecology-debug-ui`；`yam-wt-inventory` 的 `dialogue-attention`、`binary-wire-plugin`。
+- Native 工作：`_scratch/wt-native`，`feature/native-ecology` 已合入（`414278c`）；主工作区已重建 `adventure/native/_native.cp313-win_amd64.pyd` 与 onedir `dist`，exe smoke 已确认 native 加载。
 - 详细验收证据：`adventure/ecology/P9_VERIFICATION.md`、`P9_PERF_OPTIMIZATION.md`、`adventure/ecology/README.md`。
