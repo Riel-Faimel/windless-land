@@ -27,6 +27,8 @@ from .actors import (
     SpawnOutcome,
     normalize_actor_kind,
 )
+from . import chat as chat_module
+from .chat import ChatLog, ChatMessage
 from .creatures import Creature
 from .ecology import (
     EcologyConfig,
@@ -58,6 +60,9 @@ from .terrain import (
 from .terrain.root.derive import SeedTree
 
 SAVE_FORMAT = 5
+CHAT_RADIUS = chat_module.CHAT_RADIUS
+CHAT_HISTORY_LIMIT = chat_module.CHAT_HISTORY_LIMIT
+CHAT_SNAPSHOT_LIMIT = chat_module.CHAT_SNAPSHOT_LIMIT
 MAX_WORLD_NAME_LENGTH = 48
 MAX_WORLD_ID_LENGTH = 128
 CLIENT_VIEW_MAX_WIDTH = 161
@@ -172,6 +177,7 @@ class World:
         created_at: str | None = None,
         updated_at: str | None = None,
         inventories: InventoryStore | None = None,
+        chat: ChatLog | None = None,
         flower_regrowth: Mapping[tuple[int, int], float] | None = None,
         flower_regrowth_seconds: float | None = None,
         entities: Mapping[str, Any] | None = None,
@@ -256,6 +262,9 @@ class World:
         self._inventories = (
             inventories if inventories is not None else InventoryStore()
         )
+        if chat is not None and not isinstance(chat, ChatLog):
+            raise TypeError("chat must be a ChatLog or None")
+        self._chat = chat if chat is not None else ChatLog()
         seconds = (
             FLOWER_REGROWTH_SECONDS
             if flower_regrowth_seconds is None
@@ -504,6 +513,13 @@ class World:
             )
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的物品栏无效: {error}") from error
+        try:
+            if "chat" in payload:
+                chat = ChatLog.from_payload(payload["chat"])
+            else:
+                chat = ChatLog()
+        except (TypeError, ValueError) as error:
+            raise SaveError(f"存档中的聊天记录无效: {error}") from error
         raw_regrowth = payload.get("flower_regrowth")
         flower_regrowth: dict[tuple[int, int], float] = {}
         if raw_regrowth is not None:
@@ -537,6 +553,7 @@ class World:
                 created_at=created_at,
                 updated_at=updated_at if isinstance(updated_at, str) else None,
                 inventories=inventories,
+                chat=chat,
                 flower_regrowth=flower_regrowth,
                 entities=payload.get("entities"),
                 entity_registry=entity_registry,
@@ -580,6 +597,12 @@ class World:
 
     def actor(self, actor_id: str) -> Actor | None:
         return self._actor_manager.get(actor_id)
+
+    @property
+    def chat(self) -> tuple[ChatMessage, ...]:
+        """Read-only ordered view of the world's bounded chat history."""
+        with self._lock:
+            return self._chat.messages
 
     def require_actor(self, actor_id: str) -> Actor:
         return self._actor_manager.require(actor_id)
@@ -1278,7 +1301,17 @@ class World:
                     command.get("text"),
                     command.get("duration", 8.0),
                 )
+                actor = self._actor_manager.require(actor_id)
+                audience = tuple(
+                    other.actor_id
+                    for other in self._actor_manager.actors
+                    if max(abs(other.x - actor.x), abs(other.y - actor.y))
+                    <= CHAT_RADIUS
+                )
+                self._chat.append(actor, text, time.time(), audience)
                 self._bump_revision(1)
+                self._dirty = True
+                self.save()
                 return {
                     "actorId": actor_id,
                     "action": "say",
@@ -1349,6 +1382,14 @@ class World:
     def _actors_payload(self) -> list[dict[str, Any]]:
         return [self._actor_payload(actor) for actor in self._actor_manager.actors]
 
+    def _chat_payload(self, actor_id: str | None) -> list[dict[str, Any]]:
+        if actor_id is None:
+            return []
+        return [
+            message.to_public_payload()
+            for message in self._chat.visible_to(actor_id)
+        ]
+
     def _rect_tiles(self, x0: int, y0: int, width: int, height: int) -> tuple[list[list[int]], list[list[bool]]]:
         tiles = [
             [self._chunk_manager.tile_code(x0 + col, y0 + row) for col in range(width)]
@@ -1418,6 +1459,7 @@ class World:
                 "selfActorId": center.actor_id,
                 "self": self._actor_payload(center),
                 "actors": self._actors_payload(),
+                "chat": self._chat_payload(center.actor_id),
                 "inventory": self._inventories.snapshot(center.actor_id),
                 "entities": [
                     entity.to_dict()
@@ -1510,6 +1552,9 @@ class World:
                 "selfActorId": center.actor_id if center is not None else None,
                 "self": self._actor_payload(center) if center is not None else None,
                 "actors": self._actors_payload(),
+                "chat": self._chat_payload(
+                    center.actor_id if center is not None else None
+                ),
                 "inventory": (
                     self._inventories.snapshot(center.actor_id)
                     if center is not None
@@ -1535,6 +1580,7 @@ class World:
                 "seed": self.seed,
                 "chunkSize": CHUNK_SIZE,
                 "actors": [actor.to_dict() for actor in self._actor_manager.actors],
+                "chat": self._chat.to_payload(),
                 "entities": self._entity_manager.to_payload(),
                 "ecology": self._ecology.to_payload(),
                 "chunks": self._chunk_manager.save_payload(),

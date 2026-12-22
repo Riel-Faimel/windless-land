@@ -29,6 +29,18 @@ MAX_SPEECH_LENGTH = 160
 MAX_SPAWN_RADIUS = 64
 
 
+def normalize_speech_text(text: Any) -> str:
+    """Validate and normalize one speech/chat line with the existing rules."""
+    if not isinstance(text, str):
+        raise ValueError("speech must be a string")
+    message = text.strip()
+    if message == "":
+        raise ValueError("speech must not be empty")
+    if len(message) > MAX_SPEECH_LENGTH:
+        raise ValueError(f"speech must be at most {MAX_SPEECH_LENGTH} characters")
+    return message
+
+
 def normalize_actor_name(name: Any, label: str = "actor") -> str:
     if not isinstance(name, str):
         raise ValueError(f"{label} name must be a string")
@@ -297,13 +309,7 @@ class ActorManager:
 
     def set_speech(self, actor_id: str, text: str, duration: float = 8.0) -> str:
         self.require(actor_id)
-        if not isinstance(text, str):
-            raise ValueError("speech must be a string")
-        message = text.strip()
-        if message == "":
-            raise ValueError("speech must not be empty")
-        if len(message) > MAX_SPEECH_LENGTH:
-            raise ValueError(f"speech must be at most {MAX_SPEECH_LENGTH} characters")
+        message = normalize_speech_text(text)
         if isinstance(duration, bool) or not isinstance(duration, (int, float)):
             raise ValueError("duration must be a number")
         seconds = float(duration)

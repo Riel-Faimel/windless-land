@@ -16,7 +16,7 @@
 
 - **Actor（角色）**：持久化在存档里，具有稳定的 `actorId`、`kind`（`human` / `ai`）、名称、位置和步数。新世界预先带一个人类角色，没有额外的“主角色”槽位。
 - **Controller（控制者）**：服务端在运行时发放的控制器。每个控制器通过随机 token 授权一个角色；人类客户端和 AI 智能体都走同一条控制链。会话文件里的 token 是本地 host token，只用于创建控制器、读取世界和停服。
-- **Command（命令）**：`move`、`say`、`interact`、`inventory` 和 `inventory_move`。移动命令统一接受 `dx`、`dy` 和 `steps`（1–64）；移动会在地形或其他角色前停下，并返回结构化的 `blockedBy`。人类和 AI 使用完全相同的命令路由、碰撞规则、物品栏和采集规则。
+- **Command（命令）**：`move`、`say`、`interact`、`inventory` 和 `inventory_move`。移动命令统一接受 `dx`、`dy` 和 `steps`（1–64）；移动会在地形或其他角色前停下，并返回结构化的 `blockedBy`。成功的 `say` 除显示 speech bubble 外还会写入附近公开聊天记录（见“附近公开聊天”）。人类和 AI 使用完全相同的命令路由、碰撞规则、物品栏和采集规则。
 - **领取规则**：`POST /api/controllers` 可以用显式 `actorId` 恢复自己的角色，用 `reuse` 领取第一个空闲的同类型角色，或直接新建一个角色。人类客户端使用 `reuse: true`；AI 插件第一次创建自己的角色，之后按绑定的 `actorId` 恢复。
 - **世界隔离**：会话、AI 状态和事件都包含 `worldId` 和 `worldName`。`X-Adventure-World` 不匹配时，服务端在读写前返回 `409 WORLD_MISMATCH`。AI 绑定保存为 `{worldId, actorId}`：同一世界重启自动续接，切换世界必须重新 `adventure_join`。
 - **多 AI**：插件为每个绑定的智能体保存独立绑定、watcher 和事件策略。每个智能体领取自己的 AI 角色；多个 AI 可以同时在同一个世界活动。
@@ -42,9 +42,16 @@
 - 生物属于区域种群：P2 默认校准下，资源足够的 local 区域约承载 **4–10 只兔、1–3 对鸟**，macro 区域 **0–1 只狐**；资源不足（如全海区）时种群为 0。**不再按区块随机刷 0–2 只生物**。草和种子/昆虫 forage 区域场有有限 `G_max`、P0 版 logistic 再生和消耗接口；P2 暂不实现 P5 的个体能量/繁殖/遗传。P4b 在**新区域创建时**用区域 RNG 和近似 `RegionHabitat` 调用 `sample_food_web`，区域实际保存的 `FoodWeb` 决定哪些 producer 建 forage 场、哪些 consumer 有人口/个体；后续激活、tick 和存档重载不重抽。默认尺度物种池为：local 的 `grass/seeds_insects/rabbit/bird`，macro 的 `grass/rabbit/fox`（由 `PopulationTraits.region_scale / forage_species / prey_species` 与食物声明闭包得到，不写死物种 key）。
 - 兔/狐在陆地代理格上跳行/巡游，鸟可飞越任意地形；旧游荡仅作为 P5 之前的移动代理，基于区域人口而不是每区块刷新。生物不阻挡角色；地面代理不会在 tick 中生成新区块（已生成区块使用真实地形/树检查，未生成区块使用纯高程陆地代理）。
 - `World.tick(now)` 是唯一的周期模拟入口，但只推进**活跃 local 区域**：view/observe 请求矩形登记兴趣，多个请求取并集，TTL 默认 **60 秒**（可配置），默认最多 **16 个**活跃 local 区域（可配置），超出按最近兴趣确定性淘汰；非活跃区冻结。活跃区推进 forage 再生、区域内的生物个体、树莓再生、花丛再生（通过已注册的 tick 监听器）和其他监听器。真实服务端进程运行一个 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程，单元测试可以完全显式地 tick。核心 tick 变化由模拟线程按间隔保存；树莓/花丛恢复沿用各自已有的立即保存路径。
-- 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=..., ecology_registry=...)` 配置）：`region_state(RegionKey)`、`region_habitat(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`scale_registry(scale)`、`scale_species_keys(scale)`、`registry`、`to_payload()`。`RegionState.food_web` 是保存的 `FoodWeb`（旧 P2 区域为 `None`），`RegionState.habitat` 是运行时的近似 `RegionHabitat`。`EcologyConfig(food_web_config=FoodWebConfig(...))` 可调整未来区域的 P4 抽样。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场/habitat（elevation/slope 来自样本；temperature 用纬度+高程公式；humidity/flow 是陆地比例粗代理；wind 为 0；地形只近似为 grass/wetland/ocean），不为了估计资源生成整区区块或逐格模拟。
+- 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=..., ecology_registry=...)` 配置）：`region_state(RegionKey)`、`region_habitat(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`scale_registry(scale)`、`scale_species_keys(scale)`、`registry`、`to_payload()`。`RegionState.food_web` 是保存的 `FoodWeb`（旧 P2 区域为 `None`），`RegionState.habitat` 是运行时的近似 `RegionHabitat`。`EcologyConfig(food_web_config=FoodWebConfig(...))` 可调整未来区域的 P4 抽样。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场/habitat（elevation/slope 来自样本；temperature 取 field_model 的 `ClimateField.temperature(区域中心)`；humidity/flow 是陆地比例粗代理；wind 为 0；地形只近似为 grass/wetland/ocean），不为了估计资源生成整区区块或逐格模拟。
 - 花丛再生通过 `World.add_tick_listener(callback)` 接入同一个 tick 循环（`World` 初始化时已注册）；回调签名是 `callback(world, now) -> int | bool`，返回状态变化数量。其他周期系统也应使用这个机制，不要另起线程。
-- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。`world` 快照保持原来的字段。
+- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。两者还包含顶层 `chat` 列表，见下方“附近公开聊天”。`world` 快照保持原来的字段。
+
+## 附近公开聊天
+
+- **`say`**：继续使用原有文字校验、speech bubble 和 revision 递增行为。成功 say 时，服务端向每世界有序的全局聊天记录追加一条消息并立即保存。消息公共字段为 `id`、`at`、`actorId`、`name`、`kind`、`text`、`x`、`y`；其中 `name/kind/x/y` 是发送时角色快照，之后改名或移动不会改写旧消息。
+- **听众与半径**：发送时按 Chebyshev（切比雪夫）距离计算 `audience`，所有距离 `<= CHAT_RADIUS = 8` 的角色（含说话者本人）都收到这条消息。`audience` 是发送时固定快照，只保存在存档记录中并为 view/observe 过滤使用；对外快照不返回 `audience`。
+- **数量上限**：每世界最多持久化 `CHAT_HISTORY_LIMIT = 200` 条，超过时丢弃最旧消息；`id` 是每世界从 1 开始递增的整数，重载后继续。`view_snapshot` / `observation_snapshot` 的顶层 `chat` 是该 center actor 在 audience 中的最近 `CHAT_SNAPSHOT_LIMIT = 50` 条，按时间/id 正序；说话者自己的消息也在其中。`observation_snapshot` 的中心角色不存在时 `chat` 为空列表。
+- **读取**：`World.chat` 返回按顺序排列的只读 `ChatMessage` 元组；常量从 `adventure.chat` 或 `adventure.world` 导入。`chat` 是 format 5 的可选顶层键；旧存档缺少它时视为空聊天记录。
 
 ## 服务端 API v3
 
@@ -53,8 +60,8 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/world` | 世界元数据和全部角色 |
-| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures` 和该角色的 `inventory` |
-| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures` 和该角色的 `inventory` |
+| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`、最近可见 `chat` 和该角色的 `inventory` |
+| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`、最近可见 `chat` 和该角色的 `inventory` |
 | `POST /api/controllers` | 领取或创建角色，返回 controller token |
 | `POST /api/controllers/release` | 释放 controller |
 | `POST /api/actors/<actorId>/commands` | 对 controller 自己的角色执行 `move` / `say` / `interact` / `inventory` / `inventory_move` |
@@ -62,7 +69,7 @@
 
 `POST /api/controllers` 的字段：`kind`（必填）、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`。`actorId` 与 `reuse` 不能同时使用；`rename` 只能和 `actorId` 一起使用。controller 只能读取和命令自己的角色；host token 可以读取任意角色，但不能直接命令角色。
 
-会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）以及可见的 `entities`/`creatures` 列表。
+会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）、最近可见 `chat` 列表以及可见的 `entities`/`creatures` 列表。
 
 ## 物品栏、采集与花丛再生
 
@@ -138,6 +145,9 @@
       }
     ]
   },
+  "chat": [
+    {"id": 1, "at": 1760000000.0, "actorId": "…", "name": "Human", "kind": "human", "text": "你好", "x": 0, "y": 0, "audience": ["…"]}
+  ],
   "inventories": {
     "…": {
       "hotbar": [{"item": "flower_cluster", "count": 3}, null, null, null, null, null, null, null, null],
@@ -148,7 +158,7 @@
 }
 ```
 
-`entities`、`ecology`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体。**旧存档中已经 populated 的区块保持其原实体列表为权威，不补放 P3 的 rock/stump**；新生成的区块才按 P3 四类模块放置（缺少 `entities` 的旧存档仍全量按需生成，和全新世界一致）。`ecology` 带 `version`（P4b 当前写 2；仍可读 P2 version 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、区域 `foodWeb`（`FoodWeb.to_payload()`，创建时抽样，重载不重抽）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。P2 v1 区域没有保存 web，按 **legacy 区域原样保留、不补采样也不重抽**：forage/populations/agents 不丢失，之后保存的 version 2 也可以继续缺少 `foodWeb`。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体或生态数据无效会报 `SaveError`。
+`entities`、`ecology`、`chat`、`inventories` 和 `flower_regrowth` 都是 format 5 的可选顶层键。旧存档缺少它们时仍可加载：实体层在之后按区块惰性补全，生态区域在 view/observe 登记兴趣时按需生成，所有现有角色得到空物品栏，缺失的聊天记录视为空；新存档总是写出它们。**新存档不再写顶层 `creatures`**；旧存档里的 `creatures` 会被识别并忽略（旧动物数量不保留，这是 P2 已接受的取舍）。`entities` 的 `populatedChunks` 记录已经生成过静态实体的区块、`list` 保存当前实体。**旧存档中已经 populated 的区块保持其原实体列表为权威，不补放 P3 的 rock/stump**；新生成的区块才按 P3 四类模块放置（缺少 `entities` 的旧存档仍全量按需生成，和全新世界一致）。`ecology` 带 `version`（P4b 当前写 2；仍可读 P2 version 1），`local`/`macro` 列表保存区域 forage、区域人口单位（兔/狐为个体数，鸟为对数）、区域 `foodWeb`（`FoodWeb.to_payload()`，创建时抽样，重载不重抽）、该区域的 `agents`（个体投影，payload 与快照中的 `creatures` 对象一致）以及 macro 狐的 `homeLocal`。P2 v1 区域没有保存 web，按 **legacy 区域原样保留、不补采样也不重抽**：forage/populations/agents 不丢失，之后保存的 version 2 也可以继续缺少 `foodWeb`。`chat` 是过去 `CHAT_HISTORY_LIMIT` 条公开聊天记录；每条记录保存上述公共字段和内部 `audience`（可选；缺失时按仅说话者本人可见加载），新存档最多 200 条、超过丢弃最旧；`id` 每世界递增，加载后继续。`inventories` 按 `actorId` 保存每个角色的 9 格 hotbar + 27 格 backpack（空格为 `null`，堆叠为 `{"item", "count"}`）；`flower_regrowth` 保存已被采集花簇的 `"x,y"` 格子与墙钟再生时间（秒）。已存在的键若结构、物品、时间、实体、生态或 chat 数据无效会报 `SaveError`。
 
 运行时只读取 format 5；缺少 `worldId`、`worldName`、已注册的 `generator`、非空且 ID 不重复的 `actors` 列表或其它必需字段会直接报错。地块代码由 generator 的注册表校验；当前只注册 `terrain-v2`，`terrain-v1` 和 `empty-v1` 都不是兼容别名；`terrain-v1` 世界需先用 `python -m adventure.terrain.tools.migrate_worlds` 转换。旧版 `player`/`companion` 存档不在运行时迁移，也不读取 `saves/adventure.json` 这种单文件位置；世界只放在 `saves/worlds/<目录>/world.json`。
 
