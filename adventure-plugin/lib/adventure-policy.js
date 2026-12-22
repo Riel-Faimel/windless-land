@@ -1,11 +1,16 @@
 import { classifyNeighborhoodEvent } from './adventure-events.js'
 
-export const POLICY_VERSION = 3
+export const POLICY_VERSION = 4
 export const LEGACY_POLICY_VERSION = 2
+export const PREVIOUS_POLICY_VERSION = 3
 export const DEFAULT_WAKE_AT = 2
 export const MAX_COOLDOWN_MS = 300_000
-export const MAX_ATTENTION_RULES = 32
+// One slot is reserved for the built-in human-dialogue rule appended by the
+// v2/v3 migrations, so an old policy that already had the previous maximum of
+// 32 custom rules can still receive it without losing a rule.
+export const MAX_ATTENTION_RULES = 33
 export const MAX_SCRIPT_ACTIONS = 4
+export const DEFAULT_HUMAN_DIALOGUE_RULE_ID = 'default-human-dialogue'
 export const DEFAULT_RETENTION_MAX_EVENTS = 500
 export const MIN_RETENTION_MAX_EVENTS = 50
 export const MAX_RETENTION_MAX_EVENTS = 5000
@@ -14,6 +19,7 @@ export const EVENT_TYPES = Object.freeze([
   'actor_left',
   'actor_moved',
   'terrain_changed',
+  'actor_said',
 ])
 export const LEVEL_NAMES = Object.freeze({
   0: 'silent',
@@ -28,6 +34,9 @@ const DEFAULT_RULES = Object.freeze({
   actor_entered: Object.freeze({ level: 2, action: null, cooldownMs: 0 }),
   actor_left: Object.freeze({ level: 3, action: null, cooldownMs: 0 }),
   actor_moved: Object.freeze({ level: 1, action: null, cooldownMs: 0 }),
+  // Legacy fallback for dialogue: other AI speakers stay low/log-only. The
+  // built-in attention rule below promotes nearby HUMAN dialogue to L2 notify.
+  actor_said: Object.freeze({ level: 1, action: null, cooldownMs: 0 }),
   terrain_changed: Object.freeze({ level: 1, action: null, cooldownMs: 0 }),
 })
 
@@ -38,11 +47,26 @@ const LEGACY_DEFAULT_RULES = Object.freeze({
   terrain_changed: Object.freeze({ level: 2, action: null, cooldownMs: 0 }),
 })
 
+// Built-in default/migrated rule: a nearby human's dialogue wakes the AI at
+// L2/normal. It is appended after any existing user attentionRules so custom
+// rules keep their priority; without a match, other AI dialogue falls back to
+// the legacy actor_said L1 (logged, not notified).
+export const DEFAULT_HUMAN_DIALOGUE_RULE = Object.freeze({
+  id: DEFAULT_HUMAN_DIALOGUE_RULE_ID,
+  when: Object.freeze({
+    types: Object.freeze(['actor_said']),
+    actorKinds: Object.freeze(['human']),
+  }),
+  level: 2,
+  script: Object.freeze([]),
+  cooldownMs: 0,
+})
+
 export const DEFAULT_EVENT_POLICY = Object.freeze({
   version: POLICY_VERSION,
   wakeAt: DEFAULT_WAKE_AT,
   events: DEFAULT_RULES,
-  attentionRules: Object.freeze([]),
+  attentionRules: Object.freeze([DEFAULT_HUMAN_DIALOGUE_RULE]),
   retentionMaxEvents: DEFAULT_RETENTION_MAX_EVENTS,
 })
 
@@ -82,7 +106,7 @@ export function defaultPolicy() {
     version: POLICY_VERSION,
     wakeAt: DEFAULT_WAKE_AT,
     events,
-    attentionRules: [],
+    attentionRules: [cloneAttentionRule(DEFAULT_HUMAN_DIALOGUE_RULE)],
     retentionMaxEvents: DEFAULT_RETENTION_MAX_EVENTS,
   }
 }
@@ -311,10 +335,17 @@ export function normalizePolicy(value) {
   const rawVersion = input.version
   if (rawVersion !== undefined
     && rawVersion !== POLICY_VERSION
+    && rawVersion !== PREVIOUS_POLICY_VERSION
     && rawVersion !== LEGACY_POLICY_VERSION) {
     throw new Error(`unsupported event policy version ${String(rawVersion)}.`)
   }
   const legacy = rawVersion === undefined || rawVersion === LEGACY_POLICY_VERSION
+  // v3 added attentionRules but predates actor_said. Both older policy shapes
+  // receive the built-in human-dialogue rule (appended after existing custom
+  // rules) when they are normalized/migrated.
+  const needsDialogueMigration = rawVersion === undefined
+    || rawVersion === LEGACY_POLICY_VERSION
+    || rawVersion === PREVIOUS_POLICY_VERSION
   const wakeAt = input.wakeAt === undefined ? DEFAULT_WAKE_AT : normalizeWakeAt(input.wakeAt)
   const rawEvents = input.events === undefined ? {} : requireObject(input.events, 'events')
   for (const key of Object.keys(rawEvents)) {
@@ -336,6 +367,16 @@ export function normalizePolicy(value) {
   const attentionRules = input.attentionRules === undefined
     ? []
     : normalizeAttentionRules(input.attentionRules).map((rule) => cloneAttentionRule(rule))
+  // Older versions always get the dialogue rule appended. A current (v4)
+  // policy with an omitted attentionRules field means "use defaults"; an
+  // explicit [] is an intentional clear and stays empty.
+  if ((needsDialogueMigration || input.attentionRules === undefined)
+    && !attentionRules.some((rule) => rule.id === DEFAULT_HUMAN_DIALOGUE_RULE_ID)) {
+    attentionRules.push(cloneAttentionRule(DEFAULT_HUMAN_DIALOGUE_RULE))
+  }
+  if (attentionRules.length > MAX_ATTENTION_RULES) {
+    throw new Error(`attentionRules must contain at most ${MAX_ATTENTION_RULES} rules.`)
+  }
   const retentionMaxEvents = input.retentionMaxEvents === undefined
     ? DEFAULT_RETENTION_MAX_EVENTS
     : normalizeRetentionMaxEvents(input.retentionMaxEvents)
@@ -440,8 +481,11 @@ function terrainChangeMatches(mode, component) {
 export function attentionRuleMatches(rule, component) {
   const when = rule?.when || {}
   if (when.types !== undefined && !when.types.includes(component?.type)) return false
-  if (when.actorIds !== undefined && !when.actorIds.includes(component?.actorId)) return false
-  if (when.actorKinds !== undefined && !when.actorKinds.includes(component?.actor?.kind)) return false
+  if (when.actorIds !== undefined && !when.actorIds.includes(component?.actorId ?? component?.actor?.actorId)) return false
+  if (when.actorKinds !== undefined) {
+    const actorKind = component?.actor?.kind ?? component?.kind
+    if (!when.actorKinds.includes(actorKind)) return false
+  }
   if (when.terrainChange !== undefined
     && !terrainChangeMatches(when.terrainChange, component)) return false
   return true

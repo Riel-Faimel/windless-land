@@ -1,4 +1,9 @@
-import { relativePhrase, signed } from './adventure-format.js'
+import {
+  chatMessageIdKey,
+  normalizeChatMessages,
+  relativePhrase,
+  signed,
+} from './adventure-format.js'
 
 export const WATCH_RADIUS = 2
 
@@ -31,6 +36,14 @@ export function semanticFingerprint(component, self = null) {
       component?.actorId ?? null,
       point(component?.from),
       point(component?.to),
+      selfPart,
+    ])
+  }
+  if (type === 'actor_said') {
+    return JSON.stringify([
+      type,
+      component?.messageId ?? null,
+      component?.actorId ?? null,
       selfPart,
     ])
   }
@@ -114,6 +127,10 @@ export function snapshotNeighborhood(state, radius = WATCH_RADIUS) {
     self: { actorId: self.actorId, x: self.x, y: self.y },
     actors,
     terrain: snapshotTerrain(state, radius),
+    // Top-level public chat is already audience-filtered by the server; track
+    // all of it by message id so speakers outside the 5x5 movement radius still
+    // produce dialogue events. The first baseline simply records the history.
+    chat: normalizeChatMessages(state?.chat),
   }
 }
 
@@ -137,10 +154,38 @@ function terrainChanges(previous, current) {
  */
 export function detectNeighborhoodChange(previous, current) {
   if (!previous || !current) return null
-  if (previous.self.x !== current.self.x || previous.self.y !== current.self.y) {
-    return null
-  }
   const self = current.self
+  const previousChat = Array.isArray(previous.chat) ? previous.chat : []
+  const currentChat = Array.isArray(current.chat) ? current.chat : []
+  const previousChatIds = new Set(
+    previousChat
+      .filter((message) => message && typeof message === 'object')
+      .map((message) => chatMessageIdKey(message.id)),
+  )
+  const seenChatIds = new Set()
+  const chatChanges = []
+  for (const message of currentChat) {
+    if (!message || typeof message !== 'object') continue
+    const key = chatMessageIdKey(message.id)
+    if (previousChatIds.has(key) || seenChatIds.has(key)) continue
+    seenChatIds.add(key)
+    // Own messages never become events for the speaking agent.
+    if (message.actorId === self.actorId) continue
+    chatChanges.push(message)
+  }
+  if (previous.self.x !== current.self.x || previous.self.y !== current.self.y) {
+    // A move by the bound actor is a baseline refresh: suppress movement and
+    // terrain changes exactly as before, but do not lose new dialogue.
+    if (chatChanges.length === 0) return null
+    return {
+      type: 'nearby-change',
+      radius: current.radius,
+      self,
+      actorChanges: [],
+      terrainChanges: [],
+      chatChanges,
+    }
+  }
   const actorChanges = []
   for (const [actorId, actor] of Object.entries(current.actors)) {
     const before = previous.actors[actorId]
@@ -192,13 +237,14 @@ export function detectNeighborhoodChange(previous, current) {
     }
   }
   const terrain = terrainChanges(previous, current)
-  if (actorChanges.length === 0 && terrain.length === 0) return null
+  if (actorChanges.length === 0 && terrain.length === 0 && chatChanges.length === 0) return null
   return {
     type: 'nearby-change',
     radius: current.radius,
     self,
     actorChanges,
     terrainChanges: terrain,
+    chatChanges,
   }
 }
 
@@ -228,6 +274,27 @@ export function classifyNeighborhoodEvent(event) {
   }
   if (Array.isArray(event.terrainChanges) && event.terrainChanges.length > 0) {
     events.push({ type: 'terrain_changed', terrainChanges: event.terrainChanges })
+  }
+  for (const message of Array.isArray(event.chatChanges) ? event.chatChanges : []) {
+    if (!message || typeof message !== 'object') continue
+    events.push({
+      type: 'actor_said',
+      messageId: message.id,
+      actorId: message.actorId,
+      actor: {
+        actorId: message.actorId,
+        kind: message.kind,
+        name: message.name,
+        x: message.x,
+        y: message.y,
+      },
+      name: message.name,
+      kind: message.kind,
+      x: message.x,
+      y: message.y,
+      text: message.text,
+      at: message.at,
+    })
   }
   return events
 }
@@ -263,6 +330,27 @@ function describeActorEvent(entry, state) {
   const fromPhrase = self && entry.from ? relativePhrase(entry.from.x - self.x, entry.from.y - self.y) : null
   const toPhrase = self && entry.to ? relativePhrase(entry.to.x - self.x, entry.to.y - self.y) : null
   return `${name} moved within your watch area: (${entry.from.x}, ${entry.from.y}) -> (${entry.to.x}, ${entry.to.y})${toPhrase ? `, now ${toPhrase}` : ''}${fromPhrase ? ` (was ${fromPhrase})` : ''}.`
+}
+
+function describeSaidEvent(entry, state) {
+  const self = state?.self
+  const actor = {
+    actorId: entry.actorId ?? entry.actor?.actorId,
+    kind: entry.kind ?? entry.actor?.kind,
+    name: entry.name ?? entry.actor?.name,
+    x: entry.x ?? entry.actor?.x,
+    y: entry.y ?? entry.actor?.y,
+  }
+  const hasPosition = Number.isInteger(actor.x) && Number.isInteger(actor.y)
+  const position = hasPosition ? ` at (${actor.x}, ${actor.y})` : ''
+  const relative = hasPosition && self && Number.isInteger(self.x) && Number.isInteger(self.y)
+    ? `, ${relativePhrase(actor.x - self.x, actor.y - self.y)}`
+    : ''
+  const messageId = entry.messageId !== undefined && entry.messageId !== null
+    ? ` [msg:${entry.messageId}]`
+    : ''
+  const text = String(entry.text ?? '').replace(/[\r\n\t]+/g, ' ')
+  return `${actorLabel(actor)} said${position}${relative}${messageId}: "${text}"`
 }
 
 function describeOtherActors(state, limit = 8) {
@@ -324,6 +412,10 @@ export function formatEventNotifications(events, state) {
         lines.push(`  - (${change.x}, ${change.y}): ${describeTerrain(change.from)} -> ${describeTerrain(change.to)}`)
       }
       if (count > 8) lines.push(`  - ... and ${count - 8} more`)
+      continue
+    }
+    if (entry.type === 'actor_said') {
+      lines.push(`- [event:actor_said][level:${entry.level}]${special} ${describeSaidEvent(entry, state)}`)
       continue
     }
     if (typeof entry.type === 'string' && entry.type.startsWith('actor_')) {
