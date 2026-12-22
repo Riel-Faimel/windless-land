@@ -26,6 +26,7 @@ from adventure.client import (
     _parse_chat_messages,
 )
 from adventure.client_session import ClientSession
+from adventure.ecology import ECOLOGY_VERSION
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.terrain import VARIANTS_PER_TERRAIN, get_generator_appearance
 from adventure.tests._wire_http import write_session_file
@@ -874,6 +875,29 @@ def _chat_payload(
         "x": x,
         "y": y,
     }
+
+
+def _ecology_summary(**overrides) -> dict:
+    summary = {
+        "version": ECOLOGY_VERSION,
+        "knownLocalRegions": 7,
+        "macroRegions": 2,
+        "activeLocalRegions": 3,
+        "inactiveLocalRegions": 4,
+        "offlinePendingRegions": 2,
+        "interestRecords": 5,
+        "interestSequence": 8,
+        "interestEvictions": 2,
+        "offlineCatchups": 1,
+        "offlineAgentSteps": 4,
+        "offlineBirths": 2,
+        "offlineDeaths": 3,
+        "offlinePredationKills": 1,
+        "predatorMigrations": 1,
+        "migrationCooldowns": 1,
+    }
+    summary.update(overrides)
+    return summary
 
 
 class _ChatFakeWorld(_FakeWorld):
@@ -1772,6 +1796,145 @@ class ChatUiTests(_ChatUiTestMixin, _QtTestCase):
         self.assertIn("连接中断", self.window.chat_status_label.text())
 
 
+class EcologyDebugUiTests(_QtTestCase):
+    """F3 read-only ecology overlay: hidden by default, refresh only while open."""
+
+    def setUp(self) -> None:
+        self.actor = _actor("self", kind="human", name="我", x=0, y=0)
+        self.world = _FakeWorld([self.actor])
+        self.summary = _ecology_summary()
+        self.fetch_calls = 0
+
+        def fetch() -> dict:
+            self.fetch_calls += 1
+            return dict(self.summary)
+
+        self.fetch = fetch
+        self.world.fetch_ecology_debug = fetch
+        self.window = MainWindow(self.world)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.panel = self.window.ecology_debug_panel
+
+    def tearDown(self) -> None:
+        self.panel.stop()
+        self.window.close()
+        self.app.processEvents()
+
+    def _wait_until(self, predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            QTest.qWait(15)
+        return predicate()
+
+    def test_f3_toggles_hidden_overlay_refreshes_only_when_open(self) -> None:
+        self.assertFalse(self.panel.isVisible())
+        self.assertFalse(self.panel.body_label.isVisible())
+        self.assertIsNone(self.panel.summary)
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertTrue(self.panel.isVisible())
+        self.assertTrue(self.panel._refresh_timer.isActive())
+        self.assertEqual(self.panel._refresh_timer.interval(), 1000)
+        self.assertTrue(self._wait_until(lambda: self.panel.summary is not None))
+        self.assertIs(self.app.focusWidget(), self.canvas)
+        body = self.panel.body_label.text()
+        for token in (
+            "version 5",
+            "knownLocalRegions 7",
+            "macroRegions 2",
+            "activeLocalRegions 3",
+            "inactiveLocalRegions 4",
+            "offlinePendingRegions 2",
+            "offlineCatchups 1",
+            "offlineAgentSteps 4",
+            "offlineBirths 2",
+            "offlineDeaths 3",
+            "offlinePredationKills 1",
+            "interestRecords 5",
+            "interestSequence 8",
+            "interestEvictions 2",
+            "predatorMigrations 1",
+            "migrationCooldowns 1",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, body)
+        self.assertIn("已更新", self.panel.status_label.text())
+        self.assertEqual(self.fetch_calls, 1)
+
+        self.summary["activeLocalRegions"] = 4
+        self.panel._refresh_timer.timeout.emit()
+        self.assertTrue(
+            self._wait_until(lambda: self.panel.summary["activeLocalRegions"] == 4)
+        )
+        self.assertIn("activeLocalRegions 4", self.panel.body_label.text())
+        self.assertEqual(self.fetch_calls, 2)
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertFalse(self.panel.isVisible())
+        self.assertFalse(self.panel._refresh_timer.isActive())
+        self.assertFalse(self.panel._result_timer.isActive())
+        closed_calls = self.fetch_calls
+        self.summary["activeLocalRegions"] = 5
+        QTest.qWait(120)
+        self.assertEqual(self.fetch_calls, closed_calls)
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertTrue(self.panel.isVisible())
+        self.assertTrue(
+            self._wait_until(lambda: self.panel.summary["activeLocalRegions"] == 5)
+        )
+        self.assertEqual(self.fetch_calls, closed_calls + 1)
+        self.assertIn("activeLocalRegions 5", self.panel.body_label.text())
+        self.assertIs(self.app.focusWidget(), self.canvas)
+
+    def test_ecology_debug_error_is_readable_and_recovers(self) -> None:
+        def failing() -> dict:
+            raise OSError("生态调试服务不可用")
+
+        self.panel._fetch = failing
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertTrue(
+            self._wait_until(
+                lambda: "生态调试获取失败" in self.panel.status_label.text()
+            )
+        )
+        status = self.panel.status_label.text()
+        self.assertIn("生态调试服务不可用", status)
+        self.assertTrue(self.panel.isVisible())
+        self.assertIsNone(self.panel.summary)
+
+        self.panel._fetch = self.fetch
+        self.panel._refresh_timer.timeout.emit()
+        self.assertTrue(self._wait_until(lambda: self.panel.summary is not None))
+        self.assertIn("已更新", self.panel.status_label.text())
+        self.assertIn("version 5", self.panel.body_label.text())
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertFalse(self.panel.isVisible())
+
+    def test_f3_is_ignored_while_chat_composer_has_focus(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertFalse(self.panel.isVisible())
+        self.assertEqual(self.fetch_calls, 0)
+        QTest.keyClick(self.window.chat_input, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertTrue(self.panel.isVisible())
+        self.assertTrue(self._wait_until(lambda: self.panel.summary is not None))
+
+
 class _LiveChatUiTestBase(_ChatUiTestMixin, _QtTestCase):
     WORLD_NAME = "聊天 UI 端到端世界"
 
@@ -1849,6 +2012,31 @@ class ChatWorldEndToEndTests(_LiveChatUiTestBase):
         plain = self.window.chat_log.toPlainText()
         self.assertIn("DeepSeek", plain)
         self.assertIn("direct hello", plain)
+
+    def test_ecology_debug_panel_reads_real_summary_read_only(self) -> None:
+        if self.window._poll_timer is not None:
+            self.window._poll_timer.stop()
+        before_revision = self.world.revision
+        before_chunks = self.world.chunk_count
+        before_bytes = self.save_path.read_bytes()
+        panel = self.window.ecology_debug_panel
+        self.assertFalse(panel.isVisible())
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertTrue(panel.isVisible())
+        self.assertTrue(self._wait_until(lambda: panel.summary is not None))
+        self.assertEqual(panel.summary["version"], ECOLOGY_VERSION)
+        self.assertEqual(panel.summary["version"], 5)
+        self.assertIn("activeLocalRegions", panel.body_label.text())
+        self.assertIn("interestRecords", panel.body_label.text())
+        self.assertIs(self.app.focusWidget(), self.canvas)
+        self.assertEqual(self.world.revision, before_revision)
+        self.assertEqual(self.world.chunk_count, before_chunks)
+        self.assertEqual(self.save_path.read_bytes(), before_bytes)
+        QTest.keyClick(self.canvas, Qt.Key.Key_F3)
+        self.app.processEvents()
+        self.assertFalse(panel.isVisible())
+        self.assertFalse(panel._refresh_timer.isActive())
 
 
 class ChatSessionEndToEndTests(_LiveChatUiTestBase):

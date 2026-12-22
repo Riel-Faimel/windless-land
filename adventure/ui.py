@@ -3877,6 +3877,164 @@ def _chat_field(message: object, name: str, default=None):
     return getattr(message, name, default)
 
 
+class EcologyDebugPanel(QFrame):
+    """Compact read-only ecology diagnostics overlay, hidden until F3."""
+
+    REFRESH_INTERVAL_MS = 1000
+    RESULT_POLL_MS = 40
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        fetch=None,
+        refresh_interval_ms: int = REFRESH_INTERVAL_MS,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ecologyDebugPanel")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFixedWidth(390)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._fetch = fetch
+        self._refresh_interval_ms = max(50, int(refresh_interval_ms))
+        self.summary: dict | None = None
+        self._generation = 0
+        self._fetch_in_flight = False
+        self._results: queue.Queue = queue.Queue()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(4)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("生态调试 · 只读", self)
+        title.setObjectName("ecologyDebugTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(title)
+        header.addStretch(1)
+        hint = QLabel("F3 关闭", self)
+        hint.setObjectName("ecologyDebugHint")
+        hint.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(hint)
+        layout.addLayout(header)
+        self.body_label = QLabel("按 F3 获取生态摘要", self)
+        self.body_label.setObjectName("ecologyDebugBody")
+        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.body_label.setWordWrap(True)
+        layout.addWidget(self.body_label)
+        self.status_label = QLabel("尚未刷新", self)
+        self.status_label.setObjectName("ecologyDebugStatus")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+        self._result_timer = QTimer(self)
+        self._result_timer.setInterval(self.RESULT_POLL_MS)
+        self._result_timer.timeout.connect(self._drain_results)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(self._refresh_interval_ms)
+        self._refresh_timer.timeout.connect(self.refresh)
+        self.hide()
+
+    def start(self) -> None:
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self._result_timer.start()
+        self._refresh_timer.start()
+        self.refresh()
+
+    def stop(self) -> None:
+        self._refresh_timer.stop()
+        self._result_timer.stop()
+        self._generation += 1
+        self._fetch_in_flight = False
+        self.hide()
+
+    def refresh(self) -> bool:
+        if not self.isVisible() or self._fetch_in_flight:
+            return False
+        fetch = self._fetch
+        if not callable(fetch):
+            self._show_error("当前客户端不支持生态调试")
+            return False
+        self._fetch_in_flight = True
+        generation = self._generation
+        self.status_label.setStyleSheet("color: #cfe3d5;")
+        if self.summary is None:
+            self.status_label.setText("正在获取生态摘要…")
+        else:
+            self.status_label.setText("正在刷新生态摘要…")
+
+        def run() -> None:
+            try:
+                summary = fetch()
+            except Exception as error:  # noqa: BLE001 - delivered to the UI thread
+                self._results.put((generation, None, error))
+            else:
+                self._results.put((generation, summary, None))
+
+        threading.Thread(
+            target=run,
+            name="adventure-ecology-debug",
+            daemon=True,
+        ).start()
+        return True
+
+    def _drain_results(self) -> None:
+        while True:
+            try:
+                generation, summary, error = self._results.get_nowait()
+            except queue.Empty:
+                return
+            if generation != self._generation or not self.isVisible():
+                continue
+            self._fetch_in_flight = False
+            if error is not None:
+                self._show_error(error)
+                continue
+            try:
+                self._apply_summary(summary)
+            except Exception as error:  # noqa: BLE001 - malformed server payload
+                self._show_error(error)
+
+    def _show_error(self, error: object) -> None:
+        message = str(error) or type(error).__name__
+        self.status_label.setStyleSheet("color: #ffb38a;")
+        self.status_label.setText(f"生态调试获取失败：{message}")
+
+    def _apply_summary(self, summary: object) -> None:
+        if not isinstance(summary, dict):
+            raise ValueError("生态摘要格式无效")
+        self.summary = dict(summary)
+        values = self.summary
+
+        def value(key: str) -> object:
+            return values.get(key, "?")
+
+        self.body_label.setText(
+            f"version {value('version')}   ·   macroRegions {value('macroRegions')}\n"
+            f"knownLocalRegions {value('knownLocalRegions')}   ·   "
+            f"activeLocalRegions {value('activeLocalRegions')}   ·   "
+            f"inactiveLocalRegions {value('inactiveLocalRegions')}\n"
+            f"offlinePendingRegions {value('offlinePendingRegions')}   ·   "
+            f"offlineCatchups {value('offlineCatchups')}   ·   "
+            f"offlineAgentSteps {value('offlineAgentSteps')}\n"
+            f"offlineBirths {value('offlineBirths')}   ·   "
+            f"offlineDeaths {value('offlineDeaths')}   ·   "
+            f"offlinePredationKills {value('offlinePredationKills')}\n"
+            f"interestRecords {value('interestRecords')}   ·   "
+            f"interestSequence {value('interestSequence')}   ·   "
+            f"interestEvictions {value('interestEvictions')}\n"
+            f"predatorMigrations {value('predatorMigrations')}   ·   "
+            f"migrationCooldowns {value('migrationCooldowns')}"
+        )
+        self.status_label.setStyleSheet("color: #a9e6bf;")
+        self.status_label.setText(
+            f"已更新 {time.strftime('%H:%M:%S')} · 每 "
+            f"{self._refresh_interval_ms / 1000:g} 秒刷新（仅打开时）"
+        )
+
+
 class MainWindow(QMainWindow):
     connectionLost = Signal(str)
 
@@ -3914,6 +4072,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.canvas, 1)
         self._build_inventory_widgets(central, root)
         self._build_chat_widgets()
+        self.ecology_debug_panel = EcologyDebugPanel(
+            self.canvas,
+            fetch=getattr(self.world, "fetch_ecology_debug", None),
+        )
         root.addWidget(self._build_bottombar(central))
         self.canvas.worldChanged.connect(self._refresh_hud)
         self.canvas.worldError.connect(self._on_world_error)
@@ -4094,6 +4256,32 @@ class MainWindow(QMainWindow):
             selection-background-color: #327150;
         }
         QLabel#chatStatus {
+            color: #a9c6d8;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8pt;
+        }
+        QFrame#ecologyDebugPanel {
+            background-color: rgba(9, 17, 12, 235);
+            border: 1px solid #3a5243;
+            border-radius: 8px;
+        }
+        QLabel#ecologyDebugTitle {
+            color: #f1f7f2;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9pt;
+            font-weight: 600;
+        }
+        QLabel#ecologyDebugHint {
+            color: #7f9585;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8pt;
+        }
+        QLabel#ecologyDebugBody {
+            color: #d8e5da;
+            font-family: 'Cascadia Mono', 'Consolas';
+            font-size: 8pt;
+        }
+        QLabel#ecologyDebugStatus {
             color: #a9c6d8;
             font-family: 'Segoe UI', 'Microsoft YaHei UI';
             font-size: 8pt;
@@ -4290,7 +4478,7 @@ class MainWindow(QMainWindow):
         include_chat: bool = True,
     ) -> None:
         actions = list(getattr(self, "_inventory_actions", ()))
-        names = ["_map_action", "_help_action"]
+        names = ["_map_action", "_help_action", "_ecology_debug_action"]
         if include_chat:
             names.append("_chat_action")
         for name in names:
@@ -4541,6 +4729,12 @@ class MainWindow(QMainWindow):
         self._chat_action.setAutoRepeat(False)
         self._chat_action.triggered.connect(self._focus_chat_input)
         self.addAction(self._chat_action)
+
+        self._ecology_debug_action = QAction(self)
+        self._ecology_debug_action.setShortcut(QKeySequence("F3"))
+        self._ecology_debug_action.setAutoRepeat(False)
+        self._ecology_debug_action.triggered.connect(self._toggle_ecology_debug)
+        self.addAction(self._ecology_debug_action)
 
         # Window-level shortcuts keep the inventory keys working even while a
         # focusable button owns the focus. Tab in particular is otherwise eaten
@@ -4905,6 +5099,27 @@ class MainWindow(QMainWindow):
             self.activateWindow()
             self.canvas.setFocus()
 
+    # -------------------------------------------------------------- ecology debug UI
+
+    def _position_ecology_debug_panel(self) -> None:
+        panel = getattr(self, "ecology_debug_panel", None)
+        if panel is None:
+            return
+        panel.adjustSize()
+        x = max(8, self.canvas.width() - panel.width() - 12)
+        panel.move(x, 12)
+        if panel.isVisible():
+            panel.raise_()
+
+    def _toggle_ecology_debug(self) -> None:
+        panel = self.ecology_debug_panel
+        if panel.isVisible():
+            panel.stop()
+            return
+        self._position_ecology_debug_panel()
+        panel.start()
+        self._position_ecology_debug_panel()
+
     def _show_help(self) -> None:
         QMessageBox.information(
             self,
@@ -4917,6 +5132,7 @@ class MainWindow(QMainWindow):
             "点击物品格：先点来源格再点目标格，整堆移动；同物品合并到堆叠上限，不同物品交换\n"
             f"M：打开/关闭本地地图（以玩家为中心显示 {MAP_VIEW_MAX_WIDTH}×{MAP_VIEW_MAX_HEIGHT} 格，"
             "地图窗口内按 M 或 Esc 关闭，并会自动刷新）\n"
+            "F3：打开/关闭生态调试只读浮层（仅打开时约每秒刷新，关闭即停；不抢焦点）\n"
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "F1 或“?”：操作说明\n\n"
             "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"
@@ -4950,9 +5166,11 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         self._position_backpack_panel()
         self._position_chat_panel()
+        self._position_ecology_debug_panel()
         QTimer.singleShot(0, self.canvas.setFocus)
         QTimer.singleShot(0, self._position_backpack_panel)
         QTimer.singleShot(0, self._position_chat_panel)
+        QTimer.singleShot(0, self._position_ecology_debug_panel)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
@@ -4960,8 +5178,11 @@ class MainWindow(QMainWindow):
             self._position_backpack_panel()
         if hasattr(self, "chat_panel"):
             self._position_chat_panel()
+        self._position_ecology_debug_panel()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if hasattr(self, "ecology_debug_panel"):
+            self.ecology_debug_panel.stop()
         if self.map_window is not None:
             self.map_window.close()
         for timer in (

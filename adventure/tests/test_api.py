@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from adventure.api import API_VERSION, GameApiServer
+from adventure.ecology import ECOLOGY_VERSION
 from adventure.tests._wire_http import WireHttpClient
 from adventure.world import World
 
@@ -221,6 +222,7 @@ class GameApiTests(unittest.TestCase):
         for method, path, body, caller in (
             ("GET", f"/api/world/view?center={self.actor_id}", None, token),
             ("GET", f"/api/world/observe?center={self.actor_id}", None, token),
+            ("GET", "/api/world/ecology", None, token),
             ("POST", f"/api/actors/{self.actor_id}/commands", {"action": "move", "dx": 1, "dy": 0}, token),
             ("POST", "/api/controllers", {"kind": "ai"}, self.host),
         ):
@@ -236,6 +238,61 @@ class GameApiTests(unittest.TestCase):
             headers={"X-Adventure-World": self.world.world_id},
         )
         self.assertEqual(status, 200)
+
+    def test_ecology_debug_route_is_authorized_read_only_and_small(self) -> None:
+        expected_keys = {
+            "version",
+            "knownLocalRegions",
+            "macroRegions",
+            "activeLocalRegions",
+            "inactiveLocalRegions",
+            "offlinePendingRegions",
+            "interestRecords",
+            "interestSequence",
+            "interestEvictions",
+            "offlineCatchups",
+            "offlineAgentSteps",
+            "offlineBirths",
+            "offlineDeaths",
+            "offlinePredationKills",
+            "predatorMigrations",
+            "migrationCooldowns",
+        }
+        status, denied = self.request("GET", "/api/world/ecology", token="")
+        self.assertEqual(status, 401)
+        _, human = self.claim({"kind": "human", "reuse": True})
+
+        before_summary = self.world.ecology.debug_summary()
+        before_revision = self.world.revision
+        before_chunks = self.world.chunk_count
+        before_actors = self.world.actor_count
+        before_bytes = self.save_path.read_bytes()
+        status, result = self.request(
+            "GET",
+            "/api/world/ecology",
+            token=human["token"],
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        ecology = result["ecology"]
+        self.assertEqual(set(ecology), expected_keys)
+        self.assertEqual(ecology["version"], ECOLOGY_VERSION)
+        self.assertEqual(ecology["version"], 5)
+        for key, value in ecology.items():
+            self.assertIsInstance(value, int)
+            self.assertNotIsInstance(value, bool)
+            self.assertGreaterEqual(value, 1 if key == "version" else 0)
+        after_summary = self.world.ecology.debug_summary()
+        self.assertEqual(after_summary, before_summary)
+        self.assertEqual(self.world.revision, before_revision)
+        self.assertEqual(self.world.chunk_count, before_chunks)
+        self.assertEqual(self.world.actor_count, before_actors)
+        self.assertEqual(self.save_path.read_bytes(), before_bytes)
+
+        status, host_result = self.request("GET", "/api/world/ecology")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(host_result["ecology"]), expected_keys)
+        self.assertEqual(host_result["ecology"]["version"], ECOLOGY_VERSION)
 
     def test_observe_is_compact_and_long_poll_wakes_on_change(self) -> None:
         _, human = self.claim({"kind": "human", "reuse": True})

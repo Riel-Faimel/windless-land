@@ -211,6 +211,12 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
                 return
             self._dispatch(self._world)
             return
+        if parsed.path == "/api/world/ecology":
+            principal = self._authorize(allow_host=True, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            self._dispatch(self._ecology_debug)
+            return
         if parsed.path == "/api/world/view":
             principal = self._authorize(allow_host=True, allow_controller=True)
             if principal is None or not self._require_world():
@@ -325,6 +331,13 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
 
     def _world(self) -> None:
         self._send_wire(200, {"ok": True, "world": self.server.world.world_snapshot()})
+
+    def _ecology_debug(self) -> None:
+        """Read-only ecology diagnostics; does not register interest or tick."""
+        self._send_wire(
+            200,
+            {"ok": True, "ecology": self.server.world.ecology.debug_summary()},
+        )
 
     def _view(
         self,

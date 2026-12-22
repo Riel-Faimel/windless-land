@@ -95,19 +95,21 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 桌面客户端的正式入口在首次同步加入、取得初始视野后，把后续网络操作交给后台线程：
 
-- `remote_worker.py` 的 `RemoteWorker` 只有一个守护线程，按顺序执行队列中的视野请求、移动命令和通用命令（`queue_command`）；所有 HTTP 请求都通过 `_request_json` 发出。UI 线程通过 `poll()` 取回 `ViewEvent` / `MoveEvent` / `CommandEvent`，不会等待服务端。
+- `remote_worker.py` 的 `RemoteWorker` 只有一个守护线程，按顺序执行队列中的视野请求、移动命令、通用命令（`queue_command`）和只读生态摘要请求（`queue_ecology_debug`）；所有 HTTP 请求都通过二进制 `_request_wire` 发出。UI 线程通过 `poll()` 取回 `ViewEvent` / `MoveEvent` / `CommandEvent` / `EcologyEvent`，不会等待服务端。
 - `client_session.py` 的 `ClientSession` 在 UI 线程维护权威自身位置和最多 3 个未确认预测步。每次移动先更新本地预测并排队发送一个单步命令；命令确认后按权威位置重新计算剩余预测，被地形或角色挡住时回滚并记录对应方向的重试冷却。确认顺序由 worker 的单线程队列保证。
 - `ClientSession.queue_command(command)` 走同一顺序队列发送 `interact` / `inventory_move` / `inventory` 等非移动命令，不阻塞 UI、不影响移动预测。`CommandEvent` 返回后，`_apply_command` 用响应里的权威 `inventory` / `revision` 更新 `RemoteWorld`，通过 `on_command_result` 通知窗口显示提示，并请求一次新视野以尽快拿到花丛/地块变化。`RemoteWorld._apply_state` 也解析 view 顶层的 `inventory`；缺少该键时保留最近一次已知物品栏。
 - 视野请求由 `ClientSession` 限频：默认最多约 0.5 秒一次，且始终最多一个在途；后台视野请求比可见视口多取 8 格边距，用来覆盖未确认预测和两次同步之间的移动。每次移动不再顺手请求整张视野，也不会因为按键自动重复发请求。
 - 预测窗口满、处于障碍冷却或正在重同步时只做本地重试计时，不发网络请求。窗口内未确认命令最多为 3 个，worker 一次只发送一个请求。
 - 网络错误不会让客户端退出：视野请求失败后下次限频重试并显示同步状态；移动命令失败（可能服务端已执行，也可能没有）时清空预测并请求一次新视野作为权威纠正，不盲目重发命令。默认单次 HTTP 超时为 30 秒，避免把慢区块生成误判成断线。
 - 没有 background session 时，`MainWindow` 仍可使用同步 `RemoteWorld` 路径（测试和截图脚本）。正式客户端始终通过 `run_client` 创建带 worker 的 `ClientSession`。
+- F3 打开/关闭紧凑只读生态调试浮层（默认隐藏）：仅打开时约每秒在后台线程请求 `GET /api/world/ecology`（`RemoteWorld.fetch_ecology_debug()`），关闭即停；不抢焦点、不阻塞输入、不影响地图/背包/聊天。`RemoteWorker.queue_ecology_debug()` 也提供异步 `EcologyEvent` 路径。
 
 ## 服务端和 API v4
 
 - **`GET /api/world`**：世界元数据、`worldId`、`worldName` 和全部角色。
 - **`GET /api/world/view?center=&width=&height=`**：以 center 角色为中心的完整视野和全部角色。
 - **`GET /api/world/observe?center=&radius=&since=&waitMs=`**：紧凑观察，支持 revision 长轮询。
+- **`GET /api/world/ecology`**：只读生态调试摘要（`EcologyManager.debug_summary()`），host/controller 均可并受世界头守卫；不触发模拟、不登记兴趣、不写盘。
 - **`POST /api/controllers`**：host token 创建 controller。请求字段为 `kind`、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`；返回 controller token。
 - **`POST /api/controllers/release`**：controller token 释放自身。
 - **`POST /api/actors/<actorId>/commands`**：controller 对自己的角色执行统一命令。

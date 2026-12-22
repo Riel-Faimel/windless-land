@@ -597,6 +597,24 @@ class RemoteWorld:
             raise RemoteWorldError("服务端返回了无效的地图状态。")
         return state
 
+    def fetch_ecology_debug(self) -> dict[str, Any]:
+        """Read the small read-only ecology diagnostics summary over the wire.
+
+        No view, interest, prediction or inventory cache is changed by this
+        request.
+        """
+        token = self._require_controller()
+        payload = self._request(
+            "GET",
+            "/api/world/ecology",
+            token=token,
+            expected_world=True,
+        )
+        ecology = payload.get("ecology")
+        if not isinstance(ecology, dict):
+            raise RemoteWorldError("服务端返回了无效的生态调试摘要。")
+        return ecology
+
     def command(self, command: dict[str, Any]) -> dict[str, Any]:
         """Send one generic actor command and return the server response.
 

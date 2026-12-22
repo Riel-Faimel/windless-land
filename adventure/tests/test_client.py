@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from adventure.api import API_VERSION, GameApiServer
+from adventure.ecology import ECOLOGY_VERSION
 from adventure.client import (
     MAP_VIEW_MAX_HEIGHT,
     MAP_VIEW_MAX_WIDTH,
@@ -327,6 +328,81 @@ class RemoteWorldTests(unittest.TestCase):
             with self.subTest(width=width, height=height):
                 with self.assertRaises(ValueError):
                     remote.fetch_map(width, height)
+
+    def test_fetch_ecology_debug_is_a_read_only_binary_summary(self) -> None:
+        remote = RemoteWorld(self.session_file)
+        remote.join_as_human()
+        remote.refresh_view(21, 11)
+        before_view = copy.deepcopy(remote._view)
+        before_state = (
+            remote.x,
+            remote.y,
+            remote.steps,
+            remote.revision,
+            remote.actor_count,
+            remote.entity_count,
+            remote.creature_count,
+            remote.chat_count,
+        )
+        before_inventory = copy.deepcopy(remote.inventory)
+        before_summary = self.world.ecology.debug_summary()
+        before_world_state = (
+            self.world.revision,
+            self.world.chunk_count,
+            self.world.actor_count,
+        )
+        before_bytes = self.save_path.read_bytes()
+
+        summary = remote.fetch_ecology_debug()
+        self.assertIsInstance(summary, dict)
+        self.assertEqual(
+            set(summary),
+            {
+                "version",
+                "knownLocalRegions",
+                "macroRegions",
+                "activeLocalRegions",
+                "inactiveLocalRegions",
+                "offlinePendingRegions",
+                "interestRecords",
+                "interestSequence",
+                "interestEvictions",
+                "offlineCatchups",
+                "offlineAgentSteps",
+                "offlineBirths",
+                "offlineDeaths",
+                "offlinePredationKills",
+                "predatorMigrations",
+                "migrationCooldowns",
+            },
+        )
+        self.assertEqual(summary["version"], ECOLOGY_VERSION)
+        self.assertEqual(summary["version"], 5)
+        self.assertEqual(remote._view, before_view)
+        self.assertEqual(
+            (
+                remote.x,
+                remote.y,
+                remote.steps,
+                remote.revision,
+                remote.actor_count,
+                remote.entity_count,
+                remote.creature_count,
+                remote.chat_count,
+            ),
+            before_state,
+        )
+        self.assertEqual(remote.inventory, before_inventory)
+        self.assertEqual(self.world.ecology.debug_summary(), before_summary)
+        self.assertEqual(
+            (
+                self.world.revision,
+                self.world.chunk_count,
+                self.world.actor_count,
+            ),
+            before_world_state,
+        )
+        self.assertEqual(self.save_path.read_bytes(), before_bytes)
 
     def test_multiple_clients_get_distinct_actors_and_reuse_unclaimed(self) -> None:
         first = RemoteWorld(self.session_file)

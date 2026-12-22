@@ -51,9 +51,22 @@ class CommandEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class EcologyEvent:
+    """Result of one read-only ecology debug summary request."""
+
+    ecology: dict[str, Any] | None
+    error: BaseException | None
+
+
+@dataclass(frozen=True, slots=True)
 class _ViewJob:
     cols: int
     rows: int
+
+
+@dataclass(frozen=True, slots=True)
+class _EcologyJob:
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +154,23 @@ class RemoteConnection:
             timeout=info.timeout,
         )
 
+    def ecology_debug(self) -> dict[str, Any]:
+        """Read the small binary ecology diagnostics summary (no view/interest changes)."""
+        info = self.info
+        payload = _request_wire(
+            info.base_url,
+            self._opener,
+            "GET",
+            "/api/world/ecology",
+            token=info.controller_token,
+            world_id=info.world_id,
+            timeout=info.timeout,
+        )
+        ecology = payload.get("ecology")
+        if not isinstance(ecology, dict):
+            raise RemoteWorldError("服务端返回了无效的生态调试摘要。")
+        return ecology
+
 
 class RemoteWorker:
     """Single background thread executing queued view, move and generic command jobs in order."""
@@ -158,7 +188,9 @@ class RemoteWorker:
         self.connection = connection
         self._name = name
         self._jobs: queue.Queue[Any] = queue.Queue()
-        self._events: queue.Queue[ViewEvent | MoveEvent | CommandEvent] = queue.Queue()
+        self._events: queue.Queue[
+            ViewEvent | MoveEvent | CommandEvent | EcologyEvent
+        ] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
 
@@ -199,7 +231,15 @@ class RemoteWorker:
             raise TypeError("command must be a dict")
         self._jobs.put(_CommandJob(int(request_id), dict(command)))
 
-    def poll(self) -> list[ViewEvent | MoveEvent | CommandEvent]:
+    def queue_ecology_debug(self) -> None:
+        """Queue one read-only ecology diagnostics request."""
+        if not callable(getattr(self.connection, "ecology_debug", None)):
+            raise TypeError(
+                "connection must provide ecology_debug() for ecology diagnostics"
+            )
+        self._jobs.put(_EcologyJob())
+
+    def poll(self) -> list[ViewEvent | MoveEvent | CommandEvent | EcologyEvent]:
         """Return all completed events without blocking the caller."""
         events: list[ViewEvent | MoveEvent | CommandEvent] = []
         while True:
@@ -246,10 +286,18 @@ class RemoteWorker:
                     self._events.put(CommandEvent(job.request_id, None, error))
                 else:
                     self._events.put(CommandEvent(job.request_id, payload, None))
+            elif isinstance(job, _EcologyJob):
+                try:
+                    ecology = self.connection.ecology_debug()
+                except BaseException as error:  # noqa: BLE001 - delivered to the UI
+                    self._events.put(EcologyEvent(None, error))
+                else:
+                    self._events.put(EcologyEvent(ecology, None))
 
 
 __all__ = [
     "CommandEvent",
+    "EcologyEvent",
     "MoveEvent",
     "RemoteConnection",
     "RemoteWorker",
