@@ -14,7 +14,7 @@ Windless Land 是一个本地运行的 AI 共同生活冒险原型：多个真�
 - **多 AI 插件**：`adventure-plugin/` 为每个 AI 绑定自己的角色和注意力/事件策略，提供八个 `adventure_*` 工具（含 `adventure_interact` / `adventure_inventory` / `adventure_events`）。所有 watcher 语义事件在注意力筛选前写入按绑定持久化的日志（默认保留最近 500 条，`adventure_events` 可查询低等级/重复记录并覆写单条等级）；`attentionRules` 首条匹配决定低等级跑声明式 script 或高等级/`[special]` 通知，旧 per-type 规则保留为回退。新增 `actor_said` 对话事件：从 `state.chat` 的新公共消息按 message id 独立检测（自己的发言不触发，聊天听众可超出 5×5 移动半径）；默认/迁移策略末尾的内置规则让附近人类发言以 L2 通知、其他 AI 发言只低等级记录，`adventure_get_state` 显示最近聊天上下文，可用 `adventure_say` 简短回复。服务端使用 API v3 的紧凑观察和长轮询。
 - **客户端体验**：地形样式、四套变体、涉水动画（湿地和小溪只放慢客户端动画，不改变服务端移动）、实体/生物绘制和多角色显示。底部常驻 9 格物品栏，Tab/I 打开 27 格背包，E 采集身边的树莓或花簇，点击物品格移动/合并/交换，数字键 1-9 选择物品栏格。网络请求在后台线程执行，移动有最多 3 步的本地预测并由服务端纠正，采集和整理物品也走异步通用命令通路；视野按低频率合并同步，不会因慢区块生成阻塞界面或逐键发请求。
 - **存档与迁移**：format 5 世界存档；新增可选的 `entities` / `creatures`、`inventories`（所有角色物品栏）和 `flower_regrowth`（花丛再生时间戳）顶层键，旧存档缺少时按空状态读取并在之后惰性补全。旧的 `terrain-v1` 世界用一次性迁移工具备份并转换为 `terrain-v2`。
-- **Windows 打包**：PyInstaller 单文件 `dist\YamAdventure.exe`（管理界面、服务端、客户端三种模式）以及 MSIX 布局。
+- **Windows 打包**：PyInstaller onedir `dist\YamAdventure.exe` + `dist\_internal\`（管理界面、服务端、客户端三种模式）以及 MSIX 布局；启动时两者必须保持相邻。
 
 ## 运行
 

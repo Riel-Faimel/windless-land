@@ -1,7 +1,7 @@
 # MSIX packaging
 
 The manifest in this directory describes a full-trust desktop MSIX that launches
-the same single-file executable built by `packaging/adventure.spec`. It follows
+the same onedir executable built by `packaging/adventure.spec`. It follows
 the standard desktop package pattern (`Windows.FullTrustApplication` +
 `runFullTrust`); see Microsoft's [MSIX manual conversion guide](https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-manual-conversion).
 
@@ -17,9 +17,11 @@ This produces:
 
 ```text
 dist\YamAdventure.exe
+dist\_internal\
 dist\msix\
 ├─ AppxManifest.xml
 ├─ YamAdventure.exe
+├─ _internal\
 └─ Assets\
 ```
 
@@ -27,8 +29,8 @@ dist\msix\
 
 ## Package with MSIX Packaging Tool
 
-1. Build the payload with `-Msix` (or copy `YamAdventure.exe`, this
-   `AppxManifest.xml`, and the `Assets` directory into one folder yourself).
+1. Build the payload with `-Msix` (or copy `YamAdventure.exe`, `_internal\`,
+   this `AppxManifest.xml`, and the `Assets` directory into one folder yourself).
 2. In **MSIX Packaging Tool**, create a package from that folder/application.
    You can also use the tool's Package Editor to open this folder and replace
    its generated manifest with `AppxManifest.xml`.
@@ -64,12 +66,11 @@ searches the source checkout's `saves/` and the `Documents\YamAdventure\saves`
 fallback for its session file; for a custom location, set
 `YAM_ADVENTURE_DATA_DIR` or `YAM_ADVENTURE_SESSION_FILE` for the DSH process.
 
-The executable is a PyInstaller one-file build. The manager, server and client
-are the same file; the manager invokes child processes as
+The executable is a PyInstaller onedir build. The manager, server and client
+are the same executable; the manager invokes child processes as
 `YamAdventure.exe server ...` and `YamAdventure.exe client ...`, and can open
 additional local player windows. Do not rename the executable after packaging
 unless you also update `Application/@Executable`.
 
-On Windows a one-file PyInstaller executable extracts its runtime under `%TEMP%`.
-If a restricted launcher reports “Could not create temporary directory”, set
-`TEMP` and `TMP` to a writable folder for that launch before starting the app.
+The `_internal\` directory must remain next to `YamAdventure.exe`; unlike a
+one-file build, onedir does not extract its runtime under `%TEMP%`.
