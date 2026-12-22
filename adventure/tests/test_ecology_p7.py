@@ -470,7 +470,7 @@ class P7PersistenceMigrationTests(_P7TestCase):
         world.tick(BASE + 1.0)
         world.save()
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["ecology"]["version"], 4)
+        self.assertEqual(payload["ecology"]["version"], 5)
         payload_bird = payload["ecology"]["local"][0]["agents"][0]
         for field in (
             "energy", "age", "genes", "state", "stateUntil",
@@ -545,7 +545,7 @@ class P7PersistenceMigrationTests(_P7TestCase):
                 )
                 world.save()
                 saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["ecology"]["version"], 4)
+                self.assertEqual(saved["ecology"]["version"], 5)
 
 
 class P7DefaultDynamicsTests(_P7TestCase):

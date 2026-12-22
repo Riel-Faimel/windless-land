@@ -28,6 +28,15 @@ def _positive_finite(value: object, label: str) -> float:
     return number
 
 
+def _nonnegative_finite(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise ValueError(f"{label} must be finite and non-negative")
+    return number
+
+
 @dataclass(frozen=True, slots=True)
 class InterestRecord:
     last_at: float
@@ -47,6 +56,7 @@ class InterestTracker:
         self._max_active = self._validate_max(max_active_local_regions)
         self._records: dict[RegionKey, InterestRecord] = {}
         self._sequence = 0
+        self._evictions = 0
 
     @staticmethod
     def _validate_max(value: object) -> int:
@@ -88,6 +98,27 @@ class InterestTracker:
         self.prune(now)
         return dict(self._records)
 
+    def peek_active_keys(self, now: float) -> tuple[RegionKey, ...]:
+        """Non-mutating active view for read-only diagnostics."""
+        return tuple(
+            sorted(
+                (
+                    key
+                    for key, record in self._records.items()
+                    if now < record.last_at + self._ttl_seconds
+                ),
+                key=self._order,
+            )
+        )
+
+    def peek_records(self, now: float) -> dict[RegionKey, InterestRecord]:
+        """Non-mutating snapshot of records alive at *now*."""
+        return {
+            key: record
+            for key, record in self._records.items()
+            if now < record.last_at + self._ttl_seconds
+        }
+
     def is_active(self, key: RegionKey, now: float) -> bool:
         if self._records.get(key) is None:
             return False
@@ -116,7 +147,113 @@ class InterestTracker:
             ),
         )[0]
         del self._records[oldest]
+        self._evictions += 1
         return oldest
+
+    @property
+    def sequence(self) -> int:
+        """Monotonic touch sequence, used for deterministic eviction order."""
+        return self._sequence
+
+    @property
+    def evictions(self) -> int:
+        """Total number of deterministic cap evictions (including restores)."""
+        return self._evictions
+
+    def clear(self) -> int:
+        """Drop all records; return how many were present."""
+        removed = len(self._records)
+        self._records.clear()
+        self._sequence = 0
+        return removed
+
+    def to_payload(self) -> dict[str, object]:
+        """Serialize records and the cap/sequence needed for deterministic resume."""
+        return {
+            "ttlSeconds": self._ttl_seconds,
+            "maxActiveLocalRegions": self._max_active,
+            "sequence": self._sequence,
+            "evictions": self._evictions,
+            "records": [
+                {
+                    "x": key.x,
+                    "y": key.y,
+                    "lastAt": record.last_at,
+                    "sequence": record.sequence,
+                }
+                for key, record in sorted(
+                    self._records.items(), key=lambda item: self._order(item[0])
+                )
+            ],
+        }
+
+    def restore_payload(
+        self, payload: object, *, now: float | None = None
+    ) -> tuple[RegionKey, ...]:
+        """Restore saved records and cap; optionally prune at *now*.
+
+        Old ecology versions have no interest object and therefore start empty.
+        Invalid structures raise ``ValueError`` for the enclosing SaveError path.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("interest payload must be an object")
+        raw_ttl = payload.get("ttlSeconds")
+        raw_max = payload.get("maxActiveLocalRegions")
+        if raw_ttl is not None:
+            self._ttl_seconds = _positive_finite(raw_ttl, "interest ttlSeconds")
+        if raw_max is not None:
+            self._max_active = self._validate_max(raw_max)
+        raw_sequence = payload.get("sequence", 0)
+        if (
+            isinstance(raw_sequence, bool)
+            or not isinstance(raw_sequence, int)
+            or raw_sequence < 0
+        ):
+            raise ValueError("interest sequence must be a non-negative integer")
+        raw_evictions = payload.get("evictions", 0)
+        if (
+            isinstance(raw_evictions, bool)
+            or not isinstance(raw_evictions, int)
+            or raw_evictions < 0
+        ):
+            raise ValueError("interest evictions must be a non-negative integer")
+        raw_records = payload.get("records", [])
+        if not isinstance(raw_records, list):
+            raise ValueError("interest records must be a list")
+        records: dict[RegionKey, InterestRecord] = {}
+        max_seen_sequence = raw_sequence
+        for item in raw_records:
+            if not isinstance(item, dict):
+                raise ValueError("interest record must be an object")
+            x, y = item.get("x"), item.get("y")
+            if (
+                isinstance(x, bool)
+                or not isinstance(x, int)
+                or isinstance(y, bool)
+                or not isinstance(y, int)
+            ):
+                raise ValueError("interest record x/y must be integers")
+            last_at = _nonnegative_finite(
+                item.get("lastAt"), "interest record lastAt"
+            )
+            record_sequence = item.get("sequence")
+            if (
+                isinstance(record_sequence, bool)
+                or not isinstance(record_sequence, int)
+                or record_sequence < 0
+            ):
+                raise ValueError("interest record sequence must be non-negative")
+            key = RegionKey("local", x, y)
+            if key in records:
+                raise ValueError("duplicate interest record region")
+            records[key] = InterestRecord(last_at, record_sequence)
+            max_seen_sequence = max(max_seen_sequence, record_sequence)
+        self._records = records
+        self._sequence = max_seen_sequence
+        self._evictions = raw_evictions
+        while len(self._records) > self._max_active:
+            self._evict_oldest()
+        return self.prune(now) if now is not None else ()
 
     # -------------------------------------------------------------- updates
 

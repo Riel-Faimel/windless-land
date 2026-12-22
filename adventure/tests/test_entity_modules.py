@@ -560,7 +560,7 @@ class EntityPersistenceTests(_EntityP3TestCase):
         world.save()
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["format"], 5)
-        self.assertEqual(payload["ecology"]["version"], 4)
+        self.assertEqual(payload["ecology"]["version"], 5)
         self.assertNotIn("creatures", payload)
         saved_kinds = {item["kind"] for item in payload["entities"]["list"]}
         self.assertEqual(saved_kinds, set(ENTITY_KINDS))

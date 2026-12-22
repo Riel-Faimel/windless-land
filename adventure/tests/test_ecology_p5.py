@@ -646,6 +646,9 @@ class P5PredationTests(_P5TestCase):
                 (("grassx", "grazerx"), ("grazerx", "predatorx")),
             ),
         )
+        # P8 has migration; pin this P5 death/no-refill scenario so it does not
+        # move to a generated host with prey.
+        macro["migrationCooldown"] = {"predatorx": 10**12}
         world = self._world(_payload([local], [macro]))
         result = self._activate_and_tick(world, 1.0)
         macro_state = world.ecology.region_state(RegionKey("macro", 0, 0))
@@ -829,7 +832,7 @@ class P5MigrationPersistenceTests(_P5TestCase):
         world.save()
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["format"], 5)
-        self.assertEqual(payload["ecology"]["version"], 4)
+        self.assertEqual(payload["ecology"]["version"], 5)
         self.assertNotIn("creatures", payload)
         agents = payload["ecology"]["local"][0]["agents"]
         self.assertTrue(all("energy" in a and "age" in a and "genes" in a for a in agents))
@@ -898,7 +901,7 @@ class P5MigrationPersistenceTests(_P5TestCase):
                     interest_ttl_seconds=1e12, max_active_local_regions=16
                 ),
             )
-            self.assertEqual(loaded.ecology.to_payload()["version"], 4)
+            self.assertEqual(loaded.ecology.to_payload()["version"], 5)
             state = loaded.ecology.region_state(RegionKey("local", 0, 0))
             migrated = state.agents.get("grazerx:0:0:0:0")
             self.assertIsNotNone(migrated)

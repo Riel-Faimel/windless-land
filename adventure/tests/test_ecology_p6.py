@@ -311,10 +311,8 @@ class P6DefaultDynamicsTests(unittest.TestCase):
                 if initial_foxes > 0:
                     self.assertGreater(checkpoints[10][1], 0)
                     self.assertGreater(checkpoints[30][1], 0)
-                else:
-                    # first has no macro target initially and must not be
-                    # refilled later by the old P2 target.
-                    self.assertEqual(checkpoints[60][1], 0)
+                # P8 migration may bring a real fox from another host in the
+                # same macro; a zero initial count is not a target refill.
                 self.assertGreater(checkpoints[60][0], 0)
                 # Populations fluctuate/sparsely change rather than being the
                 # fixed initial constant.
@@ -338,7 +336,7 @@ class P6PersistenceTests(unittest.TestCase):
         import json
 
         payload = json.loads(saved)
-        self.assertEqual(payload["ecology"]["version"], 4)
+        self.assertEqual(payload["ecology"]["version"], 5)
         self.assertEqual(payload["format"], 5)
         loaded = World.load(
             world.save_path,

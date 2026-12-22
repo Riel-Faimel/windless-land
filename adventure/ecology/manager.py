@@ -39,6 +39,8 @@ from ..seeds import seed_value
 from ..terrain import chunk_key, parse_chunk_key
 from ..terrain.root.derive import SeedTree, unit_from_seed
 from .core.region import (
+    LOCAL_REGION_SIZE,
+    MACRO_REGION_SIZE,
     SCALE_LOCAL,
     SCALE_MACRO,
     RegionKey,
@@ -73,9 +75,9 @@ from .lifecycle import (
 from .resources import RegionLandEstimator
 from .traits import FlockTraits, ForageTraits, LifeHistoryTraits, PopulationTraits
 
-#: P7 adds persisted bird flock/state fields; older v1-v3 saves migrate.
-ECOLOGY_VERSION = 4
-SUPPORTED_ECOLOGY_VERSIONS = (1, 2, 3, 4)
+#: P8 adds updatedAt/interest/migration cooldown; older v1-v4 saves migrate.
+ECOLOGY_VERSION = 5
+SUPPORTED_ECOLOGY_VERSIONS = (1, 2, 3, 4, 5)
 #: Maximum placement attempts before falling back to the region land anchor.
 MAX_AGENT_PLACEMENT_ATTEMPTS = 8
 
@@ -106,6 +108,12 @@ class EcologyConfig:
     seconds_per_day: float = 86400.0
     #: Optional P4 sampler settings for newly created regions.
     food_web_config: FoodWebConfig | None = None
+    #: P8: inactive-region coarse catch-up is lazy, bounded and deterministic.
+    offline_agent_budget: int = 128
+    offline_max_births_per_region: int = 16
+    offline_max_predation_kills_per_region: int = 8
+    #: P8: one macro fox migration attempt per macro at most this often.
+    predator_migration_cooldown_seconds: float = 1800.0
 
     def __post_init__(self) -> None:
         self.interest_ttl_seconds = _finite_number(
@@ -133,6 +141,25 @@ class EcologyConfig:
         )
         if self.seconds_per_day <= 0.0:
             raise ValueError("seconds_per_day must be positive")
+        self.offline_agent_budget = _positive_int(
+            self.offline_agent_budget, "offline_agent_budget"
+        )
+        self.offline_max_births_per_region = _positive_int(
+            self.offline_max_births_per_region,
+            "offline_max_births_per_region",
+        )
+        self.offline_max_predation_kills_per_region = _positive_int(
+            self.offline_max_predation_kills_per_region,
+            "offline_max_predation_kills_per_region",
+        )
+        self.predator_migration_cooldown_seconds = _finite_number(
+            self.predator_migration_cooldown_seconds,
+            "predator_migration_cooldown_seconds",
+        )
+        if self.predator_migration_cooldown_seconds < 0.0:
+            raise ValueError(
+                "predator_migration_cooldown_seconds must be non-negative"
+            )
 
 
 @dataclass(slots=True)
@@ -150,6 +177,12 @@ class RegionState:
     food_web: FoodWeb | None = None
     #: Runtime-only habitat estimate used to sample the web (never re-sampled).
     habitat: RegionHabitat | None = None
+    #: P8 macro species -> wall-clock before the next migration attempt.
+    migration_cooldown: dict[str, float] = field(default_factory=dict)
+    #: Runtime-only: True once a real tick/catch-up or a v5 payload supplies
+    #: the updatedAt clock.  New view-created regions stay unsaved-timestamp
+    #: until their first tick, preserving pre-P8 seed determinism of reads.
+    has_offline_timestamp: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -164,6 +197,13 @@ class RegionState:
                 for key in sorted(self.populations)
             },
         }
+        if self.has_offline_timestamp:
+            payload["updatedAt"] = self.last_update_at
+        if self.migration_cooldown:
+            payload["migrationCooldown"] = {
+                key: float(self.migration_cooldown[key])
+                for key in sorted(self.migration_cooldown)
+            }
         if self.food_web is not None:
             payload["foodWeb"] = self.food_web.to_payload()
         if self.agents is not None:
@@ -190,6 +230,13 @@ class EcologyTickOutcome:
     creatures_born: int = 0
     creatures_died: int = 0
     predation_kills: int = 0
+    #: P8 lazy offline catch-up and macro-predator migration counters.
+    offline_regions_advanced: int = 0
+    offline_agent_steps: int = 0
+    offline_births: int = 0
+    offline_deaths: int = 0
+    offline_predation_kills: int = 0
+    predator_migrations: int = 0
 
 
 class EcologyManager:
@@ -314,6 +361,14 @@ class EcologyManager:
         # to reset agent catch-up on activation without mutating state on a
         # read-only view/observe registration.
         self._last_active_keys: set[RegionKey] = set()
+        self._seen_active: set[RegionKey] = set()
+        # Lifetime P8 debug counters (not part of the save payload).
+        self._offline_catchups = 0
+        self._offline_agent_steps = 0
+        self._offline_births = 0
+        self._offline_deaths = 0
+        self._offline_predation_kills = 0
+        self._predator_migrations = 0
         if state is not None:
             self._load(state)
 
@@ -381,6 +436,51 @@ class EcologyManager:
     def active_local_regions(self, now: float | None = None) -> tuple[RegionKey, ...]:
         current = self.now() if now is None else _finite_number(now, "now")
         return self._interest.active_keys(current)
+
+    def clear_interest(self, *, now: float | None = None) -> int:
+        """Clear persisted local interest records (no simulation mutation)."""
+        current = self.now() if now is None else _finite_number(now, "now")
+        removed = self._interest.clear()
+        self._last_active_keys.clear()
+        current  # keep explicit-now validation/order semantics
+        return removed
+
+    def debug_summary(self, *, now: float | None = None) -> dict[str, Any]:
+        """Read-only P8 diagnostics for UI/server tooling (no HTTP change)."""
+        current = self.now() if now is None else _finite_number(now, "now")
+        active = set(self._interest.peek_active_keys(current))
+        local_keys = set(self._local_states)
+        inactive = local_keys - active
+        pending = sum(
+            1
+            for key in inactive
+            if self._local_states[key].has_offline_timestamp
+            and current > self._local_states[key].last_update_at
+        )
+        cooldowns = sum(
+            1
+            for state in self._macro_states.values()
+            for until in state.migration_cooldown.values()
+            if until > current
+        )
+        return {
+            "version": ECOLOGY_VERSION,
+            "knownLocalRegions": len(self._local_states),
+            "macroRegions": len(self._macro_states),
+            "activeLocalRegions": len(active & local_keys),
+            "inactiveLocalRegions": len(inactive),
+            "offlinePendingRegions": pending,
+            "interestRecords": len(self._interest.peek_records(current)),
+            "interestSequence": self._interest.sequence,
+            "interestEvictions": self._interest.evictions,
+            "offlineCatchups": self._offline_catchups,
+            "offlineAgentSteps": self._offline_agent_steps,
+            "offlineBirths": self._offline_births,
+            "offlineDeaths": self._offline_deaths,
+            "offlinePredationKills": self._offline_predation_kills,
+            "predatorMigrations": self._predator_migrations,
+            "migrationCooldowns": cooldowns,
+        }
 
     def local_states(self) -> tuple[RegionState, ...]:
         return tuple(
@@ -1661,6 +1761,480 @@ class EcologyManager:
                 moved_ids.add(updated.creature_id)
         return moved_ids
 
+    # -------------------------------------------------------------- P8 lazy offline model
+
+    def _offline_live(self, state: RegionState, species_key: str) -> list[Creature]:
+        if state.agents is None:
+            return []
+        return sorted(
+            (
+                creature
+                for creature in state.agents.creatures
+                if (creature.species_key or creature.kind) == species_key
+                and creature.energy is not None
+            ),
+            key=lambda creature: creature.creature_id,
+        )
+
+    def _offline_catch_up(
+        self, state: RegionState, region: RegionKey, now: float
+    ) -> bool:
+        """Advance an inactive region once with a bounded coarse step.
+
+        This is intentionally not a replay of the active 0.25s simulation:
+        there is one closed-form metabolism/forage step for the whole gap,
+        at most ``offline_agent_budget`` agents, at most one coarse litter per
+        eligible pair and a small predation budget.  Extinction stays extinct
+        and no target is ever assigned.  Retained agents keep their real gene
+        mappings (no fake convergence); only their reserve/age and a bounded
+        number of descendants change.  Different deterministic coarse steps
+        can produce different drift, as in the active model.
+        """
+        current = _finite_number(now, "now")
+        delta = current - state.last_update_at
+        if delta <= 0.0:
+            return False
+        days = delta / self._config.seconds_per_day
+        changed = False
+        for field_value in state.forage.values():
+            if field_value.regrow(days) != 0.0:
+                changed = True
+        state.last_update_at = current
+        state.has_offline_timestamp = True
+        if state.agents is None:
+            self._offline_catchups += 1
+            return changed
+
+        creatures = list(state.agents.creatures)
+        budget = self._config.offline_agent_budget
+        if len(creatures) > budget:
+            # Explicit bounded work; extras are deterministic removed (the
+            # compact inactive model may not retain every individual).
+            for extra in creatures[budget:]:
+                state.agents.remove(extra.creature_id)
+                self._offline_deaths += 1
+                changed = True
+            creatures = creatures[:budget]
+
+        processed = 0
+        # Pass 1: non-predator consumers/macro-predator agents pay rest
+        # metabolism over the whole gap and eat a bounded amount of real forage.
+        for creature in creatures:
+            species_key = creature.species_key or creature.kind
+            life = self._life.get(species_key)
+            spec = self._species_specs.get(species_key)
+            if life is None or spec is None or spec.energy is None:
+                continue
+            if creature.energy is None:
+                continue
+            population = self._consumers.get(species_key)
+            if population is not None and population.prey_species is not None:
+                continue
+            energy_spec = spec.energy
+            activity_factor = self._activity_factor(creature, life)
+            metabolic = life.metabolic_scale
+            maintenance_per_day = energy_spec.maintenance * metabolic
+            activity_per_day = energy_spec.activity * metabolic
+            energy = creature.energy - (
+                maintenance_per_day
+                + activity_per_day
+                * activity_factor
+                * life.rest_activity_fraction
+            ) * days
+            if population is not None and population.forage_species is not None:
+                eff = self._effective_assimilation(creature, life)
+                field_value = state.forage.get(population.forage_species)
+                if field_value is not None and self._life_link_ok(
+                    state, region, species_key, population.forage_species
+                ):
+                    cap_gross = (
+                        life.max_intake_multiplier
+                        * (
+                            maintenance_per_day
+                            + activity_per_day * activity_factor
+                        )
+                        * activity_factor
+                        * days
+                        / max(eff, 0.001)
+                    )
+                    gross_need = max(0.0, energy_spec.max_reserve - energy) / max(
+                        eff, 0.001
+                    )
+                    actual = field_value.consume(min(cap_gross, gross_need))
+                    energy += actual * eff
+                    changed = True
+            energy = min(energy_spec.max_reserve, energy)
+            processed += 1
+            if energy <= 0.0:
+                state.agents.remove(creature.creature_id)
+                self._offline_deaths += 1
+                changed = True
+                continue
+            state.agents.update(
+                replace(
+                    creature,
+                    energy=energy,
+                    age=creature.age + days,
+                    last_update_at=current,
+                )
+            )
+
+        # Pass 2: predators may eat real prey agents (never birds for fox);
+        # each kill has the same energy/assimilation meaning as active P5.
+        kills_left = self._config.offline_max_predation_kills_per_region
+        for creature in sorted(
+            creatures, key=lambda item: item.creature_id
+        ):
+            current_creature = state.agents.get(creature.creature_id)
+            if current_creature is None:
+                continue
+            species_key = current_creature.species_key or current_creature.kind
+            life = self._life.get(species_key)
+            spec = self._species_specs.get(species_key)
+            population = self._consumers.get(species_key)
+            if (
+                life is None
+                or spec is None
+                or spec.energy is None
+                or current_creature.energy is None
+                or population is None
+                or population.prey_species is None
+            ):
+                continue
+            energy_spec = spec.energy
+            activity_factor = self._activity_factor(current_creature, life)
+            metabolic = life.metabolic_scale
+            energy = current_creature.energy - (
+                energy_spec.maintenance * metabolic
+                + energy_spec.activity
+                * metabolic
+                * activity_factor
+                * life.rest_activity_fraction
+            ) * days
+            prey_species = population.prey_species
+            accessible = self._life_link_ok(
+                state, region, species_key, prey_species
+            )
+            killed = 0
+            eff = self._effective_assimilation(current_creature, life)
+            while (
+                accessible
+                and kills_left > 0
+                and energy
+                < energy_spec.max_reserve * life.hunger_fraction
+            ):
+                prey = self._offline_live(state, prey_species)
+                if not prey:
+                    break
+                victim = min(
+                    prey,
+                    key=lambda item: (
+                        abs(item.x - current_creature.x)
+                        + abs(item.y - current_creature.y),
+                        item.creature_id,
+                    ),
+                )
+                state.agents.remove(victim.creature_id)
+                self._offline_deaths += 1
+                self._offline_predation_kills += 1
+                kills_left -= 1
+                killed += 1
+                energy = min(
+                    energy_spec.max_reserve,
+                    energy + max(0.0, victim.energy or 0.0) * eff,
+                )
+            energy = min(energy_spec.max_reserve, energy)
+            if energy <= 0.0:
+                state.agents.remove(current_creature.creature_id)
+                self._offline_deaths += 1
+                changed = True
+                continue
+            if killed or energy != current_creature.energy:
+                changed = True
+            state.agents.update(
+                replace(
+                    current_creature,
+                    energy=energy,
+                    age=current_creature.age + days,
+                    next_feed_at=current + life.feeding_interval_days * self._config.seconds_per_day
+                    if killed
+                    else current_creature.next_feed_at,
+                    last_update_at=current,
+                )
+            )
+
+        # Pass 3: at most one coarse litter per eligible pair per catch-up.
+        births_left = min(
+            self._config.offline_max_births_per_region,
+            max(0, budget - len(state.agents.creatures)),
+        )
+        for species_key in sorted(self._life):
+            if births_left <= 0:
+                break
+            spec = self._species_specs.get(species_key)
+            if spec is None or spec.energy is None or spec.reproduction is None:
+                continue
+            reproduction = spec.reproduction
+            life = self._life[species_key]
+            flock = self._flock.get(species_key)
+            live_count = len(self._offline_live(state, species_key))
+            if flock is not None:
+                flock_slots = max(0, flock.max_group_size - live_count)
+            else:
+                flock_slots = None
+            candidates = sorted(
+                (
+                    creature
+                    for creature in self._offline_live(state, species_key)
+                    if creature.age >= reproduction.min_age
+                    and creature.energy >= reproduction.energy_threshold
+                    and current >= creature.next_reproduce_at
+                ),
+                key=lambda creature: creature.creature_id,
+            )
+            for pair_index in range(0, len(candidates) - 1, 2):
+                if births_left <= 0:
+                    break
+                if flock_slots is not None and flock_slots <= 0:
+                    break
+                parent_a = state.agents.get(candidates[pair_index].creature_id)
+                parent_b = state.agents.get(
+                    candidates[pair_index + 1].creature_id
+                )
+                if (
+                    parent_a is None
+                    or parent_b is None
+                    or parent_a.energy is None
+                    or parent_b.energy is None
+                    or parent_a.energy < reproduction.energy_threshold
+                    or parent_b.energy < reproduction.energy_threshold
+                ):
+                    continue
+                litter = min(reproduction.litter_size, births_left)
+                if flock_slots is not None:
+                    litter = min(litter, flock_slots)
+                if litter <= 0:
+                    continue
+                kind = self._consumer_kinds[species_key]
+                variants = CREATURE_VARIANTS.get(kind, 1)
+                for offspring_index in range(litter):
+                    offspring_id = self._offspring_id(
+                        species_key,
+                        region,
+                        parent_a,
+                        parent_b,
+                        current,
+                        offspring_index,
+                    )
+                    x, y = self._offspring_position(
+                        region, parent_a, offspring_index
+                    )
+                    variant = int(
+                        unit_from_seed(
+                            self._seed_tree.derive(
+                                "ecology-p5/born/variant",
+                                seed_value(offspring_id),
+                            )
+                        )
+                        * variants
+                    )
+                    genes = inherit_genes(
+                        self._seed_tree,
+                        spec,
+                        parent_a.genes,
+                        parent_b.genes,
+                        offspring_id,
+                        combine=life.gene_combine,
+                    )
+                    baby_fields: dict[str, Any] = {}
+                    if flock is not None:
+                        parent_home = (
+                            (parent_a.home_x, parent_a.home_y)
+                            if parent_a.home_x is not None
+                            and parent_a.home_y is not None
+                            else (parent_a.x, parent_a.y)
+                        )
+                        baby_fields = self._initial_flock_fields(
+                            species_key,
+                            region,
+                            offspring_id,
+                            x,
+                            y,
+                            parent_home,
+                            current,
+                        )
+                    baby = Creature(
+                        offspring_id,
+                        kind,
+                        x,
+                        y,
+                        variant,
+                        parent_a.facing,
+                        next_move_at=current,
+                        sequence=0,
+                        species_key=species_key,
+                        energy=spec.energy.max_reserve
+                        * life.newborn_energy_fraction,
+                        age=0.0,
+                        genes=genes,
+                        next_reproduce_at=0.0,
+                        next_feed_at=0.0,
+                        last_update_at=current,
+                        **baby_fields,
+                    )
+                    state.agents.add(baby)
+                    self._offline_births += 1
+                    births_left -= 1
+                    changed = True
+                    if flock_slots is not None:
+                        flock_slots -= 1
+                next_reproduce_at = (
+                    current + reproduction.interval * self._config.seconds_per_day
+                )
+                for parent in (parent_a, parent_b):
+                    remaining = max(0.0, parent.energy - life.reproduction_cost)
+                    updated_parent = replace(
+                        parent,
+                        energy=remaining,
+                        next_reproduce_at=next_reproduce_at,
+                        last_update_at=current,
+                    )
+                    if remaining <= 0.0:
+                        state.agents.remove(parent.creature_id)
+                        self._offline_deaths += 1
+                    else:
+                        state.agents.update(updated_parent)
+                changed = True
+
+        self._offline_agent_steps += processed
+        self._offline_catchups += 1
+        self._sync_life_populations(state, region)
+        return changed
+
+    # -------------------------------------------------------------- P8 macro fox migration
+
+    def _macro_local_keys(self, macro_key: RegionKey) -> tuple[RegionKey, ...]:
+        ratio = MACRO_REGION_SIZE // LOCAL_REGION_SIZE
+        return tuple(
+            RegionKey("local", macro_key.x * ratio + dx, macro_key.y * ratio + dy)
+            for dy in range(ratio)
+            for dx in range(ratio)
+        )
+
+    @staticmethod
+    def _live_species_count(state: RegionState, species_key: str) -> int:
+        if state.agents is None:
+            return 0
+        return sum(
+            1
+            for creature in state.agents.creatures
+            if (creature.species_key or creature.kind) == species_key
+            and creature.energy is not None
+        )
+
+    def _consider_predator_migration(
+        self, macro_key: RegionKey, now: float
+    ) -> int:
+        """P8: move a real macro predator to another local with real prey.
+
+        Capacity is still 0-1 macro fox.  A migration moves the existing
+        individual(s), never clones them; it does not eat birds because prey is
+        read from the data-driven ``PopulationTraits.prey_species``.  The target
+        local state is generated on demand when absent and its saved web is
+        never resampled.  Failed and successful attempts share a persisted
+        cooldown to avoid per-tick teleporting.
+        """
+        macro = self._macro_states.get(macro_key)
+        if macro is None or macro.agents is not None:
+            return 0
+        migrated = 0
+        for species_key in sorted(macro.home_local):
+            population = self._consumers.get(species_key)
+            if population is None or population.prey_species is None:
+                continue
+            if macro.populations.get(species_key, 0) <= 0:
+                continue
+            cooldown = macro.migration_cooldown.get(species_key)
+            if cooldown is not None and now < cooldown:
+                continue
+            home = macro.home_local.get(species_key)
+            if home is None:
+                continue
+            old_state = self._local_states.get(home)
+            if old_state is None:
+                # No materialized host means there is no real fox individual
+                # to move.  Do not generate a source region merely to probe.
+                continue
+            if not self._interest.is_active(home, now):
+                self._offline_catch_up(old_state, home, now)
+            if macro.populations.get(species_key, 0) <= 0:
+                continue
+
+            prey_species = population.prey_species
+            accessible = self._has_food_link(
+                macro.food_web, prey_species, species_key
+            )
+            if accessible and self._live_species_count(old_state, prey_species) > 0:
+                continue
+
+            selected: RegionKey | None = None
+            if accessible:
+                candidates = sorted(
+                    (
+                        key
+                        for key in self._macro_local_keys(macro_key)
+                        if key != home
+                    ),
+                    key=lambda key: (
+                        abs(key.x - home.x) + abs(key.y - home.y),
+                        key.x,
+                        key.y,
+                    ),
+                )
+                for target in candidates:
+                    target_state = self._local_states.get(target)
+                    if target_state is None:
+                        target_state = self._ensure_local_state(target, now)
+                    if not self._interest.is_active(target, now):
+                        self._offline_catch_up(target_state, target, now)
+                    if self._live_species_count(target_state, species_key) > 0:
+                        continue  # never double-count another macro fox
+                    if self._live_species_count(target_state, prey_species) <= 0:
+                        continue
+                    if (
+                        target_state.food_web is not None
+                        and prey_species not in target_state.food_web.species
+                    ):
+                        continue
+                    if self._population_capacity(target_state, prey_species) <= 0.0:
+                        continue
+                    selected = target
+                    break
+            macro.migration_cooldown[species_key] = (
+                now + self._config.predator_migration_cooldown_seconds
+            )
+            if selected is None:
+                continue
+            target_state = self._local_states[selected]
+            fox_agents = self._offline_live(old_state, species_key)
+            if not fox_agents or old_state.agents is None or target_state.agents is None:
+                continue
+            anchor = self._estimator.land_estimate(
+                selected, self._config.local_land_sample_side
+            ).anchor
+            for fox in fox_agents:
+                old_state.agents.remove(fox.creature_id)
+                target_state.agents.add(
+                    replace(fox, x=anchor[0], y=anchor[1])
+                )
+            macro.home_local[species_key] = selected
+            self._sync_life_populations(old_state, home)
+            self._sync_life_populations(target_state, selected)
+            self._seen_active.add(selected)
+            self._predator_migrations += 1
+            migrated += 1
+        return migrated
+
     # -------------------------------------------------------------- interest / active regions
 
     def note_interest_rect(
@@ -1682,11 +2256,11 @@ class EcologyManager:
             state = self._ensure_local_state(key, current)
             if not existed:
                 state_changed = True
-            elif key not in before:
-                # Reactivated after freeze/eviction: do not integrate the
-                # inactive wall-clock gap into forage.  Agent catch-up is
-                # bounded on the first active tick, not here, so a read-only
-                # view registration does not mutate agent schedules.
+            elif key not in before and not state.has_offline_timestamp:
+                # Compatibility for pre-P8 payloads: they had no persisted
+                # updatedAt clock, so start their active clock at registration
+                # (the old freeze/reset behavior).  P8/v5 timestamps keep their
+                # saved clock and get lazy coarse catch-up on the next tick.
                 state.last_update_at = current
                 state_changed = True
             if key not in before:
@@ -1715,12 +2289,32 @@ class EcologyManager:
         now: float,
         probe: Callable[[int, int], tuple[bool, bool]],
     ) -> EcologyTickOutcome:
-        """Advance only the currently active local regions."""
+        """Advance active locals; lazily catch up reactivated ones; migrate foxes."""
         current = _finite_number(now, "now")
         active = self._interest.active_keys(current)
         active_set = set(active)
         self._last_active_keys &= active_set
         newly_active = active_set - self._last_active_keys
+        offline_before = (
+            self._offline_catchups,
+            self._offline_agent_steps,
+            self._offline_births,
+            self._offline_deaths,
+            self._offline_predation_kills,
+        )
+        migrations_before = self._predator_migrations
+        # P8: macro predators may move even while their previous host is
+        # inactive.  Only macros related to this tick's active interest are
+        # considered, bounding sweep work by the active set.
+        for macro_key in sorted(
+            {
+                RegionKey.macro(key.origin[0], key.origin[1])
+                for key in active
+            },
+            key=self._key_order,
+        ):
+            if macro_key in self._macro_states:
+                self._consider_predator_migration(macro_key, current)
         creatures_changed = 0
         creatures_moved = 0
         generated = 0
@@ -1733,6 +2327,10 @@ class EcologyManager:
             state = self._local_states.get(key)
             if state is None:
                 state = self._ensure_local_state(key, current)
+            if key in newly_active and key in self._seen_active:
+                # P8 lazy coarse catch-up for a previously simulated region
+                # that has been inactive since its saved updatedAt.
+                self._offline_catch_up(state, key, current)
             if key in newly_active and state.agents is not None:
                 # Bound catch-up for a region that just became active again;
                 # the frozen gap must not turn into a burst of agent moves.
@@ -1783,7 +2381,33 @@ class EcologyManager:
                 creatures_born += born
                 creatures_died += died
                 predation_kills += kills
+                state.has_offline_timestamp = True
+                self._seen_active.add(key)
         self._last_active_keys = active_set
+        offline_after = (
+            self._offline_catchups,
+            self._offline_agent_steps,
+            self._offline_births,
+            self._offline_deaths,
+            self._offline_predation_kills,
+        )
+        offline_delta = tuple(
+            after - before
+            for after, before in zip(offline_after, offline_before)
+        )
+        (
+            offline_regions,
+            offline_agent_steps,
+            offline_births,
+            offline_deaths,
+            offline_kills,
+        ) = offline_delta
+        migrations = self._predator_migrations - migrations_before
+        creatures_born += offline_births
+        creatures_died += offline_deaths
+        predation_kills += offline_kills
+        creatures_changed += offline_agent_steps + offline_births + offline_deaths
+        forage_changed += offline_regions
         return EcologyTickOutcome(
             creatures_changed=creatures_changed,
             creatures_moved=creatures_moved,
@@ -1795,6 +2419,12 @@ class EcologyManager:
             creatures_born=creatures_born,
             creatures_died=creatures_died,
             predation_kills=predation_kills,
+            offline_regions_advanced=offline_regions,
+            offline_agent_steps=offline_agent_steps,
+            offline_births=offline_births,
+            offline_deaths=offline_deaths,
+            offline_predation_kills=offline_kills,
+            predator_migrations=migrations,
         )
 
     # -------------------------------------------------------------- projection
@@ -1840,6 +2470,7 @@ class EcologyManager:
     def to_payload(self) -> dict[str, Any]:
         for state in self._local_states.values():
             self._sync_life_populations(state, state.key)
+        self._interest.prune(self.now())
         return {
             "version": ECOLOGY_VERSION,
             "local": [
@@ -1850,6 +2481,7 @@ class EcologyManager:
                 self._macro_states[key].to_payload()
                 for key in sorted(self._macro_states, key=self._key_order)
             ],
+            "interest": self._interest.to_payload(),
         }
 
     def _load(self, state: Mapping[str, Any]) -> None:
@@ -1878,8 +2510,26 @@ class EcologyManager:
             if region_state.key in self._macro_states:
                 raise ValueError(f"duplicate macro ecology region {region_state.key!r}")
             self._macro_states[region_state.key] = region_state
-        for state in self._local_states.values():
-            self._sync_life_populations(state, state.key)
+        for local_state in self._local_states.values():
+            self._sync_life_populations(local_state, local_state.key)
+        # Old v1-v4 payloads have no updatedAt clock or interest records.  They
+        # start with a current timestamp/empty interest (the old frozen-clock
+        # reset semantics) instead of retroactively integrating an unknown gap.
+        now = self.now()
+        for region_state in list(self._local_states.values()) + list(
+            self._macro_states.values()
+        ):
+            if not region_state.has_offline_timestamp:
+                region_state.last_update_at = now
+        raw_interest = state.get("interest")
+        if raw_interest is not None:
+            self._interest.restore_payload(raw_interest, now=now)
+        self._last_active_keys = set(self._interest.active_keys(now))
+        self._seen_active = {
+            key
+            for key, local_state in self._local_states.items()
+            if local_state.has_offline_timestamp
+        }
 
     def _load_life_agent(
         self, item: Any, region: RegionKey, updated_at: float
@@ -2032,6 +2682,28 @@ class EcologyManager:
                 ) from error
         raw_updated = entry.get("updatedAt", 0.0)
         updated_at = _finite_number(raw_updated, "ecology updatedAt")
+        # A zero timestamp is the pre-P8/handcrafted "unknown clock" value;
+        # treat it like a missing timestamp, never as a multi-year offline gap.
+        has_updated_at = "updatedAt" in entry and updated_at > 0.0
+        raw_cooldown = entry.get("migrationCooldown", {})
+        if not isinstance(raw_cooldown, Mapping):
+            raise ValueError("ecology migrationCooldown must be an object")
+        migration_cooldown: dict[str, float] = {}
+        for species_key, value in raw_cooldown.items():
+            if not isinstance(species_key, str) or not species_key:
+                raise ValueError(
+                    "ecology migrationCooldown keys must be non-empty strings"
+                )
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) < 0.0
+            ):
+                raise ValueError(
+                    "ecology migrationCooldown values must be non-negative numbers"
+                )
+            migration_cooldown[species_key] = float(value)
         agents: CreatureAgentPool | None = None
         if scale == SCALE_LOCAL:
             raw_agents = entry.get("agents", [])
@@ -2066,6 +2738,8 @@ class EcologyManager:
             last_update_at=updated_at,
             home_local=home_local,
             food_web=food_web,
+            migration_cooldown=migration_cooldown,
+            has_offline_timestamp=has_updated_at,
         )
 
 

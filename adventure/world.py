@@ -1166,8 +1166,11 @@ class World:
     def tick(self, now: float | None = None) -> dict[str, Any]:
         """Advance entities and active regional ecology to wall-clock *now*.
 
-        Only local regions with unexpired view/observe interest are advanced;
-        inactive regions stay frozen.  The tick is explicit and never starts a
+        Only local regions with unexpired view/observe interest get the full
+        individual simulation.  P8 inactive regions advance lazily and coarsely
+        when reactivated (or probed as a macro-fox host), using their saved
+        updatedAt; unknown v1-v4 timestamps are not retroactively integrated.
+        The tick is explicit and never starts a
         background thread; the server process owns the shared
         :class:`WorldSimulation` loop.  Core entity/creature changes are saved
         by the simulation loop's cadence; a tick listener may persist its own
@@ -1216,6 +1219,12 @@ class World:
                 "activeRegions": outcome.active_regions,
                 "ecologyRegionsAdvanced": outcome.regions_advanced,
                 "forageChanged": outcome.forage_changed,
+                "offlineRegionsAdvanced": outcome.offline_regions_advanced,
+                "offlineAgentSteps": outcome.offline_agent_steps,
+                "offlineBirths": outcome.offline_births,
+                "offlineDeaths": outcome.offline_deaths,
+                "offlinePredationKills": outcome.offline_predation_kills,
+                "predatorMigrations": outcome.predator_migrations,
             }
 
     # -------------------------------------------------------------- actor operations
