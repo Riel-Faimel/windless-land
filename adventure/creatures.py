@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
@@ -286,6 +286,21 @@ class Creature:
     def species(self) -> str:
         return self.species_key or self.creature_kind
 
+    def _fast_replace(self, **changes: Any) -> "Creature":
+        """Internal copy for already-validated simulation values.
+
+        ``dataclasses.replace`` re-runs every validator/coordinator on each
+        hot-path metabolism/movement update.  This copies the frozen slots and
+        applies already-normalized changes without repeating that validation;
+        public construction/from_dict still use the validating initializer.
+        """
+        copied = object.__new__(type(self))
+        for slot in self.__slots__:
+            object.__setattr__(copied, slot, getattr(self, slot))
+        for name, value in changes.items():
+            object.__setattr__(copied, name, value)
+        return copied
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "id": self.creature_id,
@@ -387,6 +402,9 @@ class CreatureAgentPool:
         self._seed_tree = seed_tree
         self._movement = dict(movement)
         self._creatures: dict[str, Creature] = {}
+        # Stable sorted-id cache; add/remove invalidate, update does not.
+        self._order_cache: tuple[str, ...] | None = None
+        self._seed_value_cache: dict[str, int] = {}
         for creature in creatures:
             if not isinstance(creature, Creature):
                 raise TypeError("creatures must contain Creature instances")
@@ -394,9 +412,16 @@ class CreatureAgentPool:
 
     # -------------------------------------------------------------- access
 
+    def _ordered_ids(self) -> tuple[str, ...]:
+        order = self._order_cache
+        if order is None:
+            order = tuple(sorted(self._creatures))
+            self._order_cache = order
+        return order
+
     @property
     def creatures(self) -> tuple[Creature, ...]:
-        return tuple(self._creatures[key] for key in sorted(self._creatures))
+        return tuple(self._creatures[key] for key in self._ordered_ids())
 
     def get(self, creature_id: str) -> Creature | None:
         return self._creatures.get(creature_id)
@@ -425,9 +450,13 @@ class CreatureAgentPool:
                 f"creature kind {creature.creature_kind!r} has no movement traits"
             )
         self._creatures[creature.creature_id] = creature
+        self._order_cache = None
 
     def remove(self, creature_id: str) -> Creature | None:
-        return self._creatures.pop(creature_id, None)
+        removed = self._creatures.pop(creature_id, None)
+        if removed is not None:
+            self._order_cache = None
+        return removed
 
     def update(self, creature: Creature) -> None:
         """Replace an existing individual (stable id) in place."""
@@ -446,9 +475,11 @@ class CreatureAgentPool:
     # -------------------------------------------------------------- movement
 
     def _roll(self, label: str, creature_id: str, sequence: int) -> float:
-        return unit_from_seed(
-            self._seed_tree.derive(label, seed_value(creature_id), sequence)
-        )
+        base = self._seed_value_cache.get(creature_id)
+        if base is None:
+            base = seed_value(creature_id)
+            self._seed_value_cache[creature_id] = base
+        return unit_from_seed(self._seed_tree.derive(label, base, sequence))
 
     def _cadence(self, kind: str, creature_id: str, sequence: int) -> float:
         traits = self._movement[kind]
@@ -495,8 +526,7 @@ class CreatureAgentPool:
             x, y = target_x, target_y
             moved += 1
         cadence = self._cadence(kind, creature.creature_id, sequence)
-        updated = replace(
-            creature,
+        updated = creature._fast_replace(
             x=x,
             y=y,
             facing=facing,
@@ -508,11 +538,11 @@ class CreatureAgentPool:
     def reduce_backlog(self, now: float) -> int:
         """Keep frozen-time catch-up bounded when a region becomes active again."""
         changed = 0
-        for creature_id in sorted(self._creatures):
+        for creature_id in self._ordered_ids():
             creature = self._creatures[creature_id]
             if 0.0 < creature.next_move_at < now:
-                self._creatures[creature_id] = replace(
-                    creature, next_move_at=now
+                self._creatures[creature_id] = creature._fast_replace(
+                    next_move_at=now
                 )
                 changed += 1
         return changed
@@ -532,15 +562,15 @@ class CreatureAgentPool:
         changed = 0
         moved = 0
         generated = 0
-        skipped = set(skip_ids)
-        for creature_id in sorted(self._creatures):
+        skipped = skip_ids if isinstance(skip_ids, set) else set(skip_ids)
+        for creature_id in self._ordered_ids():
             if creature_id in skipped:
                 continue
             before = self._creatures[creature_id]
             creature = before
             if creature.next_move_at <= 0.0:
                 # Freshly spawned creatures start on the first active tick.
-                creature = replace(creature, next_move_at=now)
+                creature = creature._fast_replace(next_move_at=now)
             actions = 0
             while now >= creature.next_move_at and actions < MAX_ACTIONS_PER_TICK:
                 creature, created, did_move = self._action(creature, probe)
@@ -554,7 +584,7 @@ class CreatureAgentPool:
                 cadence = self._cadence(
                     creature.creature_kind, creature.creature_id, creature.sequence
                 )
-                creature = replace(creature, next_move_at=now + cadence)
+                creature = creature._fast_replace(next_move_at=now + cadence)
             if creature != before:
                 self._creatures[creature_id] = creature
                 changed += 1

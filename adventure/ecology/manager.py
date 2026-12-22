@@ -1100,6 +1100,28 @@ class EcologyManager:
         )
         return max(0.001, min(1.0, efficiency))
 
+    @staticmethod
+    def _behavior_factors(
+        creature: Creature, life: LifeHistoryTraits
+    ) -> tuple[float, float]:
+        """Hot-path pair: activity multiplier and effective assimilation.
+
+        Genes are validated at construction/birth and immutable afterwards;
+        read both loci without repeating generic mapping validation.
+        """
+        genes = creature.genes
+        activity = genes.get(life.activity_gene, 0.5)
+        activity = 0.0 if activity < 0.0 else 1.0 if activity > 1.0 else activity
+        foraging = genes.get(life.foraging_gene, 0.5)
+        foraging = 0.0 if foraging < 0.0 else 1.0 if foraging > 1.0 else foraging
+        activity_factor = (
+            life.gene_effect_floor + life.gene_effect_span * activity
+        )
+        efficiency = life.assimilation_efficiency * (
+            life.gene_effect_floor + life.gene_effect_span * foraging
+        )
+        return activity_factor, max(0.001, min(1.0, efficiency))
+
     def _life_web(
         self, state: RegionState, region: RegionKey, species_key: str
     ) -> FoodWeb | None:
@@ -1266,26 +1288,44 @@ class EcologyManager:
             reproduction = spec.reproduction
             if energy_spec is None or reproduction is None:
                 continue
-            candidates = sorted(
-                (
-                    creature
-                    for creature in state.agents.creatures
-                    if (creature.species_key or creature.kind) == species_key
-                    and creature.energy is not None
-                ),
-                key=lambda creature: creature.creature_id,
+            flock = self._flock.get(species_key)
+            metabolic = life.metabolic_scale
+            maintenance_per_day = energy_spec.maintenance * metabolic
+            activity_per_day = energy_spec.activity * metabolic
+            forage_species = population.forage_species
+            prey_species = population.prey_species
+            forage_field = (
+                state.forage.get(forage_species)
+                if forage_species is not None
+                else None
             )
+            forage_link_ok = (
+                forage_species is not None
+                and forage_field is not None
+                and self._life_link_ok(
+                    state, region, species_key, forage_species
+                )
+            )
+            prey_link_ok = (
+                prey_species is not None
+                and self._life_link_ok(
+                    state, region, species_key, prey_species
+                )
+            )
+            # Pool order is already sorted by stable creature_id.
+            candidates = [
+                creature
+                for creature in state.agents.creatures
+                if (creature.species_key or creature.kind) == species_key
+                and creature.energy is not None
+            ]
             for candidate in candidates:
                 creature = state.agents.get(candidate.creature_id)
                 if creature is None or creature.energy is None:
                     # Already killed by an earlier predator in this tick.
                     continue
-                activity_factor = self._activity_factor(creature, life)
+                activity_factor, assimilation = self._behavior_factors(creature, life)
                 moved = creature.creature_id in moved_ids
-                metabolic = life.metabolic_scale
-                maintenance_per_day = energy_spec.maintenance * metabolic
-                activity_per_day = energy_spec.activity * metabolic
-                flock = self._flock.get(species_key)
                 if flock is not None:
                     bird_state = creature.behavior_state or "perched"
                     if bird_state == "perched":
@@ -1308,43 +1348,37 @@ class EcologyManager:
                 )
                 next_feed_at = creature.next_feed_at
 
-                if population.forage_species is not None and (
+                if forage_species is not None and (
                     flock is None or bird_state == "foraging"
                 ):
-                    if self._life_link_ok(
-                        state, region, species_key, population.forage_species
-                    ):
-                        field_value = state.forage.get(population.forage_species)
-                        if field_value is not None:
-                            efficiency = self._effective_assimilation(creature, life)
-                            gross_cap = (
-                                life.max_intake_multiplier
-                                * (
-                                    maintenance_per_day
-                                    + activity_per_day * activity_factor
-                                )
-                                * activity_factor
-                                * dt_days
-                                / max(efficiency, 0.001)
+                    if forage_link_ok and forage_field is not None:
+                        efficiency = assimilation
+                        gross_cap = (
+                            life.max_intake_multiplier
+                            * (
+                                maintenance_per_day
+                                + activity_per_day * activity_factor
                             )
-                            deficit = max(0.0, energy_spec.max_reserve - energy)
-                            request = min(gross_cap, deficit / max(efficiency, 0.001))
-                            if request > 0.0:
-                                taken = field_value.consume(request)
-                                energy += taken * efficiency
-                elif population.prey_species is not None:
+                            * activity_factor
+                            * dt_days
+                            / max(efficiency, 0.001)
+                        )
+                        deficit = max(0.0, energy_spec.max_reserve - energy)
+                        request = min(gross_cap, deficit / max(efficiency, 0.001))
+                        if request > 0.0:
+                            taken = forage_field.consume(request)
+                            energy += taken * efficiency
+                elif prey_species is not None:
                     if (
                         now >= creature.next_feed_at
                         and energy
                         < energy_spec.max_reserve * life.hunger_fraction
-                    ) and self._life_link_ok(
-                        state, region, species_key, population.prey_species
-                    ):
+                    ) and prey_link_ok:
                         prey = [
                             item
                             for item in state.agents.creatures
                             if (item.species_key or item.kind)
-                            == population.prey_species
+                            == prey_species
                             and item.creature_id != creature.creature_id
                             and item.energy != 0.0
                         ]
@@ -1368,8 +1402,7 @@ class EcologyManager:
                                 energy = min(
                                     energy_spec.max_reserve,
                                     energy
-                                    + body_energy
-                                    * self._effective_assimilation(creature, life),
+                                    + body_energy * assimilation,
                                 )
                             interval_days = (
                                 life.feeding_interval_days
@@ -1383,8 +1416,7 @@ class EcologyManager:
                     died += 1
                     changed += 1
                 else:
-                    updated = replace(
-                        creature,
+                    updated = creature._fast_replace(
                         energy=energy,
                         age=age,
                         next_feed_at=next_feed_at,
@@ -1402,18 +1434,15 @@ class EcologyManager:
             energy_spec = spec.energy
             if reproduction is None or energy_spec is None:
                 continue
-            candidates = sorted(
-                (
-                    creature
-                    for creature in state.agents.creatures
-                    if (creature.species_key or creature.kind) == species_key
-                    and creature.energy is not None
-                    and creature.age >= reproduction.min_age
-                    and creature.energy >= reproduction.energy_threshold
-                    and now >= creature.next_reproduce_at
-                ),
-                key=lambda creature: creature.creature_id,
-            )
+            candidates = [
+                creature
+                for creature in state.agents.creatures
+                if (creature.species_key or creature.kind) == species_key
+                and creature.energy is not None
+                and creature.age >= reproduction.min_age
+                and creature.energy >= reproduction.energy_threshold
+                and now >= creature.next_reproduce_at
+            ]
             flock = self._flock.get(species_key)
             flock_slots: int | None = None
             if flock is not None:
@@ -1525,8 +1554,7 @@ class EcologyManager:
                 )
                 for parent in (parent_a, parent_b):
                     remaining = max(0.0, parent.energy - cost)
-                    updated_parent = replace(
-                        parent,
+                    updated_parent = parent._fast_replace(
                         energy=remaining,
                         next_reproduce_at=next_reproduce_at,
                         last_update_at=now,
@@ -1646,15 +1674,13 @@ class EcologyManager:
             if state_name == "perched":
                 if now >= current.state_until:
                     if energy < flock.hunger_fraction * max_reserve:
-                        current = replace(
-                            current,
+                        current = current._fast_replace(
                             behavior_state="foraging",
                             state_until=0.0,
                             next_move_at=now,
                         )
                     else:
-                        current = replace(
-                            current,
+                        current = current._fast_replace(
                             behavior_state="flying",
                             state_until=now
                             + self._flock_duration(
@@ -1668,8 +1694,7 @@ class EcologyManager:
                         )
             elif state_name == "flying":
                 if energy < flock.hunger_fraction * max_reserve:
-                    current = replace(
-                        current,
+                    current = current._fast_replace(
                         behavior_state="foraging",
                         state_until=0.0,
                         next_move_at=now,
@@ -1677,8 +1702,7 @@ class EcologyManager:
                 elif now >= current.state_until:
                     x = current.perch_x if current.perch_x is not None else current.x
                     y = current.perch_y if current.perch_y is not None else current.y
-                    current = replace(
-                        current,
+                    current = current._fast_replace(
                         x=x,
                         y=y,
                         behavior_state="perched",
@@ -1696,8 +1720,7 @@ class EcologyManager:
                 if energy >= flock.satiety_fraction * max_reserve:
                     x = current.perch_x if current.perch_x is not None else current.x
                     y = current.perch_y if current.perch_y is not None else current.y
-                    current = replace(
-                        current,
+                    current = current._fast_replace(
                         x=x,
                         y=y,
                         behavior_state="perched",
@@ -1712,7 +1735,7 @@ class EcologyManager:
                         next_move_at=now,
                     )
             else:
-                current = replace(current, behavior_state="perched", state_until=now)
+                current = current._fast_replace(behavior_state="perched", state_until=now)
             if current != bird:
                 state.agents.update(current)
 
@@ -1745,8 +1768,7 @@ class EcologyManager:
                     facing = candidate
                     break
             cadence = state.agents.cadence_for(bird)
-            updated = replace(
-                bird,
+            updated = bird._fast_replace(
                 x=nx,
                 y=ny,
                 facing=facing,
@@ -1831,7 +1853,7 @@ class EcologyManager:
             if population is not None and population.prey_species is not None:
                 continue
             energy_spec = spec.energy
-            activity_factor = self._activity_factor(creature, life)
+            activity_factor, eff = self._behavior_factors(creature, life)
             metabolic = life.metabolic_scale
             maintenance_per_day = energy_spec.maintenance * metabolic
             activity_per_day = energy_spec.activity * metabolic
@@ -1842,7 +1864,6 @@ class EcologyManager:
                 * life.rest_activity_fraction
             ) * days
             if population is not None and population.forage_species is not None:
-                eff = self._effective_assimilation(creature, life)
                 field_value = state.forage.get(population.forage_species)
                 if field_value is not None and self._life_link_ok(
                     state, region, species_key, population.forage_species
@@ -1871,8 +1892,7 @@ class EcologyManager:
                 changed = True
                 continue
             state.agents.update(
-                replace(
-                    creature,
+                creature._fast_replace(
                     energy=energy,
                     age=creature.age + days,
                     last_update_at=current,
@@ -1902,7 +1922,7 @@ class EcologyManager:
             ):
                 continue
             energy_spec = spec.energy
-            activity_factor = self._activity_factor(current_creature, life)
+            activity_factor, eff = self._behavior_factors(current_creature, life)
             metabolic = life.metabolic_scale
             energy = current_creature.energy - (
                 energy_spec.maintenance * metabolic
@@ -1916,7 +1936,6 @@ class EcologyManager:
                 state, region, species_key, prey_species
             )
             killed = 0
-            eff = self._effective_assimilation(current_creature, life)
             while (
                 accessible
                 and kills_left > 0
@@ -1952,8 +1971,7 @@ class EcologyManager:
             if killed or energy != current_creature.energy:
                 changed = True
             state.agents.update(
-                replace(
-                    current_creature,
+                current_creature._fast_replace(
                     energy=energy,
                     age=current_creature.age + days,
                     next_feed_at=current + life.feeding_interval_days * self._config.seconds_per_day
@@ -2093,8 +2111,7 @@ class EcologyManager:
                 )
                 for parent in (parent_a, parent_b):
                     remaining = max(0.0, parent.energy - life.reproduction_cost)
-                    updated_parent = replace(
-                        parent,
+                    updated_parent = parent._fast_replace(
                         energy=remaining,
                         next_reproduce_at=next_reproduce_at,
                         last_update_at=current,
@@ -2225,7 +2242,7 @@ class EcologyManager:
             for fox in fox_agents:
                 old_state.agents.remove(fox.creature_id)
                 target_state.agents.add(
-                    replace(fox, x=anchor[0], y=anchor[1])
+                    fox._fast_replace(x=anchor[0], y=anchor[1])
                 )
             macro.home_local[species_key] = selected
             self._sync_life_populations(old_state, home)
