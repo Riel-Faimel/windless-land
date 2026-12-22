@@ -1705,5 +1705,161 @@ class ChatUiTests(_QtTestCase):
         self.assertIn("连接中断", self.window.chat_status_label.text())
 
 
+class _LiveChatUiTestBase(_QtTestCase):
+    def _wait_until(self, predicate, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            QTest.qWait(20)
+        return predicate()
+
+
+class ChatWorldEndToEndTests(_LiveChatUiTestBase):
+    """Real World/API/RemoteWorld path: say, refresh, speech and AI reply."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.json"
+        self.session_file = Path(self.temp.name) / "session.json"
+        self.world = World.create(
+            "performance",
+            self.save_path,
+            name="聊天 UI 端到端世界",
+        )
+        self.server = GameApiServer(self.world, self.session_file)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.remote = RemoteWorld(self.session_file)
+        self.remote.join_as_human()
+        self.remote.refresh_view(33, 20)
+        self.window = MainWindow(self.remote)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        self.remote.release_controller()
+
+    def test_say_refreshes_chat_speech_and_ai_reply(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        QTest.keyClicks(self.window.chat_input, "direct hello")
+        QTest.keyClick(self.window.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertEqual(self.world.chat[-1].text, "direct hello")
+        self.assertEqual(self.world.chat[-1].actor_id, self.remote.actor_id)
+        self.assertIn("direct hello", self.window.chat_log.toPlainText())
+        self.assertEqual(
+            self.remote.speech_for(self.remote.actor_id),
+            "direct hello",
+        )
+
+        ai = self.world.add_actor("ai", "DeepSeek").actor
+        self.world.apply_command(
+            ai.actor_id,
+            {"action": "say", "text": "AI reply direct"},
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "AI reply direct" in self.window.chat_log.toPlainText()
+            )
+        )
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("DeepSeek", plain)
+        self.assertIn("direct hello", plain)
+
+
+class ChatSessionEndToEndTests(_LiveChatUiTestBase):
+    """Real ClientSession/RemoteWorker path: queued say and live view chat."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.json"
+        self.session_file = Path(self.temp.name) / "session.json"
+        self.world = World.create(
+            "performance",
+            self.save_path,
+            name="聊天 Session 端到端世界",
+        )
+        self.server = GameApiServer(self.world, self.session_file)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.remote = RemoteWorld(self.session_file)
+        self.remote.join_as_human()
+        self.remote.refresh_view(33, 20)
+        self.connection = RemoteConnection(self.remote.connection_info())
+        self.worker = RemoteWorker(self.connection)
+        self.session = ClientSession(self.remote, self.worker)
+        self.window = MainWindow(self.remote, session=self.session)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        self.remote.release_controller()
+
+    def test_session_say_and_ai_reply_arrive_through_views(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        QTest.keyClicks(self.window.chat_input, "session hello")
+        QTest.keyClick(self.window.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(
+                    message.text == "session hello"
+                    and message.actor_id == self.remote.actor_id
+                    for message in self.world.chat
+                )
+            ),
+            "the session command did not reach the server chat log",
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "session hello" in self.window.chat_log.toPlainText()
+            ),
+            "the queued say did not appear in the client chat panel",
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: self.remote.speech_for(self.remote.actor_id)
+                == "session hello"
+            ),
+            "the existing speech bubble payload was not refreshed",
+        )
+        self.assertEqual(self.window.chat_input.text(), "")
+        self.assertFalse(self.window._chat_active)
+
+        ai = self.world.add_actor("ai", "DeepSeek").actor
+        self.world.apply_command(
+            ai.actor_id,
+            {"action": "say", "text": "AI reply session"},
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "AI reply session" in self.window.chat_log.toPlainText()
+            ),
+            "the AI reply did not appear in the client chat panel",
+        )
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("DeepSeek", plain)
+        self.assertIn("session hello", plain)
+
+
 if __name__ == "__main__":
     unittest.main()
