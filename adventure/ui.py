@@ -4221,7 +4221,7 @@ class MainWindow(QMainWindow):
         panel.raise_()
 
     def _build_chat_widgets(self) -> None:
-        """Create the always-visible nearby-chat log and hidden composer."""
+        """Create the nearby-chat dialog, hidden until Enter opens it."""
         panel = QFrame(self.canvas)
         panel.setObjectName("chatPanel")
         panel.setFrameShape(QFrame.Shape.NoFrame)
@@ -4271,8 +4271,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.chat_status_label)
         self.chat_panel = panel
         panel.adjustSize()
-        panel.show()
-        panel.raise_()
+        panel.hide()
 
     def _position_chat_panel(self) -> None:
         if not hasattr(self, "chat_panel"):
@@ -4311,6 +4310,7 @@ class MainWindow(QMainWindow):
             self.chat_input.setFocus()
             return
         self._chat_active = True
+        self.chat_panel.show()
         self._show_chat_status("")
         self.chat_input.clear()
         self.chat_input.show()
@@ -4319,8 +4319,14 @@ class MainWindow(QMainWindow):
         # walk so the character does not keep moving while the user types.
         self.canvas._held_move_keys.clear()
         self.canvas._move_repeat_timer.stop()
+        # The panel was hidden, so force a fresh render of the newest history
+        # and make sure the freshly shown view lands on the latest message.
+        self._chat_signature_value = None
+        self._refresh_chat()
         self.chat_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self._position_chat_panel()
+        self._scroll_chat_to_bottom()
+        QTimer.singleShot(0, self._scroll_chat_to_bottom)
 
     def _deactivate_chat_input(
         self,
@@ -4332,6 +4338,7 @@ class MainWindow(QMainWindow):
             self.chat_input.clear()
         self._chat_active = False
         self.chat_input.hide()
+        self.chat_panel.hide()
         # Re-enable the Enter shortcut only after the current Return/Escape
         # key event has finished; otherwise that same key can immediately
         # reopen the composer from the canvas focus we just restored.
@@ -4388,8 +4395,10 @@ class MainWindow(QMainWindow):
                 self._show_chat_status(f"聊天发送失败：{error}", error=True)
                 self.chat_input.setFocus()
                 return
+            # A successful send keeps the dialog open and focused for the next
+            # message; only Escape/focus loss closes it.
             self.chat_input.clear()
-            self._deactivate_chat_input(restore_focus=True)
+            self.chat_input.setFocus()
             self._show_chat_status("已发送，等待服务器确认…", source="send")
             return
         try:
@@ -4399,7 +4408,7 @@ class MainWindow(QMainWindow):
             self.chat_input.setFocus()
             return
         self.chat_input.clear()
-        self._deactivate_chat_input(restore_focus=True)
+        self.chat_input.setFocus()
         self._show_chat_status("已发送", source="send")
         try:
             self.world.refresh_view(*self.canvas.view_size())
@@ -4901,7 +4910,7 @@ class MainWindow(QMainWindow):
             self,
             "操作说明",
             "方向键或 WASD：移动一格；按住可连续移动，同时按住两个方向可斜向移动\n"
-            "Enter：打开附近公开聊天输入框；输入文字后 Enter 发送，Esc 取消并返回游戏\n"
+            "Enter：打开附近公开聊天对话框；输入文字后 Enter 发送（发送后保留输入框，可继续输入），Esc 关闭并返回游戏\n"
             "  输入框有焦点时，字母、数字、E、M 等会正常输入文字，不会触发行走或物品栏等快捷键\n"
             "E：采集身边一个目标（花簇，或合并后的树莓丛）；从当前格开始再检查相邻 8 格\n"
             "Tab 或 I：打开/关闭 27 格背包；数字键 1-9：选择物品栏格\n"
