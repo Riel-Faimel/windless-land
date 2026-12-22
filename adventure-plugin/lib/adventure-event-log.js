@@ -96,6 +96,23 @@ function summarizePayload(record) {
   const label = actor.name
     ? `${actor.name} (${actor.kind || 'actor'}, id ${actorId})`
     : `actor ${actorId}`
+  if (record.type === 'actor_said') {
+    const saidName = typeof payload.name === 'string' && payload.name !== ''
+      ? payload.name
+      : actor.name
+    const saidKind = payload.kind ?? actor.kind ?? 'actor'
+    const saidLabel = saidName
+      ? `${saidName} (${saidKind}, id ${actorId})`
+      : `actor ${actorId}`
+    const position = Number.isInteger(payload.x) && Number.isInteger(payload.y)
+      ? ` at (${payload.x}, ${payload.y})`
+      : ''
+    const messageId = payload.messageId !== undefined && payload.messageId !== null
+      ? ` [msg:${payload.messageId}]`
+      : ''
+    const text = String(payload.text ?? '').replace(/[\r\n\t]+/g, ' ')
+    return `${saidLabel} said${position}${messageId}: "${text}"`
+  }
   if (record.type === 'actor_entered') {
     return `${label} entered watch area: ${pointText(payload.from)} -> ${pointText(payload.to)}`
   }

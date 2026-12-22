@@ -3,9 +3,9 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path'
 import { normalizePolicy } from './adventure-policy.js'
 
-export const POLICY_LIBRARY_VERSION = 3
-// Version 2 libraries are migrated in memory by normalizePolicy() when read.
-const SUPPORTED_LIBRARY_VERSIONS = new Set([2, POLICY_LIBRARY_VERSION])
+export const POLICY_LIBRARY_VERSION = 4
+// Version 2 and 3 libraries are migrated in memory by normalizePolicy() when read.
+const SUPPORTED_LIBRARY_VERSIONS = new Set([2, 3, POLICY_LIBRARY_VERSION])
 
 function writeAtomically(file, content) {
   mkdirSync(dirname(file), { recursive: true })
