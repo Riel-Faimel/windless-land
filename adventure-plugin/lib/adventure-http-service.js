@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises'
+import { packWire, unpackWire, WIRE_CONTENT_TYPE } from './wire.js'
 
 const DEFAULT_TIMEOUT_MS = 8000
-const SUPPORTED_API_VERSIONS = new Set([3])
+const SUPPORTED_API_VERSIONS = new Set([4])
 
 function controllerKey(worldId, actorId) {
   return `${worldId}\u0000${actorId}`
@@ -82,10 +83,10 @@ export class AdventureHttpService {
     const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs))
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     const headers = {
-      Accept: 'application/json',
+      Accept: WIRE_CONTENT_TYPE,
       Authorization: `Bearer ${token || session.token}`,
     }
-    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    if (body !== undefined) headers['Content-Type'] = WIRE_CONTENT_TYPE
     if (typeof expectedWorldId === 'string' && expectedWorldId !== '') {
       headers['X-Adventure-World'] = expectedWorldId
     }
@@ -95,7 +96,7 @@ export class AdventureHttpService {
       response = await fetch(`http://127.0.0.1:${session.port}${path}`, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: body === undefined ? undefined : packWire(body),
         signal: requestSignal,
       })
     } catch (error) {
@@ -108,7 +109,7 @@ export class AdventureHttpService {
 
     let payload = null
     try {
-      payload = await response.json()
+      payload = unpackWire(new Uint8Array(await response.arrayBuffer()))
     } catch (error) {
       payload = null
     }

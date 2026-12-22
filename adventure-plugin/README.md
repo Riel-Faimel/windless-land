@@ -8,7 +8,7 @@
 - **通用角色操作**：读取状态、移动、说话、采集和整理物品栏都通过服务端统一的 actor 命令路由；不再有“AI 专用移动”和“人类专用移动”两套角色规则。AI 和人类角色一样拥有 9 格物品栏和 27 格背包。
 - **事件分级与固定处理**：按角色 5×5 附近的其他角色和地形变化生成事件；每个绑定有独立事件策略，可执行固定 `say` / `follow` 而不唤醒模型。
 - **紧凑事件通知**：事件带世界名、`worldId`、revision、其他角色的 `actorId`/名称/类型，不附完整地图；地图仍由 `adventure_get_state` 按需提供。
-- **API v3 长轮询**：`/api/world/observe` 返回紧凑观察；watcher 用 host token 读取，用于发现世界切换。
+- **API v4 二进制 MessagePack 长轮询**：所有游戏 HTTP 请求/响应体使用标准 MessagePack（`Content-Type`/`Accept: application/x-msgpack`）；`/api/world/observe` 返回紧凑观察；watcher 用 host token 读取，用于发现世界切换。
 
 ## 使用
 
@@ -138,11 +138,16 @@
 
 ## 连接方式
 
-独立服务端启动后把端口、host token、`worldId`、`worldName`、`generator` 写入 `saves/session.json`。插件在每次工具调用和事件轮询时读取会话文件，只连接本机 `127.0.0.1`。关闭游戏后会话文件被移除，工具和 watcher 会进入等待或报错。
+独立服务端启动后把端口、host token、`worldId`、`worldName`、`generator` 写入 `saves/session.json`。**会话文件仍是 JSON**（只读，不参与 HTTP 传输）；插件在每次工具调用和事件轮询时读取会话文件，只连接本机 `127.0.0.1`。关闭游戏后会话文件被移除，工具和 watcher 会进入等待或报错。
 
 打包/冻结版本默认把数据放在 `Documents\YamAdventure\saves\`。插件在源码会话不存在时会回退该目录（以及 OneDrive 下的 Documents 候选）；可用 `YAM_ADVENTURE_DATA_DIR` 或 `YAM_ADVENTURE_SESSION_FILE` 指定自定义位置；事件日志目录可用 `YAM_ADVENTURE_EVENT_LOG_DIR` 单独覆盖。
 
-### API v3
+### API v4（二进制 MessagePack）
+
+- 所有游戏 HTTP 请求/响应**体**统一为 `Content-Type: application/x-msgpack` 的标准 MessagePack 二进制；请求同时发送 `Accept: application/x-msgpack`，用 `response.arrayBuffer()` 读出后解包。不是 JSON，也没有 JSON 回退。`saves/session.json` 仍按原样用 JSON 读取。
+- 零依赖编解码在 [`lib/wire.js`](lib/wire.js)：`packWire(value) -> Uint8Array`、`unpackWire(bytes) -> value`（同时导出 `WIRE_CONTENT_TYPE`、`MAX_WIRE_DEPTH=64`）。支持 null/bool、最短 int/uint 8/16/32/64、float64（也能解 float32）、UTF-8 fix/8/16/32 字符串、fix/16/32 数组和仅字符串 key 的 fix/16/32 map。拒绝非字符串/重复 map key、非有限 float（NaN/Infinity）、不支持的 JS 类型、截断/尾随/过深数据；解码 64 位整数超出 JS 安全整数范围会明确报错；整数编码要求 JS safe integer。
+- query strings、`Authorization`、`X-Adventure-World`、请求/响应业务字段形状都不变；错误体同样是 binary，仍为 `{ok:false,error:{code,message}}`（工具仍保留 error.code/message/status/currentWorldId 等映射）。空 POST body 仍可不发送 Content-Type（服务端视为 `{}`）；非空 body 一定打包。
+- 会话文件 `apiVersion` 必须是 4；旧的 API v3（JSON 文本传输）不再支持，插件会报告 unsupported API version。所有端点（world、view、observe、controller claim/release、commands、shutdown/世界守卫）统一走这个二进制 `_request` 路径。
 
 游戏服务端提供：
 
