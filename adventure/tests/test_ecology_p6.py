@@ -331,14 +331,14 @@ class P6DefaultDynamicsTests(unittest.TestCase):
 
 
 class P6PersistenceTests(unittest.TestCase):
-    def test_p6_has_no_new_schema_field_and_v3_round_trips(self) -> None:
+    def test_p6_selection_world_round_trips_on_current_schema(self) -> None:
         world = _selection_world(seed="round-trip-seed", days=3)
         world.save()
         saved = world.save_path.read_text(encoding="utf-8")
         import json
 
         payload = json.loads(saved)
-        self.assertEqual(payload["ecology"]["version"], 3)
+        self.assertEqual(payload["ecology"]["version"], 4)
         self.assertEqual(payload["format"], 5)
         loaded = World.load(
             world.save_path,

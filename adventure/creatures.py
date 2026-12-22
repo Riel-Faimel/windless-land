@@ -196,6 +196,15 @@ class Creature:
     next_reproduce_at: float = 0.0
     next_feed_at: float = 0.0
     last_update_at: float = 0.0
+    # P7 flock/state fields.  Rabbit/fox leave these unset so their P5/P6
+    # payload shape stays unchanged; birds persist all of them.
+    flock_id: str | None = None
+    home_x: int | None = None
+    home_y: int | None = None
+    perch_x: int | None = None
+    perch_y: int | None = None
+    behavior_state: str | None = None
+    state_until: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -233,6 +242,30 @@ class Creature:
         next_reproduce_at = _normalize_next_move_at(self.next_reproduce_at)
         next_feed_at = _normalize_next_move_at(self.next_feed_at)
         last_update_at = _normalize_next_move_at(self.last_update_at)
+        flock_id = self.flock_id
+        if flock_id is not None and (
+            not isinstance(flock_id, str) or not flock_id.strip()
+        ):
+            raise ValueError("creature.flockId must be a non-empty string or null")
+        behavior_state = self.behavior_state
+        if behavior_state is not None and (
+            not isinstance(behavior_state, str) or not behavior_state.strip()
+        ):
+            raise ValueError("creature.state must be a non-empty string or null")
+        for x_label, y_label in (
+            ("home_x", "home_y"),
+            ("perch_x", "perch_y"),
+        ):
+            x_value = getattr(self, x_label)
+            y_value = getattr(self, y_label)
+            if (x_value is None) != (y_value is None):
+                raise ValueError("creature home/perch coordinates need both x and y")
+            if x_value is not None:
+                require_int(x_value, f"creature.{x_label}")
+                require_int(y_value, f"creature.{y_label}")
+        state_until = _normalize_nonnegative_number(
+            self.state_until, "creature.stateUntil"
+        )
         object.__setattr__(self, "sequence", sequence)
         object.__setattr__(self, "species_key", species_key)
         object.__setattr__(self, "energy", energy)
@@ -241,6 +274,9 @@ class Creature:
         object.__setattr__(self, "next_reproduce_at", next_reproduce_at)
         object.__setattr__(self, "next_feed_at", next_feed_at)
         object.__setattr__(self, "last_update_at", last_update_at)
+        object.__setattr__(self, "flock_id", flock_id)
+        object.__setattr__(self, "behavior_state", behavior_state)
+        object.__setattr__(self, "state_until", state_until)
 
     @property
     def kind(self) -> str:
@@ -275,6 +311,17 @@ class Creature:
                     "lastUpdateAt": self.last_update_at,
                 }
             )
+        if self.behavior_state is not None:
+            payload["state"] = self.behavior_state
+            payload["stateUntil"] = self.state_until
+        if self.flock_id is not None:
+            payload["flockId"] = self.flock_id
+        if self.home_x is not None and self.home_y is not None:
+            payload["homeX"] = self.home_x
+            payload["homeY"] = self.home_y
+        if self.perch_x is not None and self.perch_y is not None:
+            payload["perchX"] = self.perch_x
+            payload["perchY"] = self.perch_y
         return payload
 
     @classmethod
@@ -302,6 +349,13 @@ class Creature:
             next_reproduce_at=payload.get("nextReproduceAt", 0.0),
             next_feed_at=payload.get("nextFeedAt", 0.0),
             last_update_at=payload.get("lastUpdateAt", 0.0),
+            flock_id=payload.get("flockId"),
+            home_x=payload.get("homeX"),
+            home_y=payload.get("homeY"),
+            perch_x=payload.get("perchX"),
+            perch_y=payload.get("perchY"),
+            behavior_state=payload.get("state"),
+            state_until=payload.get("stateUntil", 0.0),
         )
 
 
@@ -402,6 +456,12 @@ class CreatureAgentPool:
             CREATURE_CADENCE_LABEL, creature_id, sequence
         )
 
+    def cadence_for(self, creature: Creature) -> float:
+        """Next movement delay for one individual (used by P7 boids too)."""
+        return self._cadence(
+            creature.creature_kind, creature.creature_id, creature.sequence
+        )
+
     def _action(
         self,
         creature: Creature,
@@ -461,12 +521,21 @@ class CreatureAgentPool:
         self,
         now: float,
         probe: Callable[[int, int], tuple[bool, bool]],
+        *,
+        skip_ids: Iterable[str] = (),
     ) -> CreatureTickOutcome:
-        """Advance every creature in this pool to *now* deterministically."""
+        """Advance every creature in this pool to *now* deterministically.
+
+        ``skip_ids`` lets a central scheduler own specific species' movement
+        (P7 birds' boids) without this proxy touching them.
+        """
         changed = 0
         moved = 0
         generated = 0
+        skipped = set(skip_ids)
         for creature_id in sorted(self._creatures):
+            if creature_id in skipped:
+                continue
             before = self._creatures[creature_id]
             creature = before
             if creature.next_move_at <= 0.0:

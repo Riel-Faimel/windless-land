@@ -37,7 +37,7 @@ from .core.spec import (
     ReproductionSpec,
     SpeciesSpec,
 )
-from .traits import ForageTraits, LifeHistoryTraits, PopulationTraits
+from .traits import FlockTraits, ForageTraits, LifeHistoryTraits, PopulationTraits
 
 #: Reference conversion used by the P0 carrying-capacity example.
 GEU_KJ = 100.0
@@ -76,6 +76,12 @@ FOX_REPRODUCTION_COST = 20.0
 FOX_FEEDING_INTERVAL_DAYS = 0.75
 FOX_HUNGER_FRACTION = 0.3
 FOX_METABOLIC_SCALE = 2.5 / 23.0
+#: P7 bird individual calibration.  Birds use their independent seeds/insects
+#: guild only; EnergySpec/ReproductionSpec remain the P1 declarations.
+BIRD_INDIVIDUAL_ASSIMILATION = 0.05
+BIRD_REPRODUCTION_COST = 10.0
+BIRD_MIN_AGE_DAYS = 5.0
+BIRD_REPRODUCTION_INTERVAL_DAYS = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +91,7 @@ class _SpeciesModule:
     population: PopulationTraits | None = None
     movement: MovementTraits | None = None
     life_history: LifeHistoryTraits | None = None
+    flock: FlockTraits | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,9 +242,46 @@ BIRD_SPECIES = _SpeciesModule(
         diet_tags=("seeds_insects",),
         energy=EnergySpec(maintenance=20.0, activity=5.0, max_reserve=60.0),
         reproduction=ReproductionSpec(
-            min_age=5.0, energy_threshold=30.0, litter_size=2, interval=10.0
+            min_age=BIRD_MIN_AGE_DAYS,
+            energy_threshold=30.0,
+            litter_size=2,
+            interval=BIRD_REPRODUCTION_INTERVAL_DAYS,
+        ),
+        genes=(
+            GeneSpec(
+                key="activity",
+                initial=0.5,
+                minimum=0.0,
+                maximum=1.0,
+                mutation_rate=0.02,
+                mutation_sigma=0.04,
+                inheritance=GENE_INHERITANCE_BLEND,
+            ),
+            GeneSpec(
+                key="foraging",
+                initial=0.5,
+                minimum=0.0,
+                maximum=1.0,
+                mutation_rate=0.02,
+                mutation_sigma=0.04,
+                inheritance=GENE_INHERITANCE_PICK,
+            ),
         ),
     ),
+    life_history=LifeHistoryTraits(
+        initial_energy_fraction=0.6,
+        initial_age_fraction_min=0.5,
+        initial_age_fraction_max=0.9,
+        assimilation_efficiency=BIRD_INDIVIDUAL_ASSIMILATION,
+        max_intake_multiplier=1.25,
+        rest_activity_fraction=0.25,
+        reproduction_cost=BIRD_REPRODUCTION_COST,
+        newborn_energy_fraction=0.35,
+        feeding_interval_days=0.0,
+        activity_gene="activity",
+        foraging_gene="foraging",
+    ),
+    flock=FlockTraits(),
     population=PopulationTraits(
         region_scale=SCALE_LOCAL,
         forage_species="seeds_insects",
@@ -423,10 +467,19 @@ def life_history_traits(module: Any) -> LifeHistoryTraits | None:
     return getattr(module, "life_history", None)
 
 
+def flock_traits(module: Any) -> FlockTraits | None:
+    """Read the optional P7 flock/boids trait of a consumer module."""
+    return getattr(module, "flock", None)
+
+
 __all__ = [
     "BIRD_FORAGE_LAND_COVER",
     "BIRD_FORAGE_REGEN_RATE",
+    "BIRD_INDIVIDUAL_ASSIMILATION",
+    "BIRD_MIN_AGE_DAYS",
     "BIRD_PAIR_DAILY_DEMAND",
+    "BIRD_REPRODUCTION_COST",
+    "BIRD_REPRODUCTION_INTERVAL_DAYS",
     "DEFAULT_BEHAVIOR_MODULES",
     "DEFAULT_ECOLOGY_REGISTRY",
     "DEFAULT_SPECIES_MODULES",
@@ -455,6 +508,7 @@ __all__ = [
     "STUMP_SPECIES",
     "TREE_SPECIES",
     "default_ecology_registry",
+    "flock_traits",
     "life_history_traits",
     "species_traits",
 ]

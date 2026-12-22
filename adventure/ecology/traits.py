@@ -262,4 +262,95 @@ def _nonnegative(value: object, label: str) -> float:
     return number
 
 
-__all__ = ["ForageTraits", "LifeHistoryTraits", "PopulationTraits"]
+@dataclass(frozen=True, slots=True)
+class FlockTraits:
+    """P7 data-driven small-flock boids and flight/perch/forage policy.
+
+    Neighbours are other same-species individuals in the same local region.
+    Separation pushes away inside ``separation_radius``; alignment matches the
+    average heading and cohesion steers to the average position inside
+    ``neighborhood_radius``.  A bird outside its home range is steered back.
+    The state machine is driven by energy fractions and timers only; no
+    species key branches live in the engine.
+    """
+
+    neighborhood_radius: float = 8.0
+    separation_radius: float = 1.5
+    separation_weight: float = 1.5
+    alignment_weight: float = 0.8
+    cohesion_weight: float = 0.5
+    wander_weight: float = 0.1
+    home_radius: float = 24.0
+    home_weight: float = 1.0
+    flight_activity_fraction: float = 1.0
+    foraging_activity_fraction: float = 0.6
+    perch_activity_fraction: float = 0.25
+    hunger_fraction: float = 0.55
+    satiety_fraction: float = 0.8
+    perch_duration_min_seconds: float = 30.0
+    perch_duration_max_seconds: float = 90.0
+    flight_duration_min_seconds: float = 4.0
+    flight_duration_max_seconds: float = 12.0
+    #: Social small-flock ceiling (P0: 1-3 pairs = 2-6 birds).  It only stops
+    #: further births; it never refills a depleted flock.
+    max_group_size: int = 6
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_group_size, bool)
+            or not isinstance(self.max_group_size, int)
+            or self.max_group_size <= 0
+        ):
+            raise ValueError("flock max_group_size must be a positive integer")
+        for label in (
+            "neighborhood_radius",
+            "separation_radius",
+            "home_radius",
+        ):
+            value = _positive(getattr(self, label), f"flock {label}")
+            object.__setattr__(self, label, value)
+        for label in (
+            "separation_weight",
+            "alignment_weight",
+            "cohesion_weight",
+            "wander_weight",
+            "home_weight",
+        ):
+            value = _nonnegative(getattr(self, label), f"flock {label}")
+            object.__setattr__(self, label, value)
+        if (
+            self.separation_weight
+            + self.alignment_weight
+            + self.cohesion_weight
+            + self.wander_weight
+            + self.home_weight
+            <= 0.0
+        ):
+            raise ValueError("flock steering weights must not all be zero")
+        for label in (
+            "flight_activity_fraction",
+            "foraging_activity_fraction",
+            "perch_activity_fraction",
+            "hunger_fraction",
+            "satiety_fraction",
+        ):
+            value = _unit_interval(getattr(self, label), f"flock {label}")
+            object.__setattr__(self, label, value)
+        if not self.hunger_fraction <= self.satiety_fraction:
+            raise ValueError("flock hunger_fraction must not exceed satiety_fraction")
+        for prefix in ("perch_duration", "flight_duration"):
+            low = _nonnegative(
+                getattr(self, prefix + "_min_seconds"),
+                f"flock {prefix}_min_seconds",
+            )
+            high = _nonnegative(
+                getattr(self, prefix + "_max_seconds"),
+                f"flock {prefix}_max_seconds",
+            )
+            if low > high:
+                raise ValueError(f"flock {prefix}_min_seconds exceeds maximum")
+            object.__setattr__(self, prefix + "_min_seconds", low)
+            object.__setattr__(self, prefix + "_max_seconds", high)
+
+
+__all__ = ["FlockTraits", "ForageTraits", "LifeHistoryTraits", "PopulationTraits"]

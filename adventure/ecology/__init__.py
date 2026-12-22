@@ -76,7 +76,7 @@ from .manager import (
     RegionState,
 )
 from .resources import LandEstimate, RegionLandEstimator
-from .traits import ForageTraits, LifeHistoryTraits, PopulationTraits
+from .traits import FlockTraits, ForageTraits, LifeHistoryTraits, PopulationTraits
 
 __all__ = [
     "DEFAULT_BEHAVIOR_MODULES",
@@ -102,6 +102,7 @@ __all__ = [
     "EcologyConfig",
     "EcologyManager",
     "EcologyTickOutcome",
+    "FlockTraits",
     "ForageField",
     "ForageTraits",
     "InterestRecord",
