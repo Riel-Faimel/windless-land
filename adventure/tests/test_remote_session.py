@@ -13,6 +13,7 @@ from unittest.mock import patch
 from adventure.client import RemoteWorld
 from adventure.client_session import ClientSession
 from adventure.remote_worker import (
+    EcologyEvent,
     MoveEvent,
     RemoteWorker,
     ViewEvent,
@@ -281,6 +282,7 @@ class _FakeConnection:
     def __init__(self) -> None:
         self.view_calls = 0
         self.move_calls: list[tuple[int, int, int]] = []
+        self.ecology_calls = 0
         self.release_event = threading.Event()
         self.block_moves = False
 
@@ -293,6 +295,10 @@ class _FakeConnection:
         if self.block_moves:
             self.release_event.wait(2.0)
         return _command_payload(x=dx * len(self.move_calls), steps=len(self.move_calls))
+
+    def ecology_debug(self) -> dict:
+        self.ecology_calls += 1
+        return {"version": 5, "knownLocalRegions": 2, "activeLocalRegions": 1}
 
 
 class WorkerTests(unittest.TestCase):
@@ -329,6 +335,21 @@ class WorkerTests(unittest.TestCase):
         self.assertIsInstance(events[2], MoveEvent)
         self.assertEqual(events[2].request_id, 2)
         self.assertEqual(connection.move_calls, [(1, 0, 1), (0, 1, 1)])
+
+    def test_queue_ecology_debug_returns_an_async_ecology_event(self) -> None:
+        connection = _FakeConnection()
+        worker = RemoteWorker(connection)
+        worker.start()
+        try:
+            worker.queue_ecology_debug()
+            events = self._wait_for_events(worker, 1)
+        finally:
+            worker.stop()
+        self.assertEqual(len(events), 1)
+        self.assertIsInstance(events[0], EcologyEvent)
+        self.assertIsNone(events[0].error)
+        self.assertEqual(events[0].ecology["version"], 5)
+        self.assertEqual(connection.ecology_calls, 1)
 
     def test_submitting_a_slow_command_does_not_block_the_caller(self) -> None:
         connection = _FakeConnection()
