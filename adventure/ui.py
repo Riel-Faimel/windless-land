@@ -485,6 +485,8 @@ _MAP_LEGEND_MARKERS = (
     ("tree", "树"),
     ("bush_mature", "树莓丛（成熟）"),
     ("bush_immature", "树莓丛（未成熟）"),
+    ("rock", "岩石"),
+    ("stump", "树桩"),
     ("rabbit", "兔"),
     ("bird", "鸟"),
     ("fox", "狐"),
@@ -576,6 +578,82 @@ def _paint_map_marker(
             painter.setBrush(QColor(201, 205, 175, 180))
             for dx, dy in ((-0.38, 0.05), (0.22, -0.28), (0.40, 0.28)):
                 painter.drawEllipse(QPointF(cx + dx * r, cy + dy * r), r * 0.09, r * 0.09)
+    elif marker == "rock":
+        painter.setPen(
+            QPen(
+                QColor(10, 16, 14, 225),
+                max(1.0, size * 0.08),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QColor("#939c97"))
+        rock = QPainterPath()
+        rock.moveTo(cx - r * 0.88, cy + r * 0.62)
+        rock.lineTo(cx - r * 0.98, cy + r * 0.10)
+        rock.lineTo(cx - r * 0.48, cy - r * 0.56)
+        rock.lineTo(cx + r * 0.08, cy - r * 0.82)
+        rock.lineTo(cx + r * 0.72, cy - r * 0.45)
+        rock.lineTo(cx + r * 0.98, cy + r * 0.12)
+        rock.lineTo(cx + r * 0.72, cy + r * 0.66)
+        rock.lineTo(cx - r * 0.28, cy + r * 0.78)
+        rock.closeSubpath()
+        painter.drawPath(rock)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#c3ccc5"))
+        facet = QPainterPath()
+        facet.moveTo(cx - r * 0.58, cy - r * 0.02)
+        facet.lineTo(cx - r * 0.20, cy - r * 0.50)
+        facet.lineTo(cx + r * 0.25, cy - r * 0.55)
+        facet.lineTo(cx + r * 0.10, cy - r * 0.08)
+        facet.lineTo(cx - r * 0.34, cy + r * 0.22)
+        facet.closeSubpath()
+        painter.drawPath(facet)
+        painter.setBrush(QColor("#6f7975"))
+        painter.drawEllipse(QPointF(cx + r * 0.46, cy + r * 0.35), r * 0.18, r * 0.27)
+        painter.setPen(
+            QPen(
+                QColor("#4f5956"),
+                max(0.8, size * 0.05),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(
+            QPointF(cx - r * 0.10, cy + r * 0.05),
+            QPointF(cx + r * 0.12, cy + r * 0.55),
+        )
+    elif marker == "stump":
+        trunk = QPainterPath()
+        trunk.moveTo(cx - r * 0.80, cy + r * 0.78)
+        trunk.lineTo(cx - r * 0.66, cy - r * 0.18)
+        trunk.lineTo(cx + r * 0.66, cy - r * 0.18)
+        trunk.lineTo(cx + r * 0.80, cy + r * 0.78)
+        trunk.quadTo(cx, cy + r * 1.06, cx - r * 0.80, cy + r * 0.78)
+        trunk.closeSubpath()
+        painter.setPen(
+            QPen(
+                QColor(42, 25, 12, 230),
+                max(1.0, size * 0.09),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QColor("#8a603b"))
+        painter.drawPath(trunk)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#6b4a2f"))
+        painter.drawEllipse(QPointF(cx - r * 0.46, cy + r * 0.72), r * 0.28, r * 0.14)
+        painter.drawEllipse(QPointF(cx + r * 0.44, cy + r * 0.76), r * 0.26, r * 0.13)
+        painter.setBrush(QColor("#d5ab73"))
+        painter.drawEllipse(QPointF(cx, cy - r * 0.18), r * 0.68, r * 0.30)
+        painter.setPen(QPen(QColor("#8a603b"), max(0.8, size * 0.055)))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(cx, cy - r * 0.18), r * 0.40, r * 0.17)
+        painter.setPen(QPen(QColor("#6b4a2f"), max(0.7, size * 0.045)))
+        painter.drawEllipse(QPointF(cx, cy - r * 0.18), r * 0.16, r * 0.07)
     elif marker == "rabbit":
         rabbit_outline = QPen(QColor("#5a4630"), max(0.9, size * 0.07))
         painter.setPen(rabbit_outline)
@@ -818,6 +896,7 @@ class MapCanvas(QWidget):
             ) or f"entity-{index}"
             if kind == "tree":
                 marker = "tree"
+                layer = 2
             elif kind == "raspberry_bush":
                 mature = bool(
                     getattr(entity, "mature", True)
@@ -825,11 +904,19 @@ class MapCanvas(QWidget):
                     else entity.get("mature", True)
                 )
                 marker = "bush_mature" if mature else "bush_immature"
+                layer = 1
+            elif kind == "rock":
+                marker = "rock"
+                layer = 0
+            elif kind == "stump":
+                marker = "stump"
+                layer = 0
             else:
                 marker = "unknown"
+                layer = 0
             markers.append(
                 (
-                    0,
+                    layer,
                     marker,
                     int(getattr(entity, "x", 0) if not isinstance(entity, dict) else entity.get("x", 0)),
                     int(getattr(entity, "y", 0) if not isinstance(entity, dict) else entity.get("y", 0)),
@@ -847,7 +934,7 @@ class MapCanvas(QWidget):
             marker = kind if kind in ("rabbit", "bird", "fox") else "unknown"
             markers.append(
                 (
-                    1,
+                    3,
                     marker,
                     int(getattr(creature, "x", 0) if not isinstance(creature, dict) else creature.get("x", 0)),
                     int(getattr(creature, "y", 0) if not isinstance(creature, dict) else creature.get("y", 0)),
@@ -875,7 +962,7 @@ class MapCanvas(QWidget):
             )
             markers.append(
                 (
-                    2,
+                    4,
                     marker,
                     int(getattr(actor, "x", 0) if not isinstance(actor, dict) else actor.get("x", 0)),
                     int(getattr(actor, "y", 0) if not isinstance(actor, dict) else actor.get("y", 0)),
@@ -889,8 +976,13 @@ class MapCanvas(QWidget):
         except (TypeError, ValueError):
             self_x = self_y = None
         if self_x is not None and self_y is not None:
-            markers.append((3, "self", self_x, self_y, self_id or "self", False))
-        for order, marker, x, y, identity, jitter in markers:
+            markers.append((5, "self", self_x, self_y, self_id or "self", False))
+        # Structure entities (rock/stump) sit below bushes, which sit below
+        # trees; creatures, actors and the player draw on top of all scenery.
+        for order, marker, x, y, identity, jitter in sorted(
+            markers,
+            key=lambda item: (item[0], item[3], item[2], item[4]),
+        ):
             point = point_for(x, y)
             if point is None:
                 continue
@@ -2620,6 +2712,7 @@ class GameCanvas(QWidget):
         max_x = math.floor(camera_x) + cols + 1
         min_y = math.floor(camera_y) - 1
         max_y = math.floor(camera_y) + rows + 1
+        structures: list[object] = []
         bushes: list[object] = []
         trees: list[object] = []
         for entity in entities:
@@ -2628,10 +2721,19 @@ class GameCanvas(QWidget):
             if not (min_x <= x <= max_x and min_y <= y <= max_y):
                 continue
             kind = str(getattr(entity, "kind", ""))
-            if kind == "raspberry_bush":
+            if kind in ("rock", "stump"):
+                structures.append(entity)
+            elif kind == "raspberry_bush":
                 bushes.append(entity)
             elif kind == "tree":
                 trees.append(entity)
+        structures.sort(
+            key=lambda e: (
+                int(getattr(e, "y", 0)),
+                int(getattr(e, "x", 0)),
+                _entity_identity(e),
+            )
+        )
         bushes.sort(
             key=lambda e: (
                 int(getattr(e, "y", 0)),
@@ -2646,6 +2748,13 @@ class GameCanvas(QWidget):
                 _entity_identity(e),
             )
         )
+        for entity in structures:
+            entity_x = offset_x + (entity.x - camera_x + 0.5) * CELL_SIZE
+            entity_y = offset_y + (entity.y - camera_y + 0.5) * CELL_SIZE
+            if str(getattr(entity, "kind", "")) == "rock":
+                self._draw_rock(painter, entity_x, entity_y, entity, now)
+            else:
+                self._draw_stump(painter, entity_x, entity_y, entity, now)
         for entity in bushes:
             entity_x = offset_x + (entity.x - camera_x + 0.5) * CELL_SIZE
             entity_y = offset_y + (entity.y - camera_y + 0.5) * CELL_SIZE
@@ -2833,6 +2942,331 @@ class GameCanvas(QWidget):
             painter.drawEllipse(
                 QPointF(cx + 4.2 + sway * 0.6, cy - 8.4), 2.0, 1.2
             )
+        painter.restore()
+
+    def _draw_rock(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        entity: object,
+        now: float,
+    ) -> None:
+        variant = int(getattr(entity, "variant", 0)) % 4
+        palettes = (
+            ("#252b2d", "#5a6263", "#7f8988", "#aab4af", "#cdd6cf"),
+            ("#3f2f21", "#7d6248", "#a38360", "#c2a27a", "#e0c59d"),
+            ("#27342a", "#4e5e4d", "#6d7d62", "#8d9b76", "#b7c397"),
+            ("#282c37", "#535b69", "#747d8a", "#979fa9", "#c4cbd1"),
+        )
+        shadow, dark, mid, light, highlight = palettes[variant]
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 82))
+        painter.drawEllipse(QPointF(cx, cy + 9.2), 11.2, 3.0)
+        outline = QPen(
+            QColor(dark),
+            0.95,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        if variant == 0:
+            # Rounded boulder with a tiny companion stone.
+            body = QPainterPath()
+            body.moveTo(cx - 10.4, cy + 8.2)
+            body.cubicTo(cx - 13.0, cy + 3.0, cx - 10.4, cy - 4.4, cx - 4.6, cy - 7.6)
+            body.cubicTo(cx + 0.2, cy - 10.2, cx + 8.0, cy - 8.0, cx + 10.4, cy - 2.2)
+            body.cubicTo(cx + 12.8, cy + 2.4, cx + 10.8, cy + 7.6, cx + 5.8, cy + 8.6)
+            body.lineTo(cx - 5.2, cy + 8.6)
+            body.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QColor(mid))
+            painter.drawPath(body)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(light))
+            facet = QPainterPath()
+            facet.moveTo(cx - 7.4, cy + 1.0)
+            facet.cubicTo(cx - 6.6, cy - 3.4, cx - 2.8, cy - 6.0, cx + 1.2, cy - 5.4)
+            facet.cubicTo(cx + 2.8, cy - 2.2, cx + 0.8, cy + 1.0, cx - 2.4, cy + 2.6)
+            facet.closeSubpath()
+            painter.drawPath(facet)
+            painter.setBrush(QColor(highlight))
+            painter.drawEllipse(QPointF(cx - 2.2, cy - 4.4), 2.2, 1.0)
+            painter.setPen(
+                QPen(
+                    QColor(shadow),
+                    0.9,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            painter.drawLine(QPointF(cx + 1.8, cy + 1.8), QPointF(cx + 5.2, cy + 8.4))
+            painter.setPen(outline)
+            painter.setBrush(QColor(dark))
+            painter.drawEllipse(QPointF(cx + 9.0, cy + 6.6), 3.2, 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(mid))
+            painter.drawEllipse(QPointF(cx + 8.6, cy + 6.0), 2.5, 1.5)
+        elif variant == 1:
+            # Flat sandstone slab with a top face and horizontal strata.
+            body = QPainterPath()
+            body.moveTo(cx - 12.6, cy + 4.0)
+            body.lineTo(cx - 10.4, cy - 1.6)
+            body.lineTo(cx - 4.6, cy - 5.6)
+            body.lineTo(cx + 4.4, cy - 6.4)
+            body.lineTo(cx + 11.2, cy - 1.6)
+            body.lineTo(cx + 12.8, cy + 4.0)
+            body.lineTo(cx + 8.4, cy + 8.6)
+            body.lineTo(cx - 8.0, cy + 8.6)
+            body.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QColor(mid))
+            painter.drawPath(body)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(light))
+            top_face = QPainterPath()
+            top_face.moveTo(cx - 9.4, cy - 1.2)
+            top_face.lineTo(cx - 4.0, cy - 4.6)
+            top_face.lineTo(cx + 5.0, cy - 4.9)
+            top_face.lineTo(cx + 9.4, cy - 1.0)
+            top_face.lineTo(cx + 4.0, cy + 1.6)
+            top_face.lineTo(cx - 4.2, cy + 1.7)
+            top_face.closeSubpath()
+            painter.drawPath(top_face)
+            painter.setBrush(QColor(highlight))
+            painter.drawEllipse(QPointF(cx - 1.0, cy - 2.6), 3.4, 1.0)
+            painter.setPen(
+                QPen(
+                    QColor(shadow),
+                    1.0,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            painter.drawLine(QPointF(cx - 7.2, cy + 4.8), QPointF(cx + 5.4, cy + 4.9))
+            painter.drawLine(QPointF(cx - 4.0, cy + 7.0), QPointF(cx + 8.2, cy + 7.1))
+            painter.setPen(
+                QPen(
+                    QColor(dark),
+                    0.9,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            painter.drawLine(QPointF(cx + 1.8, cy - 4.6), QPointF(cx + 3.8, cy - 1.2))
+        elif variant == 2:
+            # Moss-covered boulder.
+            body = QPainterPath()
+            body.moveTo(cx - 10.2, cy + 8.0)
+            body.cubicTo(cx - 12.6, cy + 3.0, cx - 9.8, cy - 4.0, cx - 3.2, cy - 7.6)
+            body.cubicTo(cx + 2.2, cy - 10.2, cx + 9.2, cy - 7.0, cx + 11.0, cy - 1.2)
+            body.cubicTo(cx + 12.8, cy + 4.0, cx + 9.4, cy + 8.6, cx + 3.8, cy + 8.6)
+            body.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QColor(mid))
+            painter.drawPath(body)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(dark))
+            painter.drawEllipse(QPointF(cx - 1.8, cy + 5.6), 6.0, 2.3)
+            painter.setBrush(QColor(light))
+            painter.drawEllipse(QPointF(cx + 2.8, cy - 1.2), 5.2, 3.6)
+            painter.setBrush(QColor("#4c6e43"))
+            painter.drawEllipse(QPointF(cx - 3.6, cy - 5.2), 4.2, 1.9)
+            painter.drawEllipse(QPointF(cx + 2.6, cy - 6.2), 3.0, 1.4)
+            painter.setBrush(QColor("#6f925d"))
+            painter.drawEllipse(QPointF(cx - 4.6, cy - 5.6), 2.0, 0.9)
+            painter.setBrush(QColor("#5d7e50"))
+            painter.drawEllipse(QPointF(cx - 6.4, cy + 1.2), 1.5, 0.9)
+            painter.drawEllipse(QPointF(cx + 6.0, cy + 2.6), 1.3, 0.8)
+        else:
+            # Tall split slate shards.
+            left = QPainterPath()
+            left.moveTo(cx - 10.2, cy + 8.4)
+            left.lineTo(cx - 8.6, cy - 2.6)
+            left.lineTo(cx - 5.0, cy - 8.4)
+            left.lineTo(cx - 1.2, cy - 3.2)
+            left.lineTo(cx - 2.4, cy + 8.4)
+            left.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QColor(mid))
+            painter.drawPath(left)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(light))
+            painter.drawEllipse(QPointF(cx - 5.5, cy - 2.4), 1.7, 2.4)
+            right = QPainterPath()
+            right.moveTo(cx + 0.8, cy + 8.4)
+            right.lineTo(cx + 2.8, cy - 5.8)
+            right.lineTo(cx + 6.6, cy - 1.6)
+            right.lineTo(cx + 9.8, cy + 3.4)
+            right.lineTo(cx + 8.0, cy + 8.4)
+            right.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QColor(light))
+            painter.drawPath(right)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(highlight))
+            painter.drawEllipse(QPointF(cx + 5.0, cy - 2.4), 1.4, 2.6)
+            painter.setPen(
+                QPen(
+                    QColor(shadow),
+                    0.9,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            painter.drawLine(QPointF(cx + 3.8, cy + 2.0), QPointF(cx + 7.0, cy + 7.4))
+        painter.restore()
+
+    def _draw_stump(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        entity: object,
+        now: float,
+    ) -> None:
+        variant = int(getattr(entity, "variant", 0)) % 3
+        palettes = (
+            ("#3b2817", "#6f5033", "#8f6a43", "#c49b64", "#e0bd86"),
+            ("#2c251f", "#554536", "#75624d", "#9c8768", "#c2ac87"),
+            ("#22301d", "#46523a", "#5f6a48", "#8a9061", "#aab37f"),
+        )
+        shadow, dark, bark, rim, cut = palettes[variant]
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 80))
+        painter.drawEllipse(QPointF(cx, cy + 9.3), 10.4, 2.9)
+        half_top = (6.4, 7.0, 7.6)[variant]
+        half_bottom = (7.8, 9.4, 9.0)[variant]
+        top_y = (cy - 5.4, cy - 4.4, cy - 5.8)[variant]
+        bottom_y = cy + 8.8
+        painter.setBrush(QColor(dark))
+        painter.drawEllipse(QPointF(cx - half_bottom * 0.78, cy + 7.6), 3.0, 1.5)
+        painter.drawEllipse(QPointF(cx + half_bottom * 0.78, cy + 7.8), 2.8, 1.4)
+        body = QPainterPath()
+        body.moveTo(cx - half_bottom, bottom_y)
+        body.cubicTo(
+            cx - half_bottom * 0.92,
+            cy + 2.4,
+            cx - half_top,
+            top_y + 2.4,
+            cx - half_top,
+            top_y,
+        )
+        body.lineTo(cx + half_top, top_y)
+        body.cubicTo(
+            cx + half_top,
+            top_y + 2.4,
+            cx + half_bottom * 0.92,
+            cy + 2.4,
+            cx + half_bottom,
+            bottom_y,
+        )
+        body.quadTo(cx, bottom_y + 2.2, cx - half_bottom, bottom_y)
+        body.closeSubpath()
+        painter.setPen(
+            QPen(
+                QColor(shadow),
+                1.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QColor(bark))
+        painter.drawPath(body)
+
+        painter.setPen(
+            QPen(
+                QColor(shadow),
+                1.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(
+            QPointF(cx - half_top * 0.48, top_y + 3.6),
+            QPointF(cx - half_bottom * 0.40, bottom_y - 1.0),
+        )
+        painter.drawLine(
+            QPointF(cx + half_top * 0.34, top_y + 4.0),
+            QPointF(cx + half_bottom * 0.36, bottom_y - 2.2),
+        )
+        painter.setPen(
+            QPen(
+                QColor(rim),
+                0.9,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(
+            QPointF(cx + half_top * 0.48, top_y + 4.8),
+            QPointF(cx + half_bottom * 0.55, bottom_y - 2.8),
+        )
+
+        painter.setPen(QPen(QColor(shadow), 0.9))
+        painter.setBrush(QColor(cut))
+        painter.drawEllipse(QPointF(cx, top_y), half_top, 2.6)
+        painter.setPen(QPen(QColor(rim), 0.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(cx, top_y), half_top * 0.68, 1.75)
+        painter.drawEllipse(QPointF(cx, top_y), half_top * 0.34, 0.88)
+
+        if variant == 0:
+            # Freshly cut stump with a short side branch.
+            painter.setPen(QPen(QColor(dark), 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setBrush(QColor(bark))
+            painter.drawEllipse(QPointF(cx + half_top + 1.9, cy + 1.5), 2.0, 2.6)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(rim))
+            painter.drawEllipse(QPointF(cx + half_top + 2.0, cy + 0.9), 1.2, 1.4)
+        elif variant == 1:
+            # Weathered, wider stump with cracks and a broken rim notch.
+            painter.setPen(
+                QPen(
+                    QColor(shadow),
+                    1.0,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
+            painter.drawLine(
+                QPointF(cx - half_top * 0.10, top_y - 2.3),
+                QPointF(cx + half_top * 0.24, top_y + 1.8),
+            )
+            painter.drawLine(
+                QPointF(cx - half_bottom * 0.20, cy + 2.0),
+                QPointF(cx - half_bottom * 0.05, cy + 6.6),
+            )
+            notch = QPainterPath()
+            notch.moveTo(cx + half_top * 0.15, top_y - 2.4)
+            notch.lineTo(cx + half_top * 0.55, top_y - 1.2)
+            notch.lineTo(cx + half_top * 0.30, top_y + 0.6)
+            notch.closeSubpath()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(shadow))
+            painter.drawPath(notch)
+        else:
+            # Old mossy stump.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#4f6d3d"))
+            painter.drawEllipse(
+                QPointF(cx - half_top * 0.40, top_y + 0.6),
+                half_top * 0.48,
+                1.45,
+            )
+            painter.drawEllipse(QPointF(cx + half_bottom * 0.62, cy + 4.6), 2.4, 3.0)
+            painter.setBrush(QColor("#6d8c51"))
+            painter.drawEllipse(
+                QPointF(cx - half_top * 0.55, top_y - 0.2),
+                half_top * 0.20,
+                0.65,
+            )
+            painter.drawEllipse(QPointF(cx + half_bottom * 0.58, cy + 3.8), 1.2, 1.5)
         painter.restore()
 
     def _draw_raspberry_bush(
@@ -3338,7 +3772,7 @@ class GameCanvas(QWidget):
             self._draw_chunk_labels(painter, camera_x, camera_y, cols, rows, offset_x, offset_y)
             painter.restore()
 
-        # Layering: terrain < bushes < trees < ground creatures < actors < birds.
+        # Layering: terrain < rocks/stumps < bushes < trees < ground creatures < actors < birds.
         self._draw_scenery(
             painter, now, camera_x, camera_y, offset_x, offset_y, cols, rows
         )
