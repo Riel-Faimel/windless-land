@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import urllib.error
 import urllib.request
@@ -54,6 +55,97 @@ class SessionInfo:
     world_name: str
     generator: str
     seed: str
+
+
+MAX_CHAT_MESSAGES = 50
+
+
+@dataclass(frozen=True, slots=True)
+class ChatMessage:
+    """One read-only public chat message parsed from a view state.
+
+    ``id`` keeps the server's scalar value, while the JSON field ``actorId`` is
+    exposed as the same snake_case naming used by the other client objects.
+    """
+
+    id: int | str
+    at: float
+    actor_id: str
+    name: str
+    kind: str
+    text: str
+    x: int
+    y: int
+
+    @property
+    def message_id(self) -> int | str:
+        return self.id
+
+
+def _parse_chat_messages(raw: object) -> tuple[ChatMessage, ...]:
+    """Parse ``state["chat"]`` defensively, keeping the newest 50 valid items.
+
+    Chat is a convenience layer: a missing field (older servers), wrong
+    container types, or malformed individual entries must never invalidate the
+    rest of the world view.
+    """
+    if not isinstance(raw, list):
+        return ()
+    messages: list[ChatMessage] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        message_id = item.get("id")
+        if (
+            isinstance(message_id, bool)
+            or not isinstance(message_id, (int, str))
+            or message_id == ""
+        ):
+            continue
+        raw_at = item.get("at")
+        if isinstance(raw_at, bool) or not isinstance(raw_at, (int, float)):
+            continue
+        try:
+            at_value = float(raw_at)
+        except (OverflowError, ValueError):
+            continue
+        if not math.isfinite(at_value):
+            continue
+        actor_id = item.get("actorId")
+        if not isinstance(actor_id, str) or actor_id == "":
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or text.strip() == "":
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or name.strip() == "":
+            name = actor_id
+        kind = item.get("kind")
+        if not isinstance(kind, str):
+            kind = ""
+        raw_x, raw_y = item.get("x"), item.get("y")
+        if (
+            isinstance(raw_x, bool)
+            or isinstance(raw_y, bool)
+            or not isinstance(raw_x, int)
+            or not isinstance(raw_y, int)
+        ):
+            continue
+        messages.append(
+            ChatMessage(
+                id=message_id,
+                at=at_value,
+                actor_id=actor_id,
+                name=name,
+                kind=kind,
+                text=text,
+                x=raw_x,
+                y=raw_y,
+            )
+        )
+    if len(messages) > MAX_CHAT_MESSAGES:
+        messages = messages[-MAX_CHAT_MESSAGES:]
+    return tuple(messages)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +310,9 @@ class RemoteWorld:
         self.entity_count = 0
         self.creatures: tuple[SimpleNamespace, ...] = ()
         self.creature_count = 0
+        #: Read-only nearby public chat from the latest view/observe state.
+        self.chat: tuple[ChatMessage, ...] = ()
+        self.chat_count = 0
         self.x = 0
         self.y = 0
         self.steps = 0
@@ -372,6 +467,12 @@ class RemoteWorld:
                 )
             self.creatures = tuple(parsed_creatures)
             self.creature_count = len(parsed_creatures)
+
+            # Chat is optional and non-authoritative for gameplay: older
+            # servers omit it, and individual malformed entries are skipped
+            # instead of failing the whole view.
+            self.chat = _parse_chat_messages(state.get("chat"))
+            self.chat_count = len(self.chat)
 
             self.self_actor = SimpleNamespace(
                 actor_id=self_id,

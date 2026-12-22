@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import threading
@@ -18,8 +19,13 @@ from PySide6.QtGui import QImage, QKeyEvent, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from adventure.api import GameApiServer
-from adventure.client import RemoteWorld
+from adventure.api import API_VERSION, GameApiServer
+from adventure.client import (
+    MAX_CHAT_MESSAGES,
+    ChatMessage,
+    RemoteWorld,
+    _parse_chat_messages,
+)
 from adventure.client_session import ClientSession
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.terrain import VARIANTS_PER_TERRAIN, get_generator_appearance
@@ -264,6 +270,8 @@ class _FakeWorld:
         self.last_view_generated = 0
         self.actor_count = len(self.actors)
         self.save_path = Path("world.json")
+        self.chat = ()
+        self.chat_count = 0
         self.x = 0
         self.y = 0
         self.steps = 0
@@ -798,6 +806,7 @@ def _map_state(
     actors=None,
     entities=(),
     creatures=(),
+    chat=(),
 ) -> dict:
     x0 = x - width // 2
     y0 = y - height // 2
@@ -831,6 +840,7 @@ def _map_state(
         "actors": list(actors),
         "entities": list(entities),
         "creatures": list(creatures),
+        "chat": list(chat),
         "view": {
             "x0": x0,
             "y0": y0,
@@ -843,6 +853,72 @@ def _map_state(
     }
 
 
+def _chat_payload(
+    message_id=1,
+    *,
+    at: float = 1700000000.0,
+    actor_id: str = "ai-1",
+    name: str = "DeepSeek",
+    kind: str = "ai",
+    text: str = "你好",
+    x: int = 1,
+    y: int = 2,
+) -> dict:
+    return {
+        "id": message_id,
+        "at": at,
+        "actorId": actor_id,
+        "name": name,
+        "kind": kind,
+        "text": text,
+        "x": x,
+        "y": y,
+    }
+
+
+class _ChatFakeWorld(_FakeWorld):
+    """Fake direct RemoteWorld that records and publishes ``say`` messages."""
+
+    def __init__(self, actors, *, tiles=None, chat=()) -> None:
+        super().__init__(actors, tiles=tiles)
+        self.chat = tuple(chat)
+        self.chat_count = len(self.chat)
+        self.next_chat_id = 1000
+        self.chat_error: BaseException | None = None
+        self.speech_text: str | None = None
+
+    def speech_for(self, actor_id: str) -> str | None:
+        if actor_id == self.actor_id:
+            return self.speech_text
+        return None
+
+    def command(self, command: dict) -> dict:
+        if command.get("action") != "say":
+            return super().command(command)
+        self.commands.append(dict(command))
+        if self.chat_error is not None:
+            raise self.chat_error
+        text = str(command.get("text", ""))
+        actor = self.self_actor
+        self.speech_text = text
+        self.next_chat_id += 1
+        self.chat = self.chat + (
+            ChatMessage(
+                id=self.next_chat_id,
+                at=time.time(),
+                actor_id=self.actor_id,
+                name=actor.name,
+                kind=actor.kind,
+                text=text,
+                x=actor.x,
+                y=actor.y,
+            ),
+        )
+        self.chat_count = len(self.chat)
+        self.revision += 1
+        return {"actorId": self.actor_id, "action": "say", "text": text, "revision": self.revision}
+
+
 class _FakeSession:
     """Minimal ClientSession stand-in for MainWindow's session path."""
 
@@ -853,6 +929,8 @@ class _FakeSession:
         self.view_size_calls: list[tuple[int, int]] = []
         self.request_view_calls = 0
         self.pump_calls = 0
+        self.pump_changed = False
+        self.commands: list[dict] = []
         self.started = False
         self.stopped = False
 
@@ -869,9 +947,15 @@ class _FakeSession:
         self.request_view_calls += 1
         return True
 
+    def queue_command(self, command: dict) -> int:
+        self.commands.append(dict(command))
+        return len(self.commands)
+
     def pump(self) -> bool:
         self.pump_calls += 1
-        return False
+        changed = self.pump_changed
+        self.pump_changed = False
+        return changed
 
 
 class LocalMapUiTests(_QtTestCase):
@@ -1267,6 +1351,514 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("本地地图", text)
         self.assertIn("161×101", text)
         self.assertIn("Esc", text)
+
+
+class ChatParsingTests(unittest.TestCase):
+    """RemoteWorld parses optional nearby chat without touching main state."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.session_file = Path(self.temp.name) / "session.json"
+        self.session_file.write_text(
+            json.dumps(
+                {
+                    "app": "yam-adventure",
+                    "apiVersion": API_VERSION,
+                    "host": "127.0.0.1",
+                    "port": 1,
+                    "token": "host-token",
+                    "savePath": str(Path(self.temp.name) / "world.json"),
+                    "worldId": "chat-world",
+                    "worldName": "聊天测试世界",
+                    "generator": "terrain-v2",
+                    "seed": "chat-test-seed",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _remote(self) -> RemoteWorld:
+        return RemoteWorld(self.session_file)
+
+    def test_remote_world_parses_chat_order_and_fields(self) -> None:
+        remote = self._remote()
+        self.assertEqual(remote.chat, ())
+        self.assertEqual(remote.chat_count, 0)
+        chat = [
+            _chat_payload(
+                1,
+                at=1700000000.0,
+                actor_id="human-1",
+                name="Alice",
+                kind="human",
+                text="第一条",
+                x=2,
+                y=3,
+            ),
+            _chat_payload(
+                "m2",
+                at=1700000060.5,
+                actor_id="ai-1",
+                name="DeepSeek",
+                kind="ai",
+                text="AI 回复",
+                x=4,
+                y=5,
+            ),
+        ]
+        remote._apply_state(_map_state(x=0, y=0, width=9, height=7, chat=chat))
+        self.assertIsInstance(remote.chat, tuple)
+        self.assertEqual(remote.chat_count, 2)
+        first, second = remote.chat
+        self.assertIsInstance(first, ChatMessage)
+        self.assertEqual(
+            (
+                first.id,
+                first.at,
+                first.actor_id,
+                first.name,
+                first.kind,
+                first.text,
+                first.x,
+                first.y,
+            ),
+            (1, 1700000000.0, "human-1", "Alice", "human", "第一条", 2, 3),
+        )
+        self.assertEqual(first.message_id, 1)
+        self.assertEqual(second.id, "m2")
+        self.assertEqual(second.actor_id, "ai-1")
+        self.assertEqual(second.text, "AI 回复")
+        self.assertEqual(second.at, 1700000060.5)
+        self.assertEqual(remote.actor_count, 1)
+
+    def test_chat_history_caps_at_50_and_skips_bad_entries(self) -> None:
+        ordered = [
+            _chat_payload(index, text=f"消息{index}", at=1000.0 + index)
+            for index in range(55)
+        ]
+        messages = _parse_chat_messages(ordered)
+        self.assertEqual(len(messages), MAX_CHAT_MESSAGES)
+        self.assertEqual([message.id for message in messages], list(range(5, 55)))
+        self.assertEqual(messages[0].text, "消息5")
+        self.assertEqual(messages[-1].text, "消息54")
+
+        mixed = [
+            None,
+            "bad",
+            42,
+            {},
+            _chat_payload(True, text="bool id"),
+            _chat_payload({"bad": "id"}, text="dict id"),
+            _chat_payload(1, text=""),
+            _chat_payload(2, at=float("nan")),
+            _chat_payload(3, actor_id=""),
+            _chat_payload(4, x="not an int"),
+            _chat_payload("ok", text="保留"),
+            _chat_payload(7, text="无名字", name="", kind=None),
+        ]
+        messages = _parse_chat_messages(mixed)
+        self.assertEqual([message.id for message in messages], ["ok", 7])
+        self.assertEqual(messages[0].text, "保留")
+        self.assertEqual(messages[1].name, "ai-1")
+        self.assertEqual(messages[1].kind, "")
+        self.assertEqual(_parse_chat_messages("not a list"), ())
+        self.assertEqual(_parse_chat_messages(None), ())
+
+    def test_missing_or_malformed_chat_does_not_invalidate_view(self) -> None:
+        remote = self._remote()
+        state = _map_state(x=0, y=0, width=9, height=7)
+        state.pop("chat")
+        remote._apply_state(state)
+        self.assertEqual(remote.chat, ())
+        self.assertEqual(remote.chat_count, 0)
+        self.assertEqual(remote.actor_count, 1)
+        self.assertEqual(remote.actor_id, "self")
+
+        state["chat"] = {"bad": "shape"}
+        remote._apply_state(state)
+        self.assertEqual(remote.chat, ())
+        self.assertEqual(remote.actor_count, 1)
+
+        state["chat"] = [_chat_payload(7, text="仍然显示")]
+        remote._apply_state(state)
+        self.assertEqual([message.text for message in remote.chat], ["仍然显示"])
+        self.assertEqual(remote.chat_count, 1)
+
+
+class ChatUiTests(_QtTestCase):
+    """Enter-to-chat composer, nearby history, and direct/session send paths."""
+
+    def setUp(self) -> None:
+        self.actor = _actor("self", kind="human", name="我", x=0, y=0)
+        self.world = _ChatFakeWorld([self.actor])
+        self.window = MainWindow(self.world)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.chat_input = self.window.chat_input
+
+    def tearDown(self) -> None:
+        if self.window._chat_active:
+            self.window._deactivate_chat_input(restore_focus=False)
+        self.window.close()
+        self.app.processEvents()
+
+    def _open_chat(self):
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        self.assertTrue(self.chat_input.isVisible())
+        return self.chat_input
+
+    def test_enter_opens_and_escape_cancels_without_game_shortcuts(self) -> None:
+        self.assertIn("Enter 聊天", self.window.hint_label.text())
+        self._open_chat()
+        self.assertIs(self.app.focusWidget(), self.chat_input)
+        QTest.keyClicks(self.chat_input, "wasdE1im")
+        self.app.processEvents()
+        self.assertEqual(self.chat_input.text(), "wasdE1im")
+        self.assertEqual(self.world.commands, [])
+        self.assertFalse(self.window._backpack_open)
+        self.assertEqual(self.window.selected_hotbar_index, 0)
+        self.assertIsNone(self.window.map_window)
+        self.assertEqual(self.canvas._held_move_keys, set())
+        self.assertTrue(self.window._chat_active)
+
+        QTest.keyClick(self.chat_input, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertFalse(self.window._chat_active)
+        self.assertFalse(self.chat_input.isVisible())
+        self.assertEqual(self.chat_input.text(), "")
+        self.assertEqual(self.world.commands, [])
+        self.assertIs(self.app.focusWidget(), self.canvas)
+
+    def test_send_clears_input_restores_focus_and_shows_own_and_ai_chat(self) -> None:
+        self._open_chat()
+        QTest.keyClicks(self.chat_input, "hello all")
+        QTest.keyClick(self.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(self.world.commands, [{"action": "say", "text": "hello all"}])
+        self.assertEqual(self.chat_input.text(), "")
+        self.assertFalse(self.chat_input.isVisible())
+        self.assertFalse(self.window._chat_active)
+        self.assertIs(self.app.focusWidget(), self.canvas)
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("hello all", plain)
+        self.assertIn("我", plain)
+        self.assertIn(("self", "hello all"), self.window._speech_signature())
+
+        ai_message = ChatMessage(
+            id="ai-reply",
+            at=time.time(),
+            actor_id="ai-1",
+            name="DeepSeek",
+            kind="ai",
+            text="收到，hello all",
+            x=2,
+            y=3,
+        )
+        self.world.chat = self.world.chat + (ai_message,)
+        self.world.chat_count = len(self.world.chat)
+        self.window._refresh_hud()
+        self.app.processEvents()
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("DeepSeek", plain)
+        self.assertIn("收到，hello all", plain)
+        self.assertIn("hello all", plain)
+
+        # The Enter shortcut is restored after sending and can open chat again.
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        QTest.keyClick(self.chat_input, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertFalse(self.window._chat_active)
+
+    def test_empty_bad_and_long_history_are_safe_and_scroll_to_bottom(self) -> None:
+        self.assertIn("还没有公开聊天", self.window.chat_log.toPlainText())
+        del self.world.chat
+        self.window._chat_signature_value = None
+        self.window._refresh_hud()
+        self.assertIn("还没有公开聊天", self.window.chat_log.toPlainText())
+
+        self.world.chat = "not-a-list"
+        self.window._refresh_hud()
+        self.assertIn("还没有公开聊天", self.window.chat_log.toPlainText())
+
+        messages = tuple(
+            ChatMessage(
+                id=index,
+                at=1700000000.0 + index,
+                actor_id="ai-1",
+                name="DeepSeek",
+                kind="ai",
+                text=f"消息{index}",
+                x=0,
+                y=0,
+            )
+            for index in range(60)
+        )
+        self.world.chat = messages
+        self.world.chat_count = len(messages)
+        self.window._refresh_hud()
+        self.app.processEvents()
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("消息10", plain)
+        self.assertIn("消息59", plain)
+        self.assertNotIn("消息0", plain)
+        self.assertEqual(len(self.window._chat_signature_value), MAX_CHAT_MESSAGES)
+        scrollbar = self.window.chat_log.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), 0)
+        for _ in range(20):
+            self.app.processEvents()
+            QTest.qWait(5)
+            if scrollbar.value() == scrollbar.maximum():
+                break
+        self.assertEqual(scrollbar.value(), scrollbar.maximum())
+
+    def test_send_failure_is_friendly_and_retry_succeeds(self) -> None:
+        self._open_chat()
+        self.world.chat_error = OSError("网络断开")
+        QTest.keyClicks(self.chat_input, "hello")
+        QTest.keyClick(self.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+        status = self.window.chat_status_label.text()
+        self.assertIn("聊天发送失败", status)
+        self.assertIn("网络断开", status)
+        self.assertTrue(self.window.chat_status_label.isVisible())
+        self.assertTrue(self.window._chat_active)
+        self.assertTrue(self.chat_input.isVisible())
+        self.assertEqual(self.chat_input.text(), "hello")
+        self.assertEqual(self.world.chat, ())
+
+        self.world.chat_error = None
+        QTest.keyClick(self.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertFalse(self.window._chat_active)
+        self.assertFalse(self.chat_input.isVisible())
+        self.assertEqual(self.chat_input.text(), "")
+        self.assertIn("hello", self.window.chat_log.toPlainText())
+        self.assertNotIn("聊天发送失败", self.window.chat_status_label.text())
+
+    def test_session_say_path_and_session_error_callback(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        world = _ChatFakeWorld([_actor("self", kind="human", name="我", x=0, y=0)])
+        session = _FakeSession()
+        self.window = MainWindow(world, session=session)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.chat_input = self.window.chat_input
+        assert self.window._session_view_timer is not None
+        assert self.window._session_pump_timer is not None
+        self.window._session_view_timer.stop()
+        self.window._session_pump_timer.stop()
+
+        self._open_chat()
+        QTest.keyClicks(self.chat_input, "session hi")
+        QTest.keyClick(self.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(
+            session.commands,
+            [{"action": "say", "text": "session hi"}],
+        )
+        self.assertEqual(world.commands, [])
+        self.assertFalse(self.window._chat_active)
+        self.assertEqual(self.chat_input.text(), "")
+        self.assertFalse(self.chat_input.isVisible())
+
+        own = ChatMessage(
+            id="own-1",
+            at=time.time(),
+            actor_id="self",
+            name="我",
+            kind="human",
+            text="session hi",
+            x=0,
+            y=0,
+        )
+        ai = ChatMessage(
+            id="ai-2",
+            at=time.time(),
+            actor_id="ai-1",
+            name="DeepSeek",
+            kind="ai",
+            text="AI 回复",
+            x=1,
+            y=0,
+        )
+        world.chat = (own, ai)
+        world.chat_count = 2
+        session.pump_changed = True
+        self.window._pump_session()
+        self.app.processEvents()
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("session hi", plain)
+        self.assertIn("AI 回复", plain)
+        self.assertIn("我", plain)
+        self.assertIn("DeepSeek", plain)
+
+        self.window._on_session_command_result("say", None, OSError("连接中断"))
+        self.assertIn("聊天发送失败", self.window.chat_status_label.text())
+        self.assertIn("连接中断", self.window.chat_status_label.text())
+
+
+class _LiveChatUiTestBase(_QtTestCase):
+    def _wait_until(self, predicate, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            QTest.qWait(20)
+        return predicate()
+
+
+class ChatWorldEndToEndTests(_LiveChatUiTestBase):
+    """Real World/API/RemoteWorld path: say, refresh, speech and AI reply."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.json"
+        self.session_file = Path(self.temp.name) / "session.json"
+        self.world = World.create(
+            "performance",
+            self.save_path,
+            name="聊天 UI 端到端世界",
+        )
+        self.server = GameApiServer(self.world, self.session_file)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.remote = RemoteWorld(self.session_file)
+        self.remote.join_as_human()
+        self.remote.refresh_view(33, 20)
+        self.window = MainWindow(self.remote)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        self.remote.release_controller()
+
+    def test_say_refreshes_chat_speech_and_ai_reply(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        QTest.keyClicks(self.window.chat_input, "direct hello")
+        QTest.keyClick(self.window.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertEqual(self.world.chat[-1].text, "direct hello")
+        self.assertEqual(self.world.chat[-1].actor_id, self.remote.actor_id)
+        self.assertIn("direct hello", self.window.chat_log.toPlainText())
+        self.assertEqual(
+            self.remote.speech_for(self.remote.actor_id),
+            "direct hello",
+        )
+
+        ai = self.world.add_actor("ai", "DeepSeek").actor
+        self.world.apply_command(
+            ai.actor_id,
+            {"action": "say", "text": "AI reply direct"},
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "AI reply direct" in self.window.chat_log.toPlainText()
+            )
+        )
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("DeepSeek", plain)
+        self.assertIn("direct hello", plain)
+
+
+class ChatSessionEndToEndTests(_LiveChatUiTestBase):
+    """Real ClientSession/RemoteWorker path: queued say and live view chat."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.json"
+        self.session_file = Path(self.temp.name) / "session.json"
+        self.world = World.create(
+            "performance",
+            self.save_path,
+            name="聊天 Session 端到端世界",
+        )
+        self.server = GameApiServer(self.world, self.session_file)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.remote = RemoteWorld(self.session_file)
+        self.remote.join_as_human()
+        self.remote.refresh_view(33, 20)
+        self.connection = RemoteConnection(self.remote.connection_info())
+        self.worker = RemoteWorker(self.connection)
+        self.session = ClientSession(self.remote, self.worker)
+        self.window = MainWindow(self.remote, session=self.session)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        self.remote.release_controller()
+
+    def test_session_say_and_ai_reply_arrive_through_views(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        QTest.keyClicks(self.window.chat_input, "session hello")
+        QTest.keyClick(self.window.chat_input, Qt.Key.Key_Return)
+        self.app.processEvents()
+
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(
+                    message.text == "session hello"
+                    and message.actor_id == self.remote.actor_id
+                    for message in self.world.chat
+                )
+            ),
+            "the session command did not reach the server chat log",
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "session hello" in self.window.chat_log.toPlainText()
+            ),
+            "the queued say did not appear in the client chat panel",
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: self.remote.speech_for(self.remote.actor_id)
+                == "session hello"
+            ),
+            "the existing speech bubble payload was not refreshed",
+        )
+        self.assertEqual(self.window.chat_input.text(), "")
+        self.assertFalse(self.window._chat_active)
+
+        ai = self.world.add_actor("ai", "DeepSeek").actor
+        self.world.apply_command(
+            ai.actor_id,
+            {"action": "say", "text": "AI reply session"},
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "AI reply session" in self.window.chat_log.toPlainText()
+            ),
+            "the AI reply did not appear in the client chat panel",
+        )
+        plain = self.window.chat_log.toPlainText()
+        self.assertIn("DeepSeek", plain)
+        self.assertIn("session hello", plain)
 
 
 if __name__ == "__main__":
