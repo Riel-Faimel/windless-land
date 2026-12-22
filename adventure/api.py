@@ -30,9 +30,10 @@ from .world import (
     World,
     WorldError,
 )
+from .wire import WIRE_CONTENT_TYPE, WireDecodeError, pack_wire, unpack_wire
 
 APP_NAME = "yam-adventure"
-API_VERSION = 3
+API_VERSION = 4
 API_CAPABILITIES = (
     "world.identity",
     "observe.compact",
@@ -67,18 +68,18 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
 
     # -------------------------------------------------------------- responses
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    def _send_wire(self, status: int, payload: dict[str, Any]) -> None:
+        body = pack_wire(payload)
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", WIRE_CONTENT_TYPE)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_error_json(self, status: int, code: str, message: str) -> None:
-        self._send_json(status, {
+    def _send_error_wire(self, status: int, code: str, message: str) -> None:
+        self._send_wire(status, {
             "ok": False,
             "error": {"code": code, "message": message},
         })
@@ -100,7 +101,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             return
         self.rfile.read(length)
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_wire_body(self) -> dict[str, Any]:
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
             length = 0
@@ -116,12 +117,24 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         if not raw:
             return {}
+        content_type = self.headers.get("Content-Type")
+        media_type = (
+            content_type.split(";", 1)[0].strip().lower()
+            if isinstance(content_type, str)
+            else ""
+        )
+        if media_type != WIRE_CONTENT_TYPE:
+            raise _HttpError(
+                415,
+                "UNSUPPORTED_MEDIA_TYPE",
+                f"Content-Type must be {WIRE_CONTENT_TYPE} for a non-empty request body.",
+            )
         try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise _HttpError(400, "INVALID_JSON", "Request body must be valid JSON.") from error
+            payload = unpack_wire(raw)
+        except WireDecodeError as error:
+            raise _HttpError(400, "INVALID_MSGPACK", "Request body must be valid MessagePack.") from error
         if not isinstance(payload, dict):
-            raise _HttpError(400, "INVALID_BODY", "Request body must be a JSON object.")
+            raise _HttpError(400, "INVALID_BODY", "Request body must be a MessagePack map.")
         return payload
 
     # -------------------------------------------------------------- authorization
@@ -160,7 +173,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     def _reject(self, status: int, code: str, message: str) -> None:
         if self.command == "POST":
             self._discard_body()
-        self._send_error_json(status, code, message)
+        self._send_error_wire(status, code, message)
 
     def _require_world(self) -> bool:
         expected = self.headers.get(WORLD_HEADER)
@@ -176,7 +189,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             f"but the request is bound to world {expected!r}. "
             "Call adventure_join to bind the currently running world."
         )
-        self._send_json(409, {
+        self._send_wire(409, {
             "ok": False,
             "error": {
                 "code": "WORLD_MISMATCH",
@@ -213,7 +226,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         principal = self._authorize(allow_host=True, allow_controller=True)
         if principal is None or not self._require_world():
             return
-        self._send_error_json(404, "NOT_FOUND", "Unknown API path.")
+        self._send_error_wire(404, "NOT_FOUND", "Unknown API path.")
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib API name
         path = urlparse(self.path).path
@@ -258,18 +271,18 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         except ConnectionResetError:
             return
         except _HttpError as error:
-            self._send_error_json(error.status, error.code, error.message)
+            self._send_error_wire(error.status, error.code, error.message)
         except ControllerError as error:
-            self._send_error_json(error.status, error.code, error.message)
+            self._send_error_wire(error.status, error.code, error.message)
         except ValueError as error:
-            self._send_error_json(400, "INVALID_REQUEST", str(error))
+            self._send_error_wire(400, "INVALID_REQUEST", str(error))
         except SaveError as error:
-            self._send_error_json(500, "SAVE_ERROR", str(error))
+            self._send_error_wire(500, "SAVE_ERROR", str(error))
         except WorldError as error:
-            self._send_error_json(409, "GAME_ERROR", str(error))
+            self._send_error_wire(409, "GAME_ERROR", str(error))
         except Exception:  # noqa: BLE001 - keep the game alive on unexpected API errors
             traceback.print_exc()
-            self._send_error_json(500, "INTERNAL_ERROR", "The game API could not complete the request.")
+            self._send_error_wire(500, "INTERNAL_ERROR", "The game API could not complete the request.")
 
     # -------------------------------------------------------------- helpers
 
@@ -311,7 +324,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- read routes
 
     def _world(self) -> None:
-        self._send_json(200, {"ok": True, "world": self.server.world.world_snapshot()})
+        self._send_wire(200, {"ok": True, "world": self.server.world.world_snapshot()})
 
     def _view(
         self,
@@ -328,7 +341,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         if world.actor(center_id) is None:
             raise _HttpError(404, "ACTOR_NOT_FOUND", f"Unknown actor {center_id!r}.")
         state = world.view_snapshot(center_id, width, height)
-        self._send_json(200, {"ok": True, "state": state})
+        self._send_wire(200, {"ok": True, "state": state})
 
     def _observe(
         self,
@@ -357,7 +370,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         world = self.server.world
         observation = world.observation_snapshot(center_id, radius)
         changed = since is None or observation["revision"] != since
-        self._send_json(200, {
+        self._send_wire(200, {
             "ok": True,
             "changed": changed,
             "observation": observation,
@@ -366,7 +379,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- command routes
 
     def _claim_controller(self) -> None:
-        body = self._read_json_body()
+        body = self._read_wire_body()
         allowed = {"kind", "name", "actorId", "reuse", "spawnNearActorId", "rename", "force"}
         unknown = set(body) - allowed
         if unknown:
@@ -403,7 +416,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             force=force,
         )
         world = self.server.world
-        self._send_json(200, {
+        self._send_wire(200, {
             "ok": True,
             "controllerId": outcome.controller.controller_id,
             "token": outcome.controller.token,
@@ -417,24 +430,24 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         })
 
     def _release_controller(self, principal: tuple[str, Controller | None]) -> None:
-        self._read_json_body()
+        self._read_wire_body()
         controller = self._principal_actor(principal)
         if controller is None:
             raise _HttpError(403, "FORBIDDEN", "A controller token is required.")
         self.server.controllers.release(controller.token)
-        self._send_json(200, {"ok": True, "released": True})
+        self._send_wire(200, {"ok": True, "released": True})
 
     def _command(self, actor_id: str) -> None:
-        body = self._read_json_body()
+        body = self._read_wire_body()
         result = self.server.world.apply_command(actor_id, body)
-        self._send_json(200, {"ok": True, **result})
+        self._send_wire(200, {"ok": True, **result})
 
     def _shutdown(self) -> None:
-        self._read_json_body()
+        self._read_wire_body()
         callback = self.server.shutdown_callback
         if callback is None:
             raise _HttpError(404, "NOT_FOUND", "This server does not allow remote shutdown.")
-        self._send_json(200, {"ok": True, "shuttingDown": True})
+        self._send_wire(200, {"ok": True, "shuttingDown": True})
         callback()
 
 

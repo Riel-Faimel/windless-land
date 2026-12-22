@@ -9,8 +9,6 @@ import sys
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +18,7 @@ from adventure.client import RemoteWorld, RemoteWorldError
 from adventure.errors import SaveError, WorldError
 from adventure.simulation import WorldSimulation
 from adventure.terrain import CHUNK_SIZE
+from adventure.tests._wire_http import WireHttpClient
 from adventure.world import SAVE_FORMAT, World
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -922,23 +921,18 @@ class SimulationTests(_TempDirTestCase):
                 time.sleep(0.05)
         self.assertIsNotNone(session_payload)
         base = f"http://127.0.0.1:{session_payload['port']}"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        headers = {
-            "Accept": "application/json",
-            "Authorization": f"Bearer {session_payload['token']}",
-        }
+        client = WireHttpClient(base, timeout=60.0)
+        host_token = session_payload["token"]
 
-        def request_json(path: str) -> dict:
-            request = urllib.request.Request(
-                base + path, headers=headers, method="GET"
-            )
-            with opener.open(request, timeout=60) as response:
-                return json.loads(response.read().decode("utf-8"))
+        def request_wire(path: str) -> dict:
+            status, payload = client.request("GET", path, token=host_token)
+            self.assertEqual(status, 200)
+            return payload
 
         # A view registers local-region interest; without interest the ecology
         # tick intentionally advances nothing.
-        view = request_json(
-            f"/api/world/view?center=actor-1&width=1&height=1"
+        view = request_wire(
+            "/api/world/view?center=actor-1&width=1&height=1"
         )
         self.assertTrue(view["ok"])
         revision_after_view = int(view["state"]["revision"])
@@ -946,20 +940,16 @@ class SimulationTests(_TempDirTestCase):
         deadline = time.monotonic() + 15.0
         revision = revision_after_view
         while time.monotonic() < deadline:
-            revision = int(request_json("/api/world")["world"]["revision"])
+            revision = int(request_wire("/api/world")["world"]["revision"])
             if revision > revision_after_view:
                 break
             time.sleep(0.05)
         self.assertGreater(revision, revision_after_view)
 
-        shutdown = urllib.request.Request(
-            base + "/api/shutdown",
-            data=b"{}",
-            headers={**headers, "Content-Type": "application/json"},
-            method="POST",
+        status, _shutdown = client.request(
+            "POST", "/api/shutdown", {}, token=host_token
         )
-        with opener.open(shutdown, timeout=5) as response:
-            self.assertEqual(response.status, 200)
+        self.assertEqual(status, 200)
         _stdout, _stderr = process.communicate(timeout=15)
         self.assertEqual(process.returncode, 0)
         loaded = World.load(save_path)

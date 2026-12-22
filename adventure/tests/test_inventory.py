@@ -6,8 +6,6 @@ import json
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from adventure.api import GameApiServer
@@ -27,6 +25,7 @@ from adventure.inventory import (
     item_name,
     normalize_inventory,
 )
+from adventure.tests._wire_http import WireHttpClient
 from adventure.terrain import VARIANTS_PER_TERRAIN
 from adventure.world import (
     FLOWER_PICKED_VARIANT,
@@ -691,8 +690,8 @@ class InventoryApiTests(unittest.TestCase):
         self.server = GameApiServer(self.world, self.session_file)
         self.server.start()
         self.addCleanup(self.server.stop)
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.base = f"http://127.0.0.1:{self.server.port}"
+        self.http = WireHttpClient(self.base)
         status, claim = self.request("POST", "/api/controllers", {"kind": "human", "reuse": True})
         self.assertEqual(status, 200)
         self.controller_token = claim["token"]
@@ -701,23 +700,8 @@ class InventoryApiTests(unittest.TestCase):
         # for the forbidden-command check; no interaction from that actor is sent.
 
     def request(self, method: str, path: str, body=None, token=None):
-        headers = {"Accept": "application/json"}
-        if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
-        elif token is None:
-            headers["Authorization"] = f"Bearer {self.server.token}"
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(
-            self.base + path, data=data, headers=headers, method=method
-        )
-        try:
-            with self.opener.open(request, timeout=5) as response:
-                return response.status, json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read().decode("utf-8"))
+        request_token = self.server.token if token is None else token
+        return self.http.request(method, path, body, token=request_token)
 
     def _command(self, action_body, token, actor_id=None):
         actor_id = actor_id or self.actor_id
