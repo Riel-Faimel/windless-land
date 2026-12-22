@@ -29,6 +29,7 @@ from typing import Any
 
 from ..creatures import (
     CREATURE_VARIANTS,
+    FACING_DELTAS,
     FACINGS,
     Creature,
     CreatureAgentPool,
@@ -47,6 +48,7 @@ from .core.registry import EcologyRegistry
 from .core.spec import SpeciesSpec
 from .defaults import (
     DEFAULT_ECOLOGY_REGISTRY,
+    flock_traits,
     life_history_traits,
     species_traits,
 )
@@ -69,11 +71,11 @@ from .lifecycle import (
     validate_gene_values,
 )
 from .resources import RegionLandEstimator
-from .traits import ForageTraits, LifeHistoryTraits, PopulationTraits
+from .traits import FlockTraits, ForageTraits, LifeHistoryTraits, PopulationTraits
 
-#: P5 adds individual life-history state.  P2 v1 / P4b v2 saves remain readable.
-ECOLOGY_VERSION = 3
-SUPPORTED_ECOLOGY_VERSIONS = (1, 2, 3)
+#: P7 adds persisted bird flock/state fields; older v1-v3 saves migrate.
+ECOLOGY_VERSION = 4
+SUPPORTED_ECOLOGY_VERSIONS = (1, 2, 3, 4)
 #: Maximum placement attempts before falling back to the region land anchor.
 MAX_AGENT_PLACEMENT_ATTEMPTS = 8
 
@@ -238,11 +240,13 @@ class EcologyManager:
         self._consumer_kinds: dict[str, str] = {}
         self._species_specs: dict[str, SpeciesSpec] = {}
         self._life: dict[str, LifeHistoryTraits] = {}
+        self._flock: dict[str, FlockTraits] = {}
         for module in self._registry.species_modules:
             spec = module.spec
             self._species_specs[spec.key] = spec
             forage, population, movement = species_traits(module)
             life = life_history_traits(module)
+            flock = flock_traits(module)
             if forage is not None:
                 if not isinstance(forage, ForageTraits):
                     raise TypeError(f"species {spec.key!r} forage traits are invalid")
@@ -279,6 +283,16 @@ class EcologyManager:
                         "EnergySpec and ReproductionSpec"
                     )
                 self._life[spec.key] = life
+            if flock is not None:
+                if not isinstance(flock, FlockTraits):
+                    raise TypeError(
+                        f"species {spec.key!r} flock traits are invalid"
+                    )
+                if spec.key not in self._life:
+                    raise ValueError(
+                        f"species {spec.key!r} with flock traits needs life_history"
+                    )
+                self._flock[spec.key] = flock
         # Movement profiles fall back to the built-in render kinds so a save
         # can still load its existing agents under a narrower custom registry.
         for default_module in DEFAULT_ECOLOGY_REGISTRY.species_modules:
@@ -746,6 +760,9 @@ class EcologyManager:
                     used_cells,
                     now,
                 )
+        # P7: bird target units are pairs; saved ``populations`` now reports
+        # live individuals (2 per initial pair), matching rabbit/fox semantics.
+        self._sync_life_populations(state, region)
         return state
 
     def _place_agent(
@@ -845,6 +862,13 @@ class EcologyManager:
                     life_fields = self._initial_life_fields(
                         species_key, creature_id, 0.0
                     )
+                    if species_key in self._flock:
+                        life_fields.update(
+                            self._initial_flock_fields(
+                                species_key, region, creature_id,
+                                x, y, anchor or (x, y), 0.0,
+                            )
+                        )
                 creature = Creature(
                     creature_id,
                     kind,
@@ -887,6 +911,74 @@ class EcologyManager:
             "next_reproduce_at": 0.0,
             "next_feed_at": 0.0,
             "last_update_at": now,
+        }
+
+    def _nearest_land_cell(
+        self, region: RegionKey, x: int, y: int
+    ) -> tuple[int, int]:
+        if self._estimator.is_land(x, y):
+            return x, y
+        for radius in range(1, 9):
+            for dy in range(-radius, radius + 1):
+                for dx in range(-radius, radius + 1):
+                    if max(abs(dx), abs(dy)) != radius:
+                        continue
+                    nx, ny = x + dx, y + dy
+                    if not (
+                        region.origin[0] <= nx < region.origin[0] + region.size
+                        and region.origin[1] <= ny < region.origin[1] + region.size
+                    ):
+                        continue
+                    if self._estimator.is_land(nx, ny):
+                        return nx, ny
+        return region.origin
+
+    def _flock_duration(
+        self,
+        low: float,
+        high: float,
+        creature_id: str,
+        now: float,
+        label: str,
+    ) -> float:
+        if high <= low:
+            return float(low)
+        roll = unit_from_seed(
+            self._seed_tree.derive(
+                f"ecology-p7/{label}",
+                seed_value(creature_id),
+                int(now * 1000.0),
+            )
+        )
+        return float(low + (high - low) * roll)
+
+    def _initial_flock_fields(
+        self,
+        species_key: str,
+        region: RegionKey,
+        creature_id: str,
+        x: int,
+        y: int,
+        home: tuple[int, int],
+        now: float,
+    ) -> dict[str, Any]:
+        flock = self._flock[species_key]
+        perch_x, perch_y = self._nearest_land_cell(region, x, y)
+        home_x, home_y = self._nearest_land_cell(region, home[0], home[1])
+        return {
+            "flock_id": f"{species_key}:{region.x}:{region.y}",
+            "home_x": home_x,
+            "home_y": home_y,
+            "perch_x": perch_x,
+            "perch_y": perch_y,
+            "behavior_state": "perched",
+            "state_until": now + self._flock_duration(
+                flock.perch_duration_min_seconds,
+                flock.perch_duration_max_seconds,
+                creature_id,
+                now,
+                "perch",
+            ),
         }
 
     @staticmethod
@@ -1093,16 +1185,32 @@ class EcologyManager:
                 metabolic = life.metabolic_scale
                 maintenance_per_day = energy_spec.maintenance * metabolic
                 activity_per_day = energy_spec.activity * metabolic
+                flock = self._flock.get(species_key)
+                if flock is not None:
+                    bird_state = creature.behavior_state or "perched"
+                    if bird_state == "perched":
+                        activity_multiplier = flock.perch_activity_fraction
+                    elif bird_state == "foraging":
+                        activity_multiplier = flock.foraging_activity_fraction
+                    else:
+                        activity_multiplier = flock.flight_activity_fraction
+                else:
+                    bird_state = None
+                    activity_multiplier = (
+                        1.0 if moved else life.rest_activity_fraction
+                    )
                 energy = creature.energy - (
                     maintenance_per_day * dt_days
                     + activity_per_day
                     * activity_factor
                     * dt_days
-                    * (1.0 if moved else life.rest_activity_fraction)
+                    * activity_multiplier
                 )
                 next_feed_at = creature.next_feed_at
 
-                if population.forage_species is not None:
+                if population.forage_species is not None and (
+                    flock is None or bird_state == "foraging"
+                ):
                     if self._life_link_ok(
                         state, region, species_key, population.forage_species
                     ):
@@ -1206,7 +1314,18 @@ class EcologyManager:
                 ),
                 key=lambda creature: creature.creature_id,
             )
+            flock = self._flock.get(species_key)
+            flock_slots: int | None = None
+            if flock is not None:
+                live_count = sum(
+                    1
+                    for creature in state.agents.creatures
+                    if (creature.species_key or creature.kind) == species_key
+                )
+                flock_slots = max(0, flock.max_group_size - live_count)
             for pair_index in range(0, len(candidates) - 1, 2):
+                if flock_slots is not None and flock_slots <= 0:
+                    break
                 parent_a = state.agents.get(candidates[pair_index].creature_id)
                 parent_b = state.agents.get(candidates[pair_index + 1].creature_id)
                 if (
@@ -1225,7 +1344,12 @@ class EcologyManager:
                     continue
                 kind = self._consumer_kinds[species_key]
                 variants = CREATURE_VARIANTS.get(kind, 1)
-                for offspring_index in range(reproduction.litter_size):
+                litter = reproduction.litter_size
+                if flock_slots is not None:
+                    litter = min(litter, flock_slots)
+                if litter <= 0:
+                    break
+                for offspring_index in range(litter):
                     offspring_id = self._offspring_id(
                         species_key,
                         region,
@@ -1254,6 +1378,23 @@ class EcologyManager:
                         offspring_id,
                         combine=life.gene_combine,
                     )
+                    baby_fields: dict[str, Any] = {}
+                    if species_key in self._flock:
+                        parent_home = (
+                            (parent_a.home_x, parent_a.home_y)
+                            if parent_a.home_x is not None
+                            and parent_a.home_y is not None
+                            else (parent_a.x, parent_a.y)
+                        )
+                        baby_fields = self._initial_flock_fields(
+                            species_key,
+                            region,
+                            offspring_id,
+                            x,
+                            y,
+                            parent_home,
+                            now,
+                        )
                     baby = Creature(
                         offspring_id,
                         kind,
@@ -1271,10 +1412,13 @@ class EcologyManager:
                         next_reproduce_at=0.0,
                         next_feed_at=0.0,
                         last_update_at=now,
+                        **baby_fields,
                     )
                     state.agents.add(baby)
                     born += 1
                     changed += 1
+                    if flock_slots is not None:
+                        flock_slots -= 1
 
                 next_reproduce_at = (
                     now + reproduction.interval * seconds_per_day
@@ -1296,6 +1440,226 @@ class EcologyManager:
 
         self._sync_life_populations(state, region)
         return changed, born, died, kills
+
+    # -------------------------------------------------------------- P7 birds: boids / states
+
+    def _boids_direction(
+        self,
+        bird: Creature,
+        birds: tuple[Creature, ...],
+        flock: FlockTraits,
+        now: float,
+    ) -> tuple[int, int]:
+        separation_x = separation_y = 0.0
+        alignment_x = alignment_y = 0.0
+        cohesion_x = cohesion_y = 0.0
+        neighbors = 0
+        for other in birds:
+            if other.creature_id == bird.creature_id:
+                continue
+            ox, oy = other.x - bird.x, other.y - bird.y
+            distance = math.hypot(ox, oy)
+            if distance > flock.neighborhood_radius:
+                continue
+            neighbors += 1
+            fdx, fdy = FACING_DELTAS[other.facing]
+            alignment_x += fdx
+            alignment_y += fdy
+            cohesion_x += ox
+            cohesion_y += oy
+            if distance <= flock.separation_radius:
+                if distance <= 1e-9:
+                    # Deterministic tie break for two co-located birds.
+                    sign = 1.0 if bird.creature_id > other.creature_id else -1.0
+                    separation_x += sign
+                else:
+                    strength = (
+                        flock.separation_radius - distance
+                    ) / flock.separation_radius
+                    separation_x += (-ox / distance) * strength
+                    separation_y += (-oy / distance) * strength
+        steer_x = flock.separation_weight * separation_x
+        steer_y = flock.separation_weight * separation_y
+        if neighbors:
+            steer_x += flock.alignment_weight * (alignment_x / neighbors)
+            steer_y += flock.alignment_weight * (alignment_y / neighbors)
+            steer_x += flock.cohesion_weight * (cohesion_x / neighbors)
+            steer_y += flock.cohesion_weight * (cohesion_y / neighbors)
+        home_x = bird.home_x if bird.home_x is not None else bird.x
+        home_y = bird.home_y if bird.home_y is not None else bird.y
+        hx, hy = home_x - bird.x, home_y - bird.y
+        home_distance = math.hypot(hx, hy)
+        if home_distance > flock.home_radius:
+            steer_x += flock.home_weight * (hx / home_distance)
+            steer_y += flock.home_weight * (hy / home_distance)
+
+        # Deterministic wander per individual/sequence/tick time.
+        base = (
+            seed_value(bird.creature_id),
+            bird.sequence,
+            int(now * 1000.0),
+        )
+        wx = (
+            unit_from_seed(self._seed_tree.derive("ecology-p7/wander-x", *base))
+            * 2.0
+            - 1.0
+        )
+        wy = (
+            unit_from_seed(self._seed_tree.derive("ecology-p7/wander-y", *base))
+            * 2.0
+            - 1.0
+        )
+        steer_x += flock.wander_weight * wx
+        steer_y += flock.wander_weight * wy
+        if abs(steer_x) < 1e-12 and abs(steer_y) < 1e-12:
+            return FACING_DELTAS[bird.facing]
+        if abs(steer_x) >= abs(steer_y):
+            return (1 if steer_x >= 0.0 else -1, 0)
+        return (0, 1 if steer_y >= 0.0 else -1)
+
+    def _simulate_flock(
+        self, state: RegionState, region: RegionKey, now: float
+    ) -> set[str]:
+        """Central bird state machine + real local boids movement."""
+        if state.agents is None or not self._flock:
+            return set()
+        birds = tuple(
+            creature
+            for creature in state.agents.creatures
+            if (creature.species_key or creature.kind) in self._flock
+        )
+        if not birds:
+            return set()
+
+        # 1. Energy/timer-driven flight, perch and forage state transitions.
+        for bird in sorted(birds, key=lambda item: item.creature_id):
+            species_key = bird.species_key or bird.kind
+            flock = self._flock[species_key]
+            spec = self._species_specs[species_key]
+            energy_spec = spec.energy
+            if energy_spec is None or bird.energy is None:
+                continue
+            energy = bird.energy
+            max_reserve = energy_spec.max_reserve
+            current = bird
+            state_name = current.behavior_state or "perched"
+            if state_name == "perched":
+                if now >= current.state_until:
+                    if energy < flock.hunger_fraction * max_reserve:
+                        current = replace(
+                            current,
+                            behavior_state="foraging",
+                            state_until=0.0,
+                            next_move_at=now,
+                        )
+                    else:
+                        current = replace(
+                            current,
+                            behavior_state="flying",
+                            state_until=now
+                            + self._flock_duration(
+                                flock.flight_duration_min_seconds,
+                                flock.flight_duration_max_seconds,
+                                current.creature_id,
+                                now,
+                                "flight",
+                            ),
+                            next_move_at=now,
+                        )
+            elif state_name == "flying":
+                if energy < flock.hunger_fraction * max_reserve:
+                    current = replace(
+                        current,
+                        behavior_state="foraging",
+                        state_until=0.0,
+                        next_move_at=now,
+                    )
+                elif now >= current.state_until:
+                    x = current.perch_x if current.perch_x is not None else current.x
+                    y = current.perch_y if current.perch_y is not None else current.y
+                    current = replace(
+                        current,
+                        x=x,
+                        y=y,
+                        behavior_state="perched",
+                        state_until=now
+                        + self._flock_duration(
+                            flock.perch_duration_min_seconds,
+                            flock.perch_duration_max_seconds,
+                            current.creature_id,
+                            now,
+                            "perch",
+                        ),
+                        next_move_at=now,
+                    )
+            elif state_name == "foraging":
+                if energy >= flock.satiety_fraction * max_reserve:
+                    x = current.perch_x if current.perch_x is not None else current.x
+                    y = current.perch_y if current.perch_y is not None else current.y
+                    current = replace(
+                        current,
+                        x=x,
+                        y=y,
+                        behavior_state="perched",
+                        state_until=now
+                        + self._flock_duration(
+                            flock.perch_duration_min_seconds,
+                            flock.perch_duration_max_seconds,
+                            current.creature_id,
+                            now,
+                            "perch",
+                        ),
+                        next_move_at=now,
+                    )
+            else:
+                current = replace(current, behavior_state="perched", state_until=now)
+            if current != bird:
+                state.agents.update(current)
+
+        # 2. Boids movement for flying/foraging birds; parallel snapshot update.
+        snapshot = tuple(
+            state.agents.get(bird.creature_id)
+            for bird in birds
+            if state.agents.get(bird.creature_id) is not None
+        )
+        snapshot = tuple(item for item in snapshot if item is not None)
+        updates: list[tuple[Creature, Creature]] = []
+        for bird in snapshot:
+            species_key = bird.species_key or bird.kind
+            flock = self._flock[species_key]
+            state_name = bird.behavior_state or "perched"
+            if state_name == "perched" or now < bird.next_move_at:
+                continue
+            dx, dy = self._boids_direction(bird, snapshot, flock, now)
+            nx = max(
+                region.origin[0],
+                min(region.origin[0] + region.size - 1, bird.x + dx),
+            )
+            ny = max(
+                region.origin[1],
+                min(region.origin[1] + region.size - 1, bird.y + dy),
+            )
+            facing = "east"
+            for candidate, (fx, fy) in FACING_DELTAS.items():
+                if (fx, fy) == (dx, dy):
+                    facing = candidate
+                    break
+            cadence = state.agents.cadence_for(bird)
+            updated = replace(
+                bird,
+                x=nx,
+                y=ny,
+                facing=facing,
+                next_move_at=max(now, bird.next_move_at) + cadence,
+                sequence=bird.sequence + 1,
+            )
+            updates.append((bird, updated))
+        moved_ids: set[str] = set()
+        for before, updated in updates:
+            state.agents.update(updated)
+            if (updated.x, updated.y) != (before.x, before.y):
+                moved_ids.add(updated.creature_id)
+        return moved_ids
 
     # -------------------------------------------------------------- interest / active regions
 
@@ -1388,7 +1752,14 @@ class EcologyManager:
                     for creature in state.agents.creatures
                     if creature.energy is not None
                 }
-                outcome = state.agents.advance(current, probe)
+                flock_ids = {
+                    creature.creature_id
+                    for creature in state.agents.creatures
+                    if (creature.species_key or creature.kind) in self._flock
+                }
+                outcome = state.agents.advance(
+                    current, probe, skip_ids=flock_ids
+                )
                 creatures_changed += outcome.changed
                 creatures_moved += outcome.moved
                 generated += outcome.generated
@@ -1400,6 +1771,11 @@ class EcologyManager:
                         moved_creature.y,
                     ) != old_position:
                         moved_ids.add(creature_id)
+                flock_moved: set[str] = set()
+                if days > 0.0:
+                    flock_moved = self._simulate_flock(state, key, current)
+                    moved_ids.update(flock_moved)
+                    creatures_moved += len(flock_moved)
                 life_changed, born, died, kills = self._simulate_life(
                     state, key, current, days, moved_ids
                 )
@@ -1546,18 +1922,67 @@ class EcologyManager:
                 raise ValueError(
                     f"invalid life genes for {creature.creature_id!r}: {error}"
                 ) from error
-            return replace(creature, genes=genes)
-        fields = self._initial_life_fields(species_key, creature.creature_id, updated_at)
-        return replace(
-            creature,
-            species_key=species_key,
-            energy=fields["energy"],
-            age=fields["age"],
-            genes=fields["genes"],
-            next_reproduce_at=0.0,
-            next_feed_at=0.0,
-            last_update_at=updated_at,
+            creature = replace(creature, genes=genes)
+        else:
+            fields = self._initial_life_fields(
+                species_key, creature.creature_id, updated_at
+            )
+            creature = replace(
+                creature,
+                species_key=species_key,
+                energy=fields["energy"],
+                age=fields["age"],
+                genes=fields["genes"],
+                next_reproduce_at=0.0,
+                next_feed_at=0.0,
+                last_update_at=updated_at,
+            )
+        return self._complete_flock_fields(
+            creature, species_key, region, updated_at
         )
+
+    def _complete_flock_fields(
+        self,
+        creature: Creature,
+        species_key: str,
+        region: RegionKey,
+        now: float,
+    ) -> Creature:
+        if species_key not in self._flock:
+            return creature
+        if (
+            creature.flock_id is not None
+            and creature.home_x is not None
+            and creature.perch_x is not None
+            and creature.behavior_state is not None
+        ):
+            return creature
+        home = (
+            (creature.home_x, creature.home_y)
+            if creature.home_x is not None and creature.home_y is not None
+            else (creature.x, creature.y)
+        )
+        fields = self._initial_flock_fields(
+            species_key,
+            region,
+            creature.creature_id,
+            creature.perch_x if creature.perch_x is not None else creature.x,
+            creature.perch_y if creature.perch_y is not None else creature.y,
+            home,
+            now,
+        )
+        if creature.flock_id is not None:
+            fields["flock_id"] = creature.flock_id
+        if creature.home_x is not None and creature.home_y is not None:
+            fields["home_x"], fields["home_y"] = creature.home_x, creature.home_y
+        if creature.perch_x is not None and creature.perch_y is not None:
+            fields["perch_x"], fields["perch_y"] = (
+                creature.perch_x, creature.perch_y,
+            )
+        if creature.behavior_state is not None:
+            fields["behavior_state"] = creature.behavior_state
+            fields["state_until"] = creature.state_until
+        return replace(creature, **fields)
 
     def _load_region_state(self, entry: Any, scale: str) -> RegionState:
         if not isinstance(entry, Mapping):

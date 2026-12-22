@@ -203,8 +203,10 @@ class P2RegionGenerationTests(_P2TestCase):
                         self.assertLessEqual(state.populations["rabbit"], 10)
                         self.assertGreaterEqual(bird_capacity, 1.0)
                         self.assertLessEqual(bird_capacity, 3.1)
-                        self.assertGreaterEqual(state.populations["bird"], 1)
-                        self.assertLessEqual(state.populations["bird"], 3)
+                        # P2 capacity is in pairs; P7 populations report live
+                        # individuals (1-3 pairs -> 2-6 birds).
+                        self.assertGreaterEqual(state.populations["bird"], 2)
+                        self.assertLessEqual(state.populations["bird"], 6)
                         local_sampled += 1
                 for mx in range(-1, 2):
                     for my in range(-1, 2):
@@ -454,7 +456,7 @@ class P2PersistenceTests(_P2TestCase):
         ):
             self.assertIn(key, payload)
         self.assertNotIn("creatures", payload)
-        self.assertEqual(payload["ecology"]["version"], 3)
+        self.assertEqual(payload["ecology"]["version"], 4)
         self.assertTrue(payload["ecology"]["local"])
 
         loaded = World.load(self.save_path)

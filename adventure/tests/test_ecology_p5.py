@@ -829,7 +829,7 @@ class P5MigrationPersistenceTests(_P5TestCase):
         world.save()
         payload = json.loads(self.save_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["format"], 5)
-        self.assertEqual(payload["ecology"]["version"], 3)
+        self.assertEqual(payload["ecology"]["version"], 4)
         self.assertNotIn("creatures", payload)
         agents = payload["ecology"]["local"][0]["agents"]
         self.assertTrue(all("energy" in a and "age" in a and "genes" in a for a in agents))
@@ -898,7 +898,7 @@ class P5MigrationPersistenceTests(_P5TestCase):
                     interest_ttl_seconds=1e12, max_active_local_regions=16
                 ),
             )
-            self.assertEqual(loaded.ecology.to_payload()["version"], 3)
+            self.assertEqual(loaded.ecology.to_payload()["version"], 4)
             state = loaded.ecology.region_state(RegionKey("local", 0, 0))
             migrated = state.agents.get("grazerx:0:0:0:0")
             self.assertIsNotNone(migrated)
@@ -1059,7 +1059,7 @@ class P5DefaultIntegrationTests(_P5TestCase):
         self.assertGreater(result["creaturesBorn"], 0)
         self.assertGreater(final.populations.get("rabbit", 0), initial_count)
 
-    def test_default_bird_remains_p2_proxy(self) -> None:
+    def test_default_bird_is_p7_life_individual(self) -> None:
         world = World(
             seed="performance",
             save_path=self.save_path,
@@ -1072,14 +1072,18 @@ class P5DefaultIntegrationTests(_P5TestCase):
         state = world.ecology.region_state(RegionKey("local", 0, 0), now=BASE)
         birds = [c for c in state.agents.creatures if c.kind == "bird"]
         self.assertTrue(birds)
+        self.assertEqual(state.populations["bird"], len(birds))
         for bird in birds:
-            self.assertIsNone(bird.energy)
+            self.assertIsNotNone(bird.energy)
             self.assertEqual(bird.species_key, "bird")
-            self.assertNotIn("energy", bird.to_dict())
-        before = state.populations.get("bird")
+            self.assertIn("energy", bird.to_dict())
+            self.assertIn("state", bird.to_dict())
+            self.assertIsNotNone(bird.home_x)
+            self.assertIsNotNone(bird.perch_x)
         world.register_interest_rect(0, 0, 0, 0, now=BASE)
         world.tick(BASE + 20.0 * DAY)
-        self.assertEqual(state.populations.get("bird"), before)
+        live = [c for c in state.agents.creatures if c.kind == "bird"]
+        self.assertEqual(state.populations.get("bird"), len(live))
 
     def test_life_history_trait_validation(self) -> None:
         with self.assertRaises(ValueError):
