@@ -23,6 +23,7 @@ from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
 from .inventory import empty_inventory, normalize_inventory
 from .terrain import AppearanceError, get_generator_appearance
+from .wire import WIRE_CONTENT_TYPE, WireDecodeError, pack_wire, unpack_wire
 
 #: Default HTTP timeout.  Slow terrain generation can take many seconds, so
 #: avoid treating a normal cold-tile build as a broken connection.  The desktop
@@ -160,7 +161,7 @@ class ConnectionInfo:
     timeout: float
 
 
-def _request_json(
+def _request_wire(
     base_url: str,
     opener: urllib.request.OpenerDirector,
     method: str,
@@ -171,17 +172,17 @@ def _request_json(
     body: dict[str, Any] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Perform one JSON request and return the decoded response envelope."""
+    """Perform one binary MessagePack request and return its decoded envelope."""
     headers = {
-        "Accept": "application/json",
+        "Accept": WIRE_CONTENT_TYPE,
         "Authorization": f"Bearer {token}",
     }
     if world_id:
         headers["X-Adventure-World"] = world_id
     data = None
     if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        data = pack_wire(body)
+        headers["Content-Type"] = WIRE_CONTENT_TYPE
     request = urllib.request.Request(
         base_url + path,
         data=data,
@@ -195,11 +196,13 @@ def _request_json(
         message = f"服务端返回 HTTP {error.code}。"
         code = None
         try:
-            payload = json.loads(error.read().decode("utf-8"))
-            info = payload.get("error") or {}
-            message = info.get("message") or message
-            code = info.get("code")
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            payload = unpack_wire(error.read())
+            if isinstance(payload, dict):
+                info = payload.get("error")
+                if isinstance(info, dict):
+                    message = info.get("message") or message
+                    code = info.get("code")
+        except (OSError, WireDecodeError, ValueError, TypeError, AttributeError):
             pass
         raise RemoteWorldError(message, code=code, status=error.code) from error
     except (urllib.error.URLError, OSError, TimeoutError) as error:
@@ -207,9 +210,9 @@ def _request_json(
             f"无法连接冒险世界服务端 {base_url}：{error}"
         ) from error
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise RemoteWorldError("服务端返回了无效的 JSON。") from error
+        payload = unpack_wire(raw)
+    except WireDecodeError as error:
+        raise RemoteWorldError("服务端返回了无效的 MessagePack。") from error
     if not isinstance(payload, dict):
         raise RemoteWorldError("服务端返回了无效的响应。")
     if payload.get("ok") is not True:
@@ -335,7 +338,7 @@ class RemoteWorld:
         expected_world: bool = False,
     ) -> dict[str, Any]:
         used_token = token if token is not None else self._session.token
-        return _request_json(
+        return _request_wire(
             self.base_url,
             self._opener,
             method,
@@ -653,11 +656,11 @@ def request_server_shutdown(
         host = "127.0.0.1"
     request = urllib.request.Request(
         f"http://{host}:{session.port}/api/shutdown",
-        data=b"{}",
+        data=pack_wire({}),
         headers={
-            "Accept": "application/json",
+            "Accept": WIRE_CONTENT_TYPE,
             "Authorization": f"Bearer {session.token}",
-            "Content-Type": "application/json",
+            "Content-Type": WIRE_CONTENT_TYPE,
         },
         method="POST",
     )

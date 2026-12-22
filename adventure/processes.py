@@ -21,6 +21,7 @@ from typing import BinaryIO
 from .api import APP_NAME, DEFAULT_SESSION_FILE
 from .client import request_server_shutdown
 from .paths import application_root, default_log_dir
+from .wire import WIRE_CONTENT_TYPE
 
 START_TIMEOUT_SECONDS = 20.0
 LOG_TAIL_LIMIT = 6000
@@ -285,7 +286,7 @@ class LocalGameSession:
         request = urllib.request.Request(
             f"http://{host}:{port}/api/world",
             headers={
-                "Accept": "application/x-msgpack",
+                "Accept": WIRE_CONTENT_TYPE,
                 "Authorization": f"Bearer {token}",
             },
         )
