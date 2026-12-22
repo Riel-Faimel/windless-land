@@ -10,7 +10,7 @@ import unittest
 from collections import deque
 from pathlib import Path
 
-from adventure.api import GameApiServer
+from adventure.api import API_VERSION, GameApiServer
 from adventure.client import RemoteWorld, RemoteWorldError
 from adventure.client_session import ClientSession
 from adventure.remote_worker import (
@@ -143,7 +143,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
             json.dumps(
                 {
                     "app": "yam-adventure",
-                    "apiVersion": 3,
+                    "apiVersion": API_VERSION,
                     "capabilities": [],
                     "host": "127.0.0.1",
                     "port": 1,

@@ -52,7 +52,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - `ChunkManager` 持有 `ChunkGenerator`，负责按种子懒惰生成区块、补齐矩形、返回可走性探测，以及在无角色的新世界中寻找最近的可行走生成点。
 - `Actor` 实现 `ManagedObject`，是所有角色的唯一类型：`actorId`、`kind`、`name`、`x`、`y`、`steps`。`to_dict()` 写 `actorId`/`kind`/`name`/`x`/`y`/`steps`。
 - `ActorManager` 拥有角色映射和运行时说话状态。`move(actor_id, dx, dy, steps)` 对任何角色执行相同的碰撞/地形规则，并返回 `MoveOutcome(actor, moved, blocked, generated)`；`blocked` 是结构化的 `BlockedBy(actor|terrain, actorId, name)`。
-- `World` 还拥有 `adventure/chat.py` 的有界 `ChatLog`：`say` 成功并保留 speech bubble 时，以发送时角色 `name/kind/x/y` 快照和 Chebyshev 距离 `CHAT_RADIUS=8` 内的 `audience`（含说话者）追加一条 `ChatMessage`；消息 `id` 每世界递增，历史上限 `CHAT_HISTORY_LIMIT=200`（丢最旧）。`audience` 随存档保存但不出现在对外快照；`view`/`observation` 的顶层 `chat` 只返回该中心角色可见的最近 `CHAT_SNAPSHOT_LIMIT=50` 条公共字段（时间/id 正序），`World.chat` 返回只读 `ChatMessage` 元组。旧存档没有 `chat` 时视为空；格式 5 和 `SAVE_FORMAT` 不变。
+- `World` 还拥有 `adventure/chat.py` 的有界 `ChatLog`：`say` 成功并保留 speech bubble 时，以发送时角色 `name/kind/x/y` 快照和 Chebyshev 距离 `CHAT_RADIUS=7`（15×15 格）内的 `audience`（含说话者）追加一条 `ChatMessage`；消息 `id` 每世界递增，历史上限 `CHAT_HISTORY_LIMIT=200`（丢最旧）。`audience` 随存档保存但不出现在对外快照；`view`/`observation` 的顶层 `chat` 只返回该中心角色可见的最近 `CHAT_SNAPSHOT_LIMIT=50` 条公共字段（时间/id 正序），`World.chat` 返回只读 `ChatMessage` 元组。旧存档没有 `chat` 时视为空；格式 5 和 `SAVE_FORMAT` 不变。
 - `ActorManager.spawn(kind, name, actor_id?, anchor_actor_id?)` 在锚点角色（默认第一个角色）附近寻找未占用且可走的格子；不覆盖已有角色。`World` 传入的探测函数同时检查地形和树，所以新角色也不会生成在树格上。
 - `entities.py` 是 P3 模块化实体层：`EntitySpec` 声明 key/名称/变体数/地形/密度/阻挡/可采集/再生/生态角色；`EntityModule` 协议只要求 `.spec`，`EntityRegistry` 校验唯一 key、模块 spec 类型及关联 `EcologyRegistry` 中同 key 物种的角色/behavior/entity 表示（并拒绝带 ForageTraits/PopulationTraits 的实体 species）。默认模块顺序为 tree、raspberry_bush、rock、stump；tree/bush 保持旧密度、seed labels、ID 计数；rock 为 grass/wetland 密度 0.008、4 变体，stump 为 grass/wetland 密度 0.005、3 变体，二者阻挡、不可采、无再生。`Entity` 有 `id`、`kind`、`x`、`y`、`variant`，可采集/可再生的实体另有 `mature`/`regrowAt`；`EntityManager.populate_chunk` 逐格按 registry 顺序放置，`blocking_at`/`harvest_at`/`regrow` 全由 spec 分派（没有按 kind 的实体分支）。`World(entity_registry=...)` 可注入自定义注册表，`World.entity_registry` 只读。
 - P3 兼容策略：已存在 `entities.populatedChunks` 的区块保留已保存的 list（旧区块**不补放** rock/stump），tree/bush 的旧 ID/位置/变体继续由原 seed label 与密度生成；缺少 `entities` 的旧存档仍按需生成四类实体。`DEFAULT_ECOLOGY_REGISTRY` 新增 tree/raspberry_bush（producer/entity，`sessile_producer`）和 rock/stump（structure/entity，`structure`），它们没有 P2 traits、不进入 P4b 尺度物种池或默认 food web；`scale_species_keys` 保持 local=`bird/grass/rabbit/seeds_insects`、macro=`fox/grass/rabbit`。
@@ -100,7 +100,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - 网络错误不会让客户端退出：视野请求失败后下次限频重试并显示同步状态；移动命令失败（可能服务端已执行，也可能没有）时清空预测并请求一次新视野作为权威纠正，不盲目重发命令。默认单次 HTTP 超时为 30 秒，避免把慢区块生成误判成断线。
 - 没有 background session 时，`MainWindow` 仍可使用同步 `RemoteWorld` 路径（测试和截图脚本）。正式客户端始终通过 `run_client` 创建带 worker 的 `ClientSession`。
 
-## 服务端和 API v3
+## 服务端和 API v4
 
 - **`GET /api/world`**：世界元数据、`worldId`、`worldName` 和全部角色。
 - **`GET /api/world/view?center=&width=&height=`**：以 center 角色为中心的完整视野和全部角色。
@@ -109,6 +109,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 - **`POST /api/controllers/release`**：controller token 释放自身。
 - **`POST /api/actors/<actorId>/commands`**：controller 对自己的角色执行统一命令。
 - **`POST /api/shutdown`**：只有 host token 且宿主传入回调时可用。
+- **二进制传输**：所有响应和非空 POST 请求体是标准 MessagePack（`Content-Type: application/x-msgpack`，响应无 charset），由零依赖 `adventure/wire.py` 的 `pack_wire`/`unpack_wire` 编解码；没有 JSON fallback。空 POST 请求体按 `{}` 处理；非空请求体缺少/错误 Content-Type 返回 415，解码失败返回 400，错误包仍为二进制 `{ok:false,error:{code,message}}`。URL/查询串/Authorization 头和会话/存档 JSON 不变；`API_VERSION=4`，会话文件写 `apiVersion: 4`。
 - host token 来自会话文件；controller token 由服务端发放并只在进程内保存。服务端校验 `X-Adventure-World` 时先于任何状态读写，返回 `409 WORLD_MISMATCH`。
 - 控制权检查在 API 层完成；`World` 只处理 actorId 对应的命令。没有旧版的专门路由。
 - AI 插件用 host token 读取观察（`observe` 不发世界头，以便检测切换），用 controller token 执行工具和固定动作；controller 过期或服务端重启时，适配器用 host token 重新认领同一 actor。
@@ -150,7 +151,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`creatures.py`](creatures.py) | `Creature` 数据形状（P5 生命史可选字段）、`MovementTraits` 和区域个体池 `CreatureAgentPool`（确定性移动代理） |
 | [`ecology/`](ecology/) | P1 核心（物种/行为/注册表/区域随机）、P2 区域生态、P4 食物网抽样（已接入状态）、P5 个体生命史（`lifecycle.py`、`LifeHistoryTraits`、`manager.py`、`defaults.py`） |
 | [`simulation.py`](simulation.py) | 服务端共享 `WorldSimulation` 后台 tick 与保存节奏 |
-| [`api.py`](api.py) | API v3、host/controller 权限、会话文件 |
+| [`api.py`](api.py) | API v4、MessagePack HTTP 传输、host/controller 权限、JSON 会话文件 |
+| [`wire.py`](wire.py) | 零依赖的标准 MessagePack 子集编解码（`pack_wire`/`unpack_wire`） |
 | [`client.py`](client.py) | `RemoteWorld`、controller 加入/释放、本地客户端入口 |
 | [`remote_worker.py`](remote_worker.py) | 后台 HTTP 传输：顺序命令队列、限频视野请求、连接凭据 |
 | [`client_session.py`](client_session.py) | UI 线程预测/纠正状态机：最多 3 个预测步、视野合并、错误重同步 |

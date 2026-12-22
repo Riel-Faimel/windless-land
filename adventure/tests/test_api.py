@@ -1,30 +1,46 @@
 import json
+import shutil
 import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-from adventure.api import GameApiServer
+from adventure.api import API_VERSION, GameApiServer
+from adventure.tests._wire_http import WireHttpClient
 from adventure.world import World
 
 
 class GameApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_temp = tempfile.TemporaryDirectory()
+        cls._template_path = Path(cls._template_temp.name) / "api-template.json"
+        template_world = World.create("api-test", cls._template_path)
+        # Pre-generate the nearby chunks once; most API tests view or observe
+        # around the seeded actor and should not each pay terrain generation.
+        template_world.view_snapshot(
+            template_world.actors[0].actor_id, 41, 21
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_temp.cleanup()
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.save_path = Path(self.temp.name) / "adventure.json"
         self.session_file = Path(self.temp.name) / "session.json"
-        self.world = World.create("api-test", self.save_path)
+        shutil.copyfile(self._template_path, self.save_path)
+        self.world = World.load(self.save_path)
         self.server: GameApiServer | None = GameApiServer(self.world, self.session_file)
         self.server.start()
         self.addCleanup(self._stop_server)
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.base = f"http://127.0.0.1:{self.server.port}"
         self.host = self.server.token
         self.actor_id = self.world.actors[0].actor_id
+        self.http = WireHttpClient(self.base)
 
     def _stop_server(self) -> None:
         if self.server is not None:
@@ -32,20 +48,8 @@ class GameApiTests(unittest.TestCase):
             self.server = None
 
     def _call(self, base: str, token: str, method: str, path: str, body=None, headers=None):
-        headers = {"Accept": "application/json", **(headers or {})}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-        try:
-            with self.opener.open(request, timeout=5) as response:
-                return response.status, json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            payload = json.loads(error.read().decode("utf-8"))
-            return error.code, payload
+        client = self.http if base == self.base else WireHttpClient(base)
+        return client.request(method, path, body, token=token, headers=headers)
 
     def request(self, method: str, path: str, body=None, token: str | None = None, headers=None):
         if token is None:
@@ -58,7 +62,8 @@ class GameApiTests(unittest.TestCase):
     def test_session_file_auth_and_a_controller_claim(self) -> None:
         payload = json.loads(self.session_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["app"], "yam-adventure")
-        self.assertEqual(payload["apiVersion"], 3)
+        self.assertEqual(payload["apiVersion"], API_VERSION)
+        self.assertEqual(API_VERSION, 4)
         self.assertIn("actor.commands", payload["capabilities"])
         self.assertIn("controllers", payload["capabilities"])
         self.assertIn("control.shutdown", payload["capabilities"])
@@ -359,6 +364,85 @@ class GameApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         status, result = self.request("GET", "/api/world/view?center=missing")
         self.assertEqual(status, 404)
+
+    def test_wire_protocol_and_media_type_negotiation(self) -> None:
+        status, world = self.request("GET", "/api/world")
+        self.assertEqual(status, 200)
+        self.assertTrue(world["ok"])
+        self.assertEqual(
+            self.http.last_headers.get("content-type"), "application/x-msgpack"
+        )
+
+        status, error = self.request("GET", "/api/nope")
+        self.assertEqual(status, 404)
+        self.assertFalse(error["ok"])
+        self.assertEqual(
+            self.http.last_headers.get("content-type"), "application/x-msgpack"
+        )
+
+        # Text JSON is not a fallback: non-empty bodies must declare MessagePack.
+        status, error = self.http.request(
+            "POST",
+            "/api/controllers",
+            raw_body=b'{"kind": "ai"}',
+            token=self.host,
+            content_type="application/json",
+        )
+        self.assertEqual(status, 415)
+        self.assertEqual(error["error"]["code"], "UNSUPPORTED_MEDIA_TYPE")
+        self.assertEqual(
+            self.http.last_headers.get("content-type"), "application/x-msgpack"
+        )
+
+        status, error = self.http.request(
+            "POST",
+            "/api/controllers",
+            {"kind": "ai"},
+            token=self.host,
+            content_type=None,
+        )
+        self.assertEqual(status, 415)
+        self.assertEqual(error["error"]["code"], "UNSUPPORTED_MEDIA_TYPE")
+
+        # Media-type matching is case-insensitive and tolerates parameters.
+        status, claimed = self.http.request(
+            "POST",
+            "/api/controllers",
+            {"kind": "ai", "name": "MediaAI"},
+            token=self.host,
+            content_type="Application/X-Msgpack; charset=binary",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(claimed["actor"]["name"], "MediaAI")
+
+        # An empty POST body is an empty map even without Content-Type.
+        status, error = self.http.request(
+            "POST",
+            "/api/controllers",
+            raw_body=b"",
+            token=self.host,
+            content_type=None,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(error["error"]["code"], "INVALID_REQUEST")
+
+        status, error = self.http.request(
+            "POST",
+            "/api/controllers",
+            raw_body=b"\xc1",
+            token=self.host,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(error["error"]["code"], "INVALID_MSGPACK")
+        self.assertEqual(
+            self.http.last_headers.get("content-type"), "application/x-msgpack"
+        )
+
+        status, error = self.http.request(
+            "POST", "/api/controllers", [1, 2], token=self.host
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(error["error"]["code"], "INVALID_BODY")
 
     def test_api_tracks_world_provider_and_rejects_old_controller(self) -> None:
         first = World.create("first-world", Path(self.temp.name) / "provider-first.json")

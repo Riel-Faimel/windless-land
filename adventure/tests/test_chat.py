@@ -7,7 +7,6 @@ import json
 import math
 import tempfile
 import unittest
-import urllib.request
 from pathlib import Path
 
 from adventure.actors import Actor
@@ -20,6 +19,7 @@ from adventure.chat import (
     ChatMessage,
 )
 from adventure.errors import SaveError
+from adventure.tests._wire_http import WireHttpClient
 from adventure.world import SAVE_FORMAT, World
 
 
@@ -37,7 +37,7 @@ class _ChatTestCase(unittest.TestCase):
 
 class ChatMessageTests(unittest.TestCase):
     def test_constants_and_public_storage_payload_shapes(self) -> None:
-        self.assertEqual(CHAT_RADIUS, 8)
+        self.assertEqual(CHAT_RADIUS, 7)
         self.assertEqual(CHAT_HISTORY_LIMIT, 200)
         self.assertEqual(CHAT_SNAPSHOT_LIMIT, 50)
 
@@ -166,10 +166,10 @@ class ChatWorldTests(_ChatTestCase):
     def test_audience_radius_boundary_and_role_isolation(self) -> None:
         actors = [
             Actor("sender", "human", "Sender", 0, 0, 0),
-            Actor("near_edge", "ai", "NearEdge", 8, 0, 0),
-            Actor("near_diag", "ai", "NearDiag", -8, 8, 0),
-            Actor("far", "ai", "Far", 9, 0, 0),
-            Actor("far_diag", "ai", "FarDiag", -9, -9, 0),
+            Actor("near_edge", "ai", "NearEdge", 7, 0, 0),
+            Actor("near_diag", "ai", "NearDiag", -7, 7, 0),
+            Actor("far", "ai", "Far", 8, 0, 0),
+            Actor("far_diag", "ai", "FarDiag", -8, -8, 0),
         ]
         world = self._world(actors)
         world.apply_command("sender", {"action": "say", "text": "hello"})
@@ -360,25 +360,14 @@ class ChatApiTests(unittest.TestCase):
         self.server = GameApiServer(self.world, self.session_path)
         self.server.start()
         self.addCleanup(self._stop_server)
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.base = f"http://127.0.0.1:{self.server.port}"
+        self.http = WireHttpClient(self.base)
 
     def _stop_server(self) -> None:
         self.server.stop()
 
     def _call(self, method, path, body=None, token=None):
-        headers = {"Accept": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(
-            self.base + path, data=data, headers=headers, method=method
-        )
-        with self.opener.open(request, timeout=5) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
+        return self.http.request(method, path, body, token=token)
 
     def test_view_state_and_observation_include_chat(self) -> None:
         status, claimed = self._call(

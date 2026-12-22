@@ -285,7 +285,7 @@ class LocalGameSession:
         request = urllib.request.Request(
             f"http://{host}:{port}/api/world",
             headers={
-                "Accept": "application/json",
+                "Accept": "application/x-msgpack",
                 "Authorization": f"Bearer {token}",
             },
         )

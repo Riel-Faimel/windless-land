@@ -51,13 +51,15 @@
 ## 附近公开聊天
 
 - **`say`**：继续使用原有文字校验、speech bubble 和 revision 递增行为。成功 say 时，服务端向每世界有序的全局聊天记录追加一条消息并立即保存。消息公共字段为 `id`、`at`、`actorId`、`name`、`kind`、`text`、`x`、`y`；其中 `name/kind/x/y` 是发送时角色快照，之后改名或移动不会改写旧消息。
-- **听众与半径**：发送时按 Chebyshev（切比雪夫）距离计算 `audience`，所有距离 `<= CHAT_RADIUS = 8` 的角色（含说话者本人）都收到这条消息。`audience` 是发送时固定快照，只保存在存档记录中并为 view/observe 过滤使用；对外快照不返回 `audience`。
+- **听众与半径**：发送时按 Chebyshev（切比雪夫）距离计算 `audience`，所有距离 `<= CHAT_RADIUS = 7` 的角色（含说话者本人）都收到这条消息，即说话者周围 **15×15** 的方形范围。`audience` 是发送时固定快照，只保存在存档记录中并为 view/observe 过滤使用；对外快照不返回 `audience`。
 - **数量上限**：每世界最多持久化 `CHAT_HISTORY_LIMIT = 200` 条，超过时丢弃最旧消息；`id` 是每世界从 1 开始递增的整数，重载后继续。`view_snapshot` / `observation_snapshot` 的顶层 `chat` 是该 center actor 在 audience 中的最近 `CHAT_SNAPSHOT_LIMIT = 50` 条，按时间/id 正序；说话者自己的消息也在其中。`observation_snapshot` 的中心角色不存在时 `chat` 为空列表。
 - **读取**：`World.chat` 返回按顺序排列的只读 `ChatMessage` 元组；常量从 `adventure.chat` 或 `adventure.world` 导入。`chat` 是 format 5 的可选顶层键；旧存档缺少它时视为空聊天记录。
 
-## 服务端 API v3
+## 服务端 API v4
 
 请求都需要 `Authorization: Bearer <token>`。host token 来自会话文件；actor token 来自 `POST /api/controllers`。
+
+**传输编码**：所有 HTTP API 的响应体，以及非空 POST 请求体，都是标准 **MessagePack** 二进制，`Content-Type: application/x-msgpack`（响应不带 charset）；没有 JSON fallback。空 POST 请求体视为空 map `{}`。非空请求体若缺少或带错 Content-Type 返回 `415 UNSUPPORTED_MEDIA_TYPE`；Media type 大小写不敏感并允许 `; params`。错误包仍是 `{ok:false,error:{code,message}}`，但同样用二进制发送。URL、查询串和 `Authorization`/`X-Adventure-World` 头仍为文本；会话文件和存档文件仍是 JSON。`adventure/wire.py` 提供零依赖的 `pack_wire`/`unpack_wire`：支持 `null`、bool、64 位整数、有限浮点、UTF-8 字符串、list 和字符串键 dict（完整边界见该模块文档）；非法类型、越界整数、非有限数、截断/尾随字节、非法 map key 或过深嵌套都会抛 `WireEncodeError`/`WireDecodeError`。
 
 | 方法与路径 | 用途 |
 |---|---|
@@ -71,7 +73,7 @@
 
 `POST /api/controllers` 的字段：`kind`（必填）、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`。`actorId` 与 `reuse` 不能同时使用；`rename` 只能和 `actorId` 一起使用。controller 只能读取和命令自己的角色；host token 可以读取任意角色，但不能直接命令角色。
 
-会话文件包含 `apiVersion: 3`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）、最近可见 `chat` 列表以及可见的 `entities`/`creatures` 列表。
+会话文件包含 `apiVersion: 4`、`capabilities`、端口、host token、`worldId`、`worldName`、`generator`、`controllerTtlSeconds` 等字段。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。视野和观察快照的顶层还带有中心/自己角色的 `inventory`（`{"hotbar": [...], "backpack": [...]}`）、最近可见 `chat` 列表以及可见的 `entities`/`creatures` 列表。
 
 ## 物品栏、采集与花丛再生
 

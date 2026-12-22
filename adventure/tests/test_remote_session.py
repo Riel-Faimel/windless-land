@@ -11,6 +11,7 @@ from collections import deque
 from pathlib import Path
 from unittest.mock import patch
 
+from adventure.api import API_VERSION
 from adventure.client import RemoteWorld
 from adventure.client_session import ClientSession
 from adventure.remote_worker import (
@@ -139,7 +140,7 @@ class SessionTests(unittest.TestCase):
             json.dumps(
                 {
                     "app": "yam-adventure",
-                    "apiVersion": 3,
+                    "apiVersion": API_VERSION,
                     "capabilities": [],
                     "host": "127.0.0.1",
                     "port": 1,

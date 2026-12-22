@@ -17,7 +17,8 @@ from .actors import (
 from .validation import require_int
 
 #: Chebyshev distance (in cells) used to snapshot the audience at send time.
-CHAT_RADIUS = 8
+#: Seven cells gives the approved 15x15 nearby-chat square.
+CHAT_RADIUS = 7
 #: Maximum persisted messages per world; appending drops the oldest.
 CHAT_HISTORY_LIMIT = 200
 #: Maximum recent visible messages returned by view/observe snapshots.
