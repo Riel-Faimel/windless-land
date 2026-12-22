@@ -29,6 +29,12 @@ hiddenimports = [
     "adventure.creatures",
     "adventure.simulation",
     "adventure.terrain",
+    "adventure.ecology",
+    "adventure.native",
+    "adventure.native._native",
+    "adventure.native.life",
+    "adventure.native.movement",
+    "adventure.native.terrain",
 ]
 
 a = Analysis(

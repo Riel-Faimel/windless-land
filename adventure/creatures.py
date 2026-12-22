@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from .native import get_backend
+from .native import movement as native_movement
 from .seeds import seed_value
 from .terrain.root.derive import SeedTree, unit_from_seed
 from .validation import require_int
@@ -45,6 +47,7 @@ CREATURE_TURN_LABEL = "creatures/v1/turn"
 CREATURE_DIRECTION_LABEL = "creatures/v1/direction"
 CREATURE_STRIDE_LABEL = "creatures/v1/stride"
 CREATURE_CADENCE_LABEL = "creatures/v1/cadence"
+_NATIVE_BACKEND = get_backend()
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +297,8 @@ class Creature:
         applies already-normalized changes without repeating that validation;
         public construction/from_dict still use the validating initializer.
         """
+        if _NATIVE_BACKEND is not None:
+            return _NATIVE_BACKEND.fast_replace(self, changes)
         copied = object.__new__(type(self))
         for slot in self.__slots__:
             object.__setattr__(copied, slot, getattr(self, slot))
@@ -563,6 +568,12 @@ class CreatureAgentPool:
         moved = 0
         generated = 0
         skipped = skip_ids if isinstance(skip_ids, set) else set(skip_ids)
+        native_result = native_movement.advance_pool(self, now, probe, skipped)
+        if native_result is not None:
+            changed, moved, generated = native_result
+            return CreatureTickOutcome(
+                changed=changed, moved=moved, generated=generated
+            )
         for creature_id in self._ordered_ids():
             if creature_id in skipped:
                 continue

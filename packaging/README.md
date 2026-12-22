@@ -41,6 +41,10 @@ required next to the executable.
 ## Build requirements
 
 - Python 3.13 with PySide6 (the same runtime as source development).
+- pybind11 and MinGW-w64 g++ 15.1 (C++20) for `adventure.native._native`. Build it
+  in place first: `powershell -ExecutionPolicy Bypass -File .\scripts\build-native.ps1 -Inplace`.
+  Details and the wheel command are in
+  [`adventure/ecology/NATIVE_ACCELERATION.md`](../adventure/ecology/NATIVE_ACCELERATION.md).
 - PyInstaller, e.g. `python -m pip install pyinstaller`.
 - Pillow only when regenerating icons/assets with
   `scripts\adventure-packaging-assets.py` (`-RegenerateAssets`).
@@ -78,6 +82,12 @@ For a reproducible packaged-server check after building:
 ```powershell
 python scripts\smoke-adventure-exe.py
 ```
+
+The exe build refuses to package without an importable native extension. The
+smoke starts the frozen server with `YAM_NATIVE_DIAGNOSTICS=1`, checks
+`native acceleration: mode=native available=True` in its log, exercises the
+binary API v4 world/ecology routes and shuts it down. No onefile output is
+produced.
 
 The smoke script creates a temporary world under `.cache\`, starts the frozen
 server, verifies `GET /api/world`, `GET /api/world/ecology` and binary API v4

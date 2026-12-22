@@ -8,6 +8,7 @@ server is the only process that owns a mutable :class:`~adventure.world.World`.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
@@ -17,6 +18,25 @@ from .api import DEFAULT_SESSION_FILE, GameApiServer
 from .errors import WorldError
 from .simulation import WorldSimulation
 from .world import World
+
+
+def _print_native_diagnostics() -> None:
+    if os.environ.get("YAM_NATIVE_DIAGNOSTICS", "").strip().lower() not in {
+        "1",
+        "true",
+        "on",
+        "yes",
+    }:
+        return
+    from .native import status
+
+    info = status()
+    print(
+        f"native acceleration: mode={info['mode']} "
+        f"available={info['available']} version={info['version']} "
+        f"compiler={info['compiler']} importError={info['importError']}",
+        flush=True,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     except (WorldError, OSError) as error:
         print(f"无法打开世界：{error}", file=sys.stderr)
         return 2
+    _print_native_diagnostics()
 
     stop_event = threading.Event()
 

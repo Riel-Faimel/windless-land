@@ -120,6 +120,8 @@ COAST_DETAIL_LABEL = "elevation:coast"
 RIDGE_DETAIL_LABEL = "elevation:ridge"
 
 _EPSILON = 1e-12
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -277,16 +279,48 @@ class ElevationField:
     the plate field and the requested world coordinate.
     """
 
-    __slots__ = ("_plates",)
+    __slots__ = ("_plates", "_native")
 
     def __init__(self, plates: PlateField) -> None:
         if not isinstance(plates, PlateField):
             raise TypeError("plates must be a PlateField")
         self._plates = plates
+        self._native = None
+
+    def _native_field(self):
+        """Lazily construct the optional native sampler for this field."""
+        native = self._native
+        if native is None:
+            from ...native import terrain as native_terrain
+
+            native = native_terrain.field_for_root(self._plates.root_key)
+            # False is the cached "unavailable" sentinel.
+            self._native = native if native is not None else False
+        return None if native is False else native
+
+    @staticmethod
+    def _native_coordinate_safe(x, y) -> bool:
+        """Avoid narrowing Python's arbitrary integer / huge-float domain."""
+        for value in (x, y):
+            if isinstance(value, bool):
+                return True  # let the reference path raise TypeError
+            if isinstance(value, int):
+                if value < _INT64_MIN or value > _INT64_MAX:
+                    return False
+            elif isinstance(value, float):
+                if not math.isfinite(value) or abs(value) >= float(1 << 62):
+                    return False
+            else:
+                return True  # let the reference path raise TypeError
+        return True
 
     @lru_cache(maxsize=65536)
     def elevation(self, x: float, y: float) -> float:
         """Return elevation in normalised height units at one world position."""
+        if self._native_coordinate_safe(x, y):
+            native = self._native_field()
+            if native is not None:
+                return float(native.elevation(x, y))
         return _elevation_from_sample(self._plates.sample(x, y))
 
     def _slope(self, x: float, y: float) -> float:
@@ -304,6 +338,11 @@ class ElevationField:
     @lru_cache(maxsize=65536)
     def sample(self, x: float, y: float) -> ElevationSample:
         """Sample elevation and finite-difference slope at one position."""
+        if self._native_coordinate_safe(x, y):
+            native = self._native_field()
+            if native is not None:
+                elevation, slope = native.sample(x, y)
+                return ElevationSample(elevation=float(elevation), slope=float(slope))
         elevation = self.elevation(x, y)
         return ElevationSample(
             elevation=elevation,

@@ -18,6 +18,7 @@ or pass criteria and is reported with ``stress_added_agents``.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import statistics
 import sys
@@ -33,6 +34,7 @@ if str(ROOT) not in sys.path:
 from adventure.actors import Actor  # noqa: E402
 from adventure.ecology import EcologyConfig, RegionKey  # noqa: E402
 from adventure.ecology.core.region import LOCAL_REGION_SIZE  # noqa: E402
+from adventure.native import status as native_status  # noqa: E402
 from adventure.world import World  # noqa: E402
 
 DEFAULT_SEED = "performance"
@@ -253,6 +255,7 @@ def run(
         "budget_ms": budget_ms,
         "within_budget": max(tick_times) <= budget_ms,
         "warm_within_budget": warm_stats["max"] <= budget_ms,
+        "native": native_status(),
     }
 
 
@@ -277,6 +280,7 @@ def main() -> int:
         default=0,
         help="synthetic over-density: clone rabbits until 16 active locals hold this many active agents",
     )
+    parser.add_argument("--json", type=Path, help="also write the full result as JSON")
     args = parser.parse_args()
     result = run(
         seed=args.seed,
@@ -304,6 +308,12 @@ def main() -> int:
         f"setup: {result['setup_seconds']:.3f}s, ticks={result['ticks']} "
         f"dt={result['dt']}s active_at_end={result['active_at_end']}"
     )
+    native = result["native"]
+    print(
+        f"native: mode={native['mode']} available={native['available']} "
+        f"version={native['version']} compiler={native['compiler']} "
+        f"importError={native['importError']}"
+    )
     print(f"cold first tick: {result['cold_first_tick_ms']:.3f} ms")
     for label in ("warm", "all"):
         stats = result[label]
@@ -316,6 +326,12 @@ def main() -> int:
         f"all_ticks_within_budget={result['within_budget']} "
         f"warm_ticks_within_budget={result['warm_within_budget']}"
     )
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     return 0 if result["within_budget"] else 1
 
 

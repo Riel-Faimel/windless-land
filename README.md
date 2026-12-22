@@ -71,6 +71,7 @@ GOMOKU.md                  归档的五子棋说明
 - [代码组织与进程边界](adventure/ARCHITECTURE.md)
 - [terrain-v2 技术指南](adventure/terrain/README.md)
 - [地形水文的文献依据与取舍](adventure/terrain/LITERATURE.md)
+- [生态与地形的 C++ 原生加速](adventure/ecology/NATIVE_ACCELERATION.md)
 - [DSH 角色控制插件](adventure-plugin/README.md)
 - [打包与 MSIX](packaging/README.md)
 - [MSIX 说明](packaging/msix/README.md)
