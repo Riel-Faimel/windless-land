@@ -1,10 +1,12 @@
 import copy
+import io
 import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -14,11 +16,150 @@ from adventure.client import (
     MAP_VIEW_MAX_WIDTH,
     RemoteWorld,
     RemoteWorldError,
+    _request_wire,
     read_session,
     request_server_shutdown,
 )
 from adventure.processes import GameSessionError, LocalGameSession
+from adventure.tests._wire_http import write_session_file
+from adventure.wire import WIRE_CONTENT_TYPE, pack_wire, unpack_wire
 from adventure.world import World
+
+
+class _WireResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_WireResponse":
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
+class _RecordingOpener:
+    def __init__(self, body: bytes = b"", error: BaseException | None = None) -> None:
+        self.body = body
+        self.error = error
+        self.requests: list[tuple[object, float | None]] = []
+
+    def open(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        if self.error is not None:
+            raise self.error
+        return _WireResponse(self.body)
+
+
+class WireTransportTests(unittest.TestCase):
+    """The client transport itself must speak only MessagePack HTTP."""
+
+    def test_request_wire_sends_binary_post_and_decodes_binary_response(self) -> None:
+        opener = _RecordingOpener(pack_wire({"ok": True, "value": 7}))
+        result = _request_wire(
+            "http://example.test",
+            opener,
+            "POST",
+            "/api/actors/a1/commands",
+            token="tok",
+            world_id="world-1",
+            body={"action": "say", "text": "hi"},
+            timeout=3.0,
+        )
+        self.assertEqual(result, {"ok": True, "value": 7})
+        request, timeout = opener.requests[0]
+        self.assertEqual(timeout, 3.0)
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.assertEqual(headers["accept"], WIRE_CONTENT_TYPE)
+        self.assertEqual(headers["content-type"], WIRE_CONTENT_TYPE)
+        self.assertEqual(headers["authorization"], "Bearer tok")
+        self.assertEqual(headers["x-adventure-world"], "world-1")
+        self.assertEqual(
+            unpack_wire(request.data),
+            {"action": "say", "text": "hi"},
+        )
+
+        get_opener = _RecordingOpener(pack_wire({"ok": True, "world": {}}))
+        _request_wire(
+            "http://example.test",
+            get_opener,
+            "GET",
+            "/api/world",
+            token="tok",
+        )
+        get_request, _timeout = get_opener.requests[0]
+        get_headers = {key.lower(): value for key, value in get_request.header_items()}
+        self.assertEqual(get_headers["accept"], WIRE_CONTENT_TYPE)
+        self.assertNotIn("content-type", get_headers)
+        self.assertIsNone(get_request.data)
+
+    def test_request_wire_decodes_binary_http_errors_and_rejects_json(self) -> None:
+        error_body = pack_wire(
+            {
+                "ok": False,
+                "error": {
+                    "code": "WORLD_MISMATCH",
+                    "message": "世界不匹配",
+                },
+            }
+        )
+        http_error = urllib.error.HTTPError(
+            "http://example.test/api/world",
+            409,
+            "Conflict",
+            {},
+            io.BytesIO(error_body),
+        )
+        with self.assertRaises(RemoteWorldError) as raised:
+            _request_wire(
+                "http://example.test",
+                _RecordingOpener(error=http_error),
+                "GET",
+                "/api/world",
+                token="tok",
+            )
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(raised.exception.code, "WORLD_MISMATCH")
+        self.assertEqual(str(raised.exception), "世界不匹配")
+
+        # A JSON response is not a fallback format anymore.
+        json_response = json.dumps({"ok": True, "value": 1}).encode("utf-8")
+        with self.assertRaises(RemoteWorldError):
+            _request_wire(
+                "http://example.test",
+                _RecordingOpener(json_response),
+                "GET",
+                "/api/world",
+                token="tok",
+            )
+        with self.assertRaises(RemoteWorldError):
+            _request_wire(
+                "http://example.test",
+                _RecordingOpener(b""),
+                "GET",
+                "/api/world",
+                token="tok",
+            )
+
+    def test_shutdown_request_posts_a_binary_empty_map(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            session_file = write_session_file(Path(temp) / "session.json")
+            opener = _RecordingOpener(pack_wire({"ok": True}))
+            with mock.patch(
+                "adventure.client.urllib.request.build_opener",
+                return_value=opener,
+            ):
+                self.assertTrue(request_server_shutdown(session_file))
+        request, _timeout = opener.requests[0]
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.assertIn("/api/shutdown", request.full_url)
+        self.assertEqual(headers["accept"], WIRE_CONTENT_TYPE)
+        self.assertEqual(headers["content-type"], WIRE_CONTENT_TYPE)
+        self.assertEqual(headers["authorization"], "Bearer host-token")
+        self.assertEqual(request.data, pack_wire({}))
+        self.assertEqual(unpack_wire(request.data), {})
 
 
 class RemoteWorldTests(unittest.TestCase):

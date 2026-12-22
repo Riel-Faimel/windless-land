@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from .client import ConnectionInfo, RemoteWorldError, _request_json
+from .client import ConnectionInfo, RemoteWorldError, _request_wire
 
 #: Extra cells requested around the visible viewport by background syncs.
 #: The extra buffer hides a few predicted steps and the lag between view polls.
@@ -100,7 +100,7 @@ class RemoteConnection:
         query = urlencode(
             {"center": info.actor_id, "width": width, "height": height}
         )
-        payload = _request_json(
+        payload = _request_wire(
             info.base_url,
             self._opener,
             "GET",
@@ -130,7 +130,7 @@ class RemoteConnection:
     def command(self, command: dict[str, Any]) -> dict[str, Any]:
         """Send any generic actor command (interact, inventory, inventory_move…)."""
         info = self.info
-        return _request_json(
+        return _request_wire(
             info.base_url,
             self._opener,
             "POST",

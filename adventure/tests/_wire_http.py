@@ -2,13 +2,52 @@
 
 from __future__ import annotations
 
+import json
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
+from adventure.api import API_VERSION
 from adventure.wire import WIRE_CONTENT_TYPE, pack_wire, unpack_wire
 
 _DEFAULT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def write_session_file(
+    session_file: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 1,
+    token: str = "host-token",
+    save_path: str = "world.json",
+    world_id: str = "world-1",
+    world_name: str = "测试世界",
+    generator: str = "terrain-v2",
+    seed: str = "session-test",
+    **extra: Any,
+) -> Path:
+    """Write the (still JSON) controller discovery file used by client tests."""
+    path = Path(session_file)
+    payload: dict[str, Any] = {
+        "app": "yam-adventure",
+        "apiVersion": API_VERSION,
+        "capabilities": [],
+        "host": host,
+        "port": port,
+        "token": token,
+        "pid": 1,
+        "startedAt": 0,
+        "savePath": save_path,
+        "worldId": world_id,
+        "worldName": world_name,
+        "generator": generator,
+        "seed": seed,
+        "controllerTtlSeconds": 20,
+    }
+    payload.update(extra)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
 
 
 class WireHttpClient:
@@ -70,4 +109,4 @@ class WireHttpClient:
             return error.code, unpack_wire(error.read())
 
 
-__all__ = ["WireHttpClient"]
+__all__ = ["WireHttpClient", "write_session_file"]

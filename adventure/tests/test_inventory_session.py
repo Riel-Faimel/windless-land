@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 import threading
 import time
@@ -10,7 +9,7 @@ import unittest
 from collections import deque
 from pathlib import Path
 
-from adventure.api import API_VERSION, GameApiServer
+from adventure.api import GameApiServer
 from adventure.client import RemoteWorld, RemoteWorldError
 from adventure.client_session import ClientSession
 from adventure.remote_worker import (
@@ -20,6 +19,7 @@ from adventure.remote_worker import (
     RemoteWorker,
     ViewEvent,
 )
+from adventure.tests._wire_http import write_session_file
 from adventure.world import World
 
 WIDTH = 33
@@ -138,27 +138,12 @@ class ClientSessionInventoryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        session_path = Path(self.temp.name) / "session.json"
-        session_path.write_text(
-            json.dumps(
-                {
-                    "app": "yam-adventure",
-                    "apiVersion": API_VERSION,
-                    "capabilities": [],
-                    "host": "127.0.0.1",
-                    "port": 1,
-                    "token": "host-token",
-                    "pid": 1,
-                    "startedAt": 0,
-                    "savePath": str(Path(self.temp.name) / "world.json"),
-                    "worldId": "world-1",
-                    "worldName": "测试世界",
-                    "generator": "terrain-v2",
-                    "seed": "session-test",
-                    "controllerTtlSeconds": 20,
-                }
-            ),
-            encoding="utf-8",
+        session_path = write_session_file(
+            Path(self.temp.name) / "session.json",
+            save_path=str(Path(self.temp.name) / "world.json"),
+            world_id="world-1",
+            world_name="测试世界",
+            seed="session-test",
         )
         self.world = RemoteWorld(session_path)
         self.world._apply_state(_view_state())

@@ -1,4 +1,3 @@
-import json
 import os
 import tempfile
 import threading
@@ -19,7 +18,7 @@ from PySide6.QtGui import QImage, QKeyEvent, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from adventure.api import API_VERSION, GameApiServer
+from adventure.api import GameApiServer
 from adventure.client import (
     MAX_CHAT_MESSAGES,
     ChatMessage,
@@ -29,6 +28,7 @@ from adventure.client import (
 from adventure.client_session import ClientSession
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.terrain import VARIANTS_PER_TERRAIN, get_generator_appearance
+from adventure.tests._wire_http import write_session_file
 from adventure.ui import (
     CELL_SIZE,
     GameCanvas,
@@ -1359,23 +1359,12 @@ class ChatParsingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.session_file = Path(self.temp.name) / "session.json"
-        self.session_file.write_text(
-            json.dumps(
-                {
-                    "app": "yam-adventure",
-                    "apiVersion": API_VERSION,
-                    "host": "127.0.0.1",
-                    "port": 1,
-                    "token": "host-token",
-                    "savePath": str(Path(self.temp.name) / "world.json"),
-                    "worldId": "chat-world",
-                    "worldName": "聊天测试世界",
-                    "generator": "terrain-v2",
-                    "seed": "chat-test-seed",
-                }
-            ),
-            encoding="utf-8",
+        self.session_file = write_session_file(
+            Path(self.temp.name) / "session.json",
+            save_path=str(Path(self.temp.name) / "world.json"),
+            world_id="chat-world",
+            world_name="聊天测试世界",
+            seed="chat-test-seed",
         )
 
     def _remote(self) -> RemoteWorld:
