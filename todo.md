@@ -1,6 +1,6 @@
 # Windless Land 交接 TODO
 
-> 状态：**开发已暂停，等待接手**。当前 `main` 的功能提交到 `e74673f`（另有本交接文档提交）；没有后台子智能体在运行。
+> 状态：**开发已恢复，P5 进行中**。当前 `main` 的功能提交到 `ff29aa4`（本状态更新随后提交）；`entities-creatures` 正在 `feature/ecology-p5` 上实现 P5。
 > 仓库：`E:\projects\ds_work\yam`；远端 `origin/main` 已同步。
 
 ## 已完成并合入 main
@@ -17,18 +17,16 @@
 | 玩家地图 | M 键打开非模态图形本地地图：161×101、自动刷新、图例、角色/树/树莓/动物标记 | `1928c88` |
 | 注意力 | 持久事件日志、AI 自定义 attentionRules/等级/脚本/冷却、`adventure_events` 工具、去重、policy v3 迁移 | `c26d051` |
 | P3 | `EntitySpec`/`EntityModule`/`EntityRegistry`；tree、raspberry_bush、rock、stump；实体采集/阻挡/再生数据化；生态角色注册 | `71edba1` |
+| 玩家 UI | 主画布和 M 键地图绘制 rock/stump、图例、层级与测试 | `8ab8d16` |
 
-## 唯一待合并分支
+## 当前进行中分支
 
-- 分支：`feature/rock-stump-ui`，提交 **`8ab8d16`**（`Draw rock and stump entities in canvas and local map`），**尚未合并、尚未 push**。
-  - 工作区：`E:\projects\ds_work\yam-wt-ui-map`，clean。
-  - 内容：玩家主画布绘制 rock/stump；M 键地图显示 rock/stump 标记和图例；层级/测试更新。
-  - `ui-wading` 报告 `test_ui`、`test_entities_ui`、`test_inventory_ui` 通过；lead 尚未独立复核/合并。
-  - 下一步：审查 diff → 在 main 上合并该分支 → 重跑受影响 UI 测试 → push。合并前 main 上 rock/stump 会阻挡玩家但玩家画面/地图看不到它们。
+- **P5**：`feature/ecology-p5`，工作区 `E:\projects\ds_work\yam-wt-entities`，由 `entities-creatures` 实现中（尚未提交）。起点 `ff29aa4`。
+- 当前没有其他待合并分支；`feature/rock-stump-ui` 已合入 main。
 
 ## 未完成
 
-- **P5**：动物个体能量/取食/繁殖/遗传；真实出生、死亡、取食，出生时由两个亲本按概率组合并变异。当前默认物种的 `EnergySpec` / `ReproductionSpec` / 区域人口只是声明和占位，不是真实生活史。
+- **P5（进行中）**：动物个体能量/取食/繁殖/遗传；真实出生、死亡、取食，出生时由两个亲本按概率组合并变异。当前 `main` 上默认物种的 `EnergySpec` / `ReproductionSpec` / 区域人口仍只是声明和占位，不是真实生活史。
 - **P6**：可遗传行为、饥饿/取食/繁殖的选择、小种群漂变限制的验证（不要伪造可见演化）。
 - **P7**：鸟的独立种子/昆虫 forage guild、2–6 只小群 boids、飞行/停栖/取食/能量状态。
 - **P8**：非活跃区离线粗推进、宏观狐/迁移、活跃兴趣持久化/存档完善、UI/调试/性能；目前 macro 狐只投影到 `homeLocal`，地面代理未生成区块时只用高程/陆地近似，活跃兴趣不持久化。
@@ -81,12 +79,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-adventure.ps1
 
 ## 工作区 / 分支
 
-- `E:\projects\ds_work\yam`：main（clean，e74673f + 交接文档）。
-- `E:\projects\ds_work\yam-wt-ui-map`：`feature/rock-stump-ui`，**待合并**，8ab8d16。
-- 其他 worktree 的分支均已合入 main：`_scratch/wt-ecology`（纬度带）、`_scratch/wt-ecology-docs`（调研）、`yam-wt-entities`（P3）、`yam-wt-inventory`（AI 地图/注意力/rock-stump map）。旧 worktree 可后续清理，不要误删未合并的 `yam-wt-ui-map`。
+- `E:\projects\ds_work\yam`：main（clean，ff29aa4 + 本状态文档提交）。
+- `E:\projects\ds_work\yam-wt-entities`：`feature/ecology-p5`，**P5 进行中**。
+- `E:\projects\ds_work\yam-wt-ui-map`：`feature/rock-stump-ui`，已合入 main（8ab8d16）。
+- 其他 worktree 的分支均已合入 main：`_scratch/wt-ecology`（纬度带）、`_scratch/wt-ecology-docs`（调研）、`yam-wt-inventory`（AI 地图/注意力/rock-stump map）。
 
 ## 接手后的最短路径
 
-1. 审查并合并 `feature/rock-stump-ui`（8ab8d16），补跑 UI 测试。
+1. 等待并审查 `entities-creatures` 的 P5 提交（`feature/ecology-p5`），再合并。
 2. 同步过时文档状态（`adventure/ecology/README.md` 等）。
-3. 以 P5 → P6 为主线继续；P7 可并行设计鸟的独立 forage/boids；之后 P8、P9 全量与打包。
+3. 以 P6 → P7 → P8 → P9 为主线继续；P6 是行为选择，P7 是鸟群，P8/P9 为离线/宏观/UI/性能验收与打包。
