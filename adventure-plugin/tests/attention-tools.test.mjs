@@ -329,10 +329,14 @@ test('adventure_event_policy sets attentionRules/retention and still supports le
   const reset = await callTool(harness, 'adventure_event_policy', { reset: true })
   assert.match(reset.text, /wakeAt=2/)
   assert.match(reset.text, /retentionMaxEvents=500/)
-  assert.match(reset.text, /attentionRules \(0;/)
-  assert.equal(harness.policy.attentionRules.length, 0)
+  assert.match(reset.text, /attentionRules \(1;/)
+  assert.match(reset.text, /id=default-human-dialogue: when types=actor_said & actorKinds=human -> level=2/)
+  assert.match(reset.text, /actor_said: level=1, action=default/)
+  assert.equal(harness.policy.attentionRules.length, 1)
+  assert.equal(harness.policy.attentionRules[0].id, 'default-human-dialogue')
   assert.equal(harness.policy.retentionMaxEvents, 500)
   assert.equal(harness.policy.events.terrain_changed.level, 1)
+  assert.equal(harness.policy.events.actor_said.level, 1)
 
   await assert.rejects(
     () => callTool(harness, 'adventure_event_policy', { attentionRules: {} }),
@@ -374,4 +378,61 @@ test('adventure_event_policy retentionMaxEvents trims this binding log immediate
   })
   await callTool(harness, 'adventure_event_policy', { retentionMaxEvents: 50 })
   assert.equal(harness.store.query({ worldId: 'world-7', actorId: 'ai-2' }).totalInLog, 1)
+})
+
+test('adventure_get_state shows recent chat, actor_said is filterable, and tool descriptions explain dialogue', async () => {
+  const harness = makeHarness()
+  const self = { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 1, y: 0, steps: 0 }
+  const human = { actorId: 'human-1', kind: 'human', name: 'Human', x: 0, y: 0, steps: 0 }
+  harness.boundService.getState = async () => ({
+    worldId: 'world-7',
+    worldName: 'test world',
+    seed: 'seed',
+    revision: 8,
+    generatedChunks: 1,
+    selfActorId: 'ai-1',
+    self,
+    actors: [self, human],
+    chat: [
+      { id: 70, at: 1000, actorId: 'human-1', name: 'Human', kind: 'human', text: 'hello AI', x: 0, y: 0 },
+      { id: 71, at: 1001, actorId: 'ai-1', name: 'DeepSeek', kind: 'ai', text: 'hi Human', x: 1, y: 0 },
+    ],
+  })
+  const state = await callTool(harness, 'adventure_get_state')
+  assert.match(state.text, /Recent public chat \(2 messages, oldest first\):/)
+  assert.ok(state.text.includes('- [msg:70] Human (human, id human-1) at (0, 0): "hello AI"'))
+  assert.ok(state.text.includes('- [msg:71] DeepSeek (ai, id ai-1) at (1, 0): "hi Human"'))
+  assert.ok(state.text.indexOf('hello AI') < state.text.indexOf('hi Human'))
+
+  assert.match(harness.tools.get('adventure_get_state').description, /recent public chat context/)
+  assert.match(harness.tools.get('adventure_say').description, /actor_said events/)
+  assert.match(harness.tools.get('adventure_say').description, /never produces an actor_said event for you/)
+  assert.match(harness.tools.get('adventure_events').description, /actor_said dialogue events/)
+  assert.match(harness.tools.get('adventure_event_policy').description, /actor_said/)
+  assert.match(harness.tools.get('adventure_event_policy').description, /default-human-dialogue/)
+
+  seed(harness.store, {
+    type: 'actor_said',
+    level: 2,
+    levelSource: 'attention_rule',
+    ruleId: 'default-human-dialogue',
+    ruleIndex: 0,
+    handling: 'notify',
+    time: 1006,
+    payload: {
+      messageId: 72,
+      actorId: 'human-1',
+      actor: { actorId: 'human-1', kind: 'human', name: 'Human', x: 2, y: 0 },
+      name: 'Human',
+      kind: 'human',
+      x: 2,
+      y: 0,
+      text: 'hello from chat',
+      at: 1006,
+    },
+  })
+  const filtered = await callTool(harness, 'adventure_events', { type: 'actor_said' })
+  assert.match(filtered.text, /1 matching events|1 matching event/)
+  assert.match(filtered.text, /eventId=1 type=actor_said level=2 \(normal\)/)
+  assert.match(filtered.text, /Human \(human, id human-1\) said at \(2, 0\) \[msg:72\]: "hello from chat"/)
 })

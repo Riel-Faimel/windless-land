@@ -9,6 +9,74 @@ export function signed(value) {
   return '0'
 }
 
+/** How many of the newest public chat messages formatState shows by default. */
+export const RECENT_CHAT_LIMIT = 8
+
+/** Stable comparison key for a chat message id (numeric or string ids). */
+export function chatMessageIdKey(id) {
+  return `${typeof id}:${String(id)}`
+}
+
+function validChatMessageId(id) {
+  return (typeof id === 'string' && id.trim() !== '')
+    || (typeof id === 'number' && Number.isFinite(id))
+}
+
+/**
+ * Canonicalize the top-level public `state.chat` list. Messages are kept in
+ * server order (oldest first); malformed entries and repeated ids are skipped.
+ */
+export function normalizeChatMessages(chat) {
+  if (!Array.isArray(chat)) return []
+  const messages = []
+  const seen = new Set()
+  for (const raw of chat) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const id = raw.id
+    if (!validChatMessageId(id)) continue
+    const actorId = typeof raw.actorId === 'string' ? raw.actorId : ''
+    if (actorId.trim() === '') continue
+    const key = chatMessageIdKey(id)
+    if (seen.has(key)) continue
+    seen.add(key)
+    messages.push({
+      id,
+      at: (typeof raw.at === 'number' && Number.isFinite(raw.at)) || typeof raw.at === 'string'
+        ? raw.at
+        : null,
+      actorId,
+      name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : actorId,
+      kind: typeof raw.kind === 'string' && raw.kind !== '' ? raw.kind : 'actor',
+      text: typeof raw.text === 'string' ? raw.text : '',
+      x: Number.isInteger(raw.x) ? raw.x : null,
+      y: Number.isInteger(raw.y) ? raw.y : null,
+    })
+  }
+  return messages
+}
+
+/** Render only the newest RECENT_CHAT_LIMIT public messages as context. */
+export function describeRecentChat(chat) {
+  const messages = normalizeChatMessages(chat)
+  if (messages.length === 0) return []
+  const shown = messages.slice(-RECENT_CHAT_LIMIT)
+  const omitted = messages.length - shown.length
+  const header = omitted > 0
+    ? `Recent public chat (latest ${shown.length} of ${messages.length}; ${omitted} older omitted; oldest first):`
+    : `Recent public chat (${messages.length} message${messages.length === 1 ? '' : 's'}, oldest first):`
+  const lines = [header]
+  for (const message of shown) {
+    const text = message.text.replace(/[\r\n\t]+/g, ' ')
+    const position = Number.isInteger(message.x) && Number.isInteger(message.y)
+      ? ` at (${message.x}, ${message.y})`
+      : ''
+    lines.push(
+      `- [msg:${message.id}] ${message.name} (${message.kind}, id ${message.actorId})${position}: "${text}"`,
+    )
+  }
+  return lines
+}
+
 export function directionName(dx, dy) {
   let vertical = ''
   let horizontal = ''
@@ -385,6 +453,7 @@ export function formatState(state) {
   } else {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     lines.push(...describeOthers(state))
+    lines.push(...describeRecentChat(state.chat))
     const visibleLines = describeVisibleObjects(state, self)
     if (visibleLines !== null) lines.push(...visibleLines)
   }

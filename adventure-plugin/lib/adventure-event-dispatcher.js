@@ -34,6 +34,19 @@ function semanticPayload(item) {
   if (item.type === 'terrain_changed') {
     return { terrainChanges: cloneJson(Array.isArray(item.terrainChanges) ? item.terrainChanges : []) }
   }
+  if (item.type === 'actor_said') {
+    return {
+      messageId: item.messageId ?? null,
+      actorId: item.actorId ?? null,
+      actor: item.actor ? cloneJson(item.actor) : null,
+      name: item.name ?? null,
+      kind: item.kind ?? null,
+      x: item.x ?? null,
+      y: item.y ?? null,
+      text: item.text ?? '',
+      at: item.at ?? null,
+    }
+  }
   return {
     actorId: item.actorId ?? null,
     actor: item.actor ? cloneJson(item.actor) : null,
