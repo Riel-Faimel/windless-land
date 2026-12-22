@@ -3,13 +3,15 @@
 日期：2026-12-23
 分支/基线：`feature/ecology-p9`，起点 `main` `2eadb1a`（P0–P8 已合入）；打包修复：`feature/packaging-fix`，起点 `main` `fd578e4`
 
+> **后续更新**：性能优化 `feature/ecology-perf`（`9653444`，现行 `main` `28251a3`）已合入。原本的 block 与 densest 场景在优化后全部 tick 通过；新增的 360-active 合成 stress 的 warm tick 通过、cold 仍超过 50ms。性能最终数据与限制见文末 **§7**，不隐藏剩余风险。
+
 ## 结论
 
 - **功能验收：通过。** 并行 runner 的一次全量运行包含 **36 个模块、477 个 Python tests**，墙钟 **266.60s**（约 4 分 27 秒）；其中 34 个模块一次通过，2 个模块因并行 CPU 争用失败，**均已按 lead 要求只做单模块串行重跑并全部通过**。插件测试 **120 tests pass**（约 3.8s）。
-- **性能验收：部分通过，不能标为无条件 P9 PASS。** 16 个活跃 local、362 个存储 agents（99 active / 263 inactive）的 P8 形状场景中，warm ticks 的 avg/median/p95/max 均低于 50ms；但 **cold first tick = 60.56ms > 50ms**。另一个把 16 个活跃区选为高密度区的压力变体（360 stored agents，220 active）warm p95 = 53.03ms、max = 70.41ms、cold = 118.34ms，也未达标。未隐藏这两个超预算结果。
+- **性能验收：初版部分通过，优化后更新见 §7。** 初版 16 个活跃 local、362 个存储 agents（99 active / 263 inactive）场景 warm 通过但 **cold first tick = 60.56ms > 50ms**；高密度变体（360 stored agents，220 active）warm p95 = 53.03ms、max = 70.41ms、cold = 118.34ms。`9653444` 的性能优化已把这两组场景全部 tick 压低到 50ms 以下；新增的 360-active 合成 stress 的 warm 通过、cold 仍超预算。未隐藏原始数字。
 - **打包/冻结：onefile 初次冒烟失败，packaging-fix 改用 onedir 后通过。** 原 onefile PyInstaller 构建成功但启动 `server` 时未创建 session 文件、未写出 Python 日志，进程停在启动错误对话框；用户报告窗口文本 “can not create temp”。后续 `feature/packaging-fix` 切换为 onedir，构建后 `dist\YamAdventure.exe` + `dist\_internal` 通过 binary v4 API 冒烟（`/api/world`、`/api/world/ecology`、`/api/shutdown`，server exit 0）；详见第 5 节保留的失败记录和修复结果。
 
-因此：**Python/插件功能与二进制协议通过；稳态 warm 性能通过；frozen server API 冒烟通过（onedir）；cold-start 性能与 densest 压力变体仍保留为风险。**
+因此：**Python/插件功能与二进制协议通过；frozen server API 冒烟通过（onedir）；性能最终状态见 §7（natural block/densest 全部 tick 通过，360-active stress 的 cold 与并发负载仍为残余风险）。**
 
 ## 1. 全量 Python 测试（只跑一次）
 
@@ -153,3 +155,29 @@ dist\YamAdventure.exe server --save <temp>\world.json --session-file <temp>\sess
 3. **frozen exe**：原 onefile 冒烟失败已通过 onedir 修复；发布时必须同时携带 `_internal`，且本次只验证 server API 与 offscreen manager 启动，未做可见 launcher 交互或 MSIX 安装包。
 4. **性能环境差异**：独立 benchmark 与 P8 旧报告（avg 10.8ms/p95 15.3ms/434 agents）数字差异较大；本报告保留所有实测值及脚本，不隐藏失败。
 5. 全量测试只跑了一次并行运行；两个失败模块串行确认后未重新跑整套（遵循 lead 要求）。没有执行全量串行、MSIX 打包或 native 性能迁移。
+
+## 7. 性能优化后的最终状态（`feature/ecology-perf` `9653444`，合入 `main` `28251a3`）
+
+优化点见 [`P9_PERF_OPTIMIZATION.md`](P9_PERF_OPTIMIZATION.md)：`Creature._fast_replace`、`CreatureAgentPool` 排序/seed 缓存、`_simulate_life` 的每物种链接/草场/系数快路径、只对未生成区块的高程陆地代理做有界缓存。无 native、无行为/概率/迁移/离线语义改动。
+
+### 目标覆盖审查
+
+- `scripts/benchmark_ecology_tick.py` 原有 `--target-agents 360` 计的是 **stored agents**，不是 360 active。默认 block：stored 362 = active 99 + inactive 263；densest：stored 360 = active 220 + inactive 140。
+- 16 个 local 的自然初始密度上限约 272 active，达不到 360；脚本新增 `--stress-active-agents 360`（在 setup 克隆 rabbits 到 360 active，延迟繁殖，不改变 tick/通过条件），作为过密度 stress 而不是自然人口样本。
+- `--stress-active-agents 360` 下 stored 500 / active 360。
+
+### 优化后实测（60 ticks × 0.25s，quiet）
+
+| 场景 | cold first | warm avg / median / p95 / max | all ticks ≤50ms |
+|---|---:|---|---|
+| block（stored 362 / active 99） | 23.8ms | 6.6 / — / 11.7 / 16.2ms | 是 |
+| densest（stored 360 / active 220） | 47.8ms | 13.6 / — / 20.2 / 27.4ms | 是 |
+| active-360 stress（stored 500 / active 360） | 73.6ms（另一次 59.6ms） | 21.9 / — / 29.7 / 34.7ms | 否（仅 cold 超；warm 通过） |
+
+并发运行用户游戏 server/client 时，基准显著变慢：block warm avg 15.6 / p95 24.7 / max 25.7 但 cold 61.0ms；densest warm avg 33.1 / p95 48.5 / max 60.8 / cold 124.6ms。并发下 worst-case 也不保证 ≤50ms。
+
+### 验证与最终结论
+
+- 优化后定向测试：`test_ecology_p5 p6 p7 p8` 53 tests OK（约 36s/56s 两次）；`test_ecology_p2 p4b` + `CreatureTickTests` movement determinism 25 tests OK（约 28s）。未在优化后再次跑 477 tests 全量；全量记录见 §1 优化前。
+- P9 验收流程已执行完毕，功能、插件、二进制协议、onedir 打包冒烟通过（见 §1–§5）；性能方面，初始的 block/densest 超预算已由 `9653444` 修复，纯 Python 稳态达标。**仍不写“无条件/最坏情况保证”**：360-active 合成 stress 的 cold first tick、并发负载下的 cold/部分 max，以及并行测试 runner 的时间断言争用是保留风险。
+- 最终交付物/运行方式：源码 `main` `28251a3`（本报告更新随后提交）；打包必须带 `dist\YamAdventure.exe` + `dist\_internal\`；测试可用 `scripts\test-adventure.ps1` / `scripts\run_adventure_tests.py --jobs N`（定向模块优先）。

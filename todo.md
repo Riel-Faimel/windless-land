@@ -1,7 +1,7 @@
 # Windless Land 交接 TODO
 
-> 状态：**P6 已完成，可开始 P7**。当前 `main` 为 `8eab6ab`（本状态更新随后提交）；没有已知未合并的功能分支。
-> 仓库：`E:\projects\ds_work\yam`；远端 `origin/main` 已同步。
+> 状态：**P0–P9 已实现并完成验收/收尾**。当前 `main` 为 `28251a3`（本状态更新随后提交），远端已同步；没有必须继续的未完成阶段。
+> 2026-12-23：用户启动的 `python -m adventure` + server + client 进程当时仍在运行；不要擅自杀掉。用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。
 
 ## 已完成并合入 main
 
@@ -10,95 +10,69 @@
 | P0 | 生态设计文档与文献（`adventure/ecology/README.md`、`LITERATURE.md`） | `2295ac6`、`28e9b15`、`b1bc857` |
 | P1 | 生态 spec / `EcologyRegistry` / `RegionKey` / `RegionRandom` / benchmark | `327e324` |
 | P2 | 区域承载量、草场、活跃兴趣 TTL（60s/16 区）、存档 `ecology`、取消每区块刷生物 | `f8fa443` |
-| P4 | 纯区域食物网抽样（生境、概率、禁止链接、DAG、持久化） | `41e799e` |
-| P4b | 食物网接入 P2 区域状态/存档，按 web 限制草场和人口；ecology v2、旧 v1 区域保留 legacy 不重抽 | `0286ae2` |
-| 地形 | 种子派生的五带随机纬度、温度平台+连续过渡；研究文档 `adventure/terrain/LATITUDE_TEMPERATURE.md` | `7b2925d`、`e142e84` |
-| AI 地图 | `adventure_get_state`/move/join 地图显示实体/生物、图例、数量/nearest/details | `fbdb4ec`、`1b34988` |
-| 玩家地图 | M 键打开非模态图形本地地图：161×101、自动刷新、图例、角色/树/树莓/动物标记 | `1928c88` |
-| 注意力 | 持久事件日志、AI 自定义 attentionRules/等级/脚本/冷却、`adventure_events` 工具、去重、policy v3/v4 迁移 | `c26d051`、`5284395` |
-| P3 | `EntitySpec`/`EntityModule`/`EntityRegistry`；tree、raspberry_bush、rock、stump；实体采集/阻挡/再生数据化；生态角色注册 | `71edba1` |
-| 玩家 UI | 主画布和 M 键地图绘制 rock/stump、图例、层级与测试 | `8ab8d16` |
-| 游戏内对话 | 附近公开聊天：服务端持久 chat/audience、`actor_said` AI 事件+默认人类唤醒、Enter 聊天 UI | `eb46b24`、`5284395`、`738e158` |
+| P4/P4b | 纯区域食物网抽样、接入区域状态/存档；旧 v1 区域保留 legacy 不重抽 | `41e799e`、`0286ae2` |
+| 地形 | 种子派生五带随机纬度、温度平台+连续过渡、调研文档 | `7b2925d`、`e142e84` |
+| AI/玩家地图 | AI 地图 R/S/实体/生物；M 键本地地图、自动刷新、图例、rock/stump | `fbdb4ec`、`1b34988`、`1928c88`、`8ab8d16` |
+| 注意力 | 持久事件日志、`attentionRules`/等级/脚本/冷却、`adventure_events`、v2→v4 迁移、`actor_said` 人类对话默认 L2 唤醒 | `c26d051`、`5284395` |
+| P3 | `EntitySpec`/`EntityRegistry`；tree、raspberry_bush、rock、stump；采集/阻挡/再生数据化 | `71edba1` |
+| 游戏内聊天/协议 v4 | 附近公开聊天（15×15，`CHAT_RADIUS=7`，持久 200/快照 50）；Enter 才显示的对话框（发送后保留，Esc/失焦关闭）；全部游戏 HTTP API 改 MessagePack 二进制 v4，Python/Node wire 互通 | `eb46b24`、`0427350`、`57e14c6`、`497321e`、`d0c94ab`、`8eab6ab` |
 | P5 | 兔/狐个体能量、真实取食/捕食、两亲本繁殖、遗传变异、v3 存档与 v1/v2 迁移 | `2acc44b` |
-| P6 | 可遗传行为选择验证与默认校准：`gene_effect_floor/span`、`metabolic_scale`、兔/狐生命史校准、小种群漂变边界 | `997273b` |
-| 传输/聊天 v2 | Enter 才显示的聊天对话框、对话范围 15×15（`CHAT_RADIUS=7`）、全部游戏 HTTP API 改 MessagePack 二进制 v4、Python/Node 客户端同步、共享 wire/HTTP 测试 fixture | `0427350`、`57e14c6`、`497321e`、`d0c94ab`、`8eab6ab` |
+| P6 | `gene_effect_floor/span`、`metabolic_scale`、兔/狐生命史校准、选择证据、小种群漂变验证 | `997273b` |
+| P7 | 鸟独立 `seeds_insects` guild、真实能量/繁殖/遗传、小群 boids、飞行/停栖/取食状态机、P7 持久化与 v1–v3 迁移（`ecology.version=4`） | `4e69918` |
+| P8 核心 | 非活跃 local lazy 粗推进（有界、保留基因/真实 min/max、不 target 补位）、macro 狐同 macro 迁移（冷却/守恒/真实兔 prey）、interest 持久化、`debug_summary()`、`ECOLOGY_VERSION=5` | `dd1fffd` |
+| P8 UI/调试 | `GET /api/world/ecology` 只读摘要 + F3 生态调试浮层（1s 刷新、错误可恢复）；二进制客户端/worker 支持 | `23471ee` |
+| 测试工具 | 并行/选择性 Python runner：`scripts/run_adventure_tests.py`；`test-adventure.ps1 -Modules/-Pattern/-Jobs/-Serial`；测试 API 共享世界模板、wire HTTP helper、插件 binary fixture（test_api 66.8→26.5s，插件运行 7.4→~5s，完整并行 36 modules 约4分27秒） | `ceb46bd` 等 |
+| P9 验收 | 一次性并行全量 36 modules / 477 tests（266.60s；34 pass，2 个并行争用 flake 均已串行确认 PASS）；插件 120 tests pass；独立 benchmark；P9 报告与验收记录 | `c0b34bc`、`fd578e4` |
+| 打包修复 | PyInstaller 改 **onedir**（解决 onefile “can not create temp”）；`dist\YamAdventure.exe` + `dist\_internal\`；`scripts/smoke-adventure-exe.py`；server binary API 冒烟通过；MSIX 布局已重建（未签名） | `58298a8` |
+| P9 性能优化 | `Creature._fast_replace`、pool 排序/seed 缓存、每物种 link/草场/系数快路径、未生成区块 land-probe 缓存；新增 `--stress-active-agents 360`；block/densest 优化后全部 tick ≤50ms | `9653444` |
 
-## 当前进行中分支
+## 最终验证/残余风险（不要再隐藏）
 
-- 当前没有正在进行的实现分支；P5/P6、聊天 UI、二进制传输分支均已合并进 main。
+- **功能/协议/插件/打包冒烟通过**；完整 Python 全量为优化前 477 tests，优化后跑了定向 `test_ecology_p5-p8`（53）+ `test_ecology_p2/p4b` + movement determinism（25）均 OK。**优化后没有再跑 477 全量**。
+- 性能（quiet，60 ticks×0.25s）：优化后 block（stored362/active99）cold 23.8ms, warm avg 6.6/p95 11.7/max 16.2；densest（stored360/active220）cold 47.8ms, warm 13.6/20.2/27.4；两组全部 tick ≤50ms。**360-active 合成 stress**（stored500/active360）warm 21.9/p95 29.7/max 34.7 通过，但 **cold 73.6ms（另一次59.6ms）>50ms**。有用户游戏并发负载时 cold/部分 max 也可能 >50ms。仍不声称无条件/最坏情况保证。
+- 16 local 自然初始密度上限约 272 active；360 active 是合成过密度 stress；`--target-agents 360` 原义是 stored agents。详见 `adventure/ecology/P9_PERF_OPTIMIZATION.md` 与 `P9_VERIFICATION.md` §7。
+- 并行 runner 在 `--jobs 12` 下曾出现 2 个 CPU 争用时序 flake（hydrology 时间断言、client view timeout），两个单模块串行均过；如用户正在玩游戏，尽量用 `--jobs 4` 或只跑相关模块；不建议反复全量。
+- P8 离线是 **lazy catch-up**：只在再次进入活跃兴趣或作为迁移候选/宿主被探测时按 `updatedAt` gap 做一次有界粗推进；从未再探测的区域不全局后台推进。粗模型不等于活跃精确模拟；>offline_agent_budget=128 的 agents 确定性截断。
+- P7 鸟 `populations["bird"]` 已改为**存活个体数**（旧 P2 的“对”语义已迁移）；群上限 6，少于 6 可自然波动；P8 迁移只针对 macro 狐，不迁移兔子/鸟。
+- API v4 不兼容旧 v3 进程；更新后需重启游戏 server/client。session/存档仍 JSON；全部游戏 HTTP 请求/响应体为 `application/x-msgpack`、无 JSON fallback。`CHAT_RADIUS=7`（15×15），交互观察仍 5×5。
+- 源码目录用户游戏仍在运行时不要杀；不要在没有明确必要时再次执行全量测试。GHC/Haskell 不引入（用户已问，决定纯 Python）。
 
-## 未完成
+## 关键设计决定（接手不要改错）
 
-- **P7**：鸟的独立种子/昆虫 forage guild、2–6 只小群 boids、飞行/停栖/取食/能量状态。
-- **P8**：非活跃区离线粗推进、宏观狐/迁移、活跃兴趣持久化/存档完善、UI/调试/性能；目前 macro 狐只投影到 `homeLocal`，地面代理未生成区块时只用高程/陆地近似，活跃兴趣不持久化。
-- **P9**：全量测试、存档回放、能量/承载量/性能验收、打包 exe；当前尚未对最终 main 跑完整 `adventure/tests` 全套，也未重建打包版。
+- 纯 Python；`SAVE_FORMAT=5`；`ECOLOGY_VERSION=5`（v1–v4 兼容）；`API_VERSION=4`；策略库 v4。
+- 1 cell=1 m²；local 256×256、macro 1024×1024；目标 local 4–10 兔、1–3 对鸟（P7 后按存活个体数记录）、macro 0–1 狐；资源不足可 0。P6 校准：兔 min_age=8/interval=10；狐 `metabolic_scale=2.5/23`、hunger_fraction=.3、feeding_interval_days=.75；基因变异 .02/.04 未上调。
+- 注意力：所有事件先写持久日志、低等级不能丢；`actor_said` 自身不触发自己；附近 human 默认 L2、其他 AI 默认 L1 只记录；策略 v4 迁移。
+- 聊天：15×15 公开；持久 200、快照 50；Enter 打开/发送，发送后保持，Esc/失焦关闭；默认完全隐藏，关闭时新消息不会自动弹出。
+- 传输：`adventure/wire.py` 与 `adventure-plugin/lib/wire.js` 为零依赖标准 MessagePack 子集；`Content-Type/Accept: application/x-msgpack`；错误也为 binary。
+- 打包：必须同时分发 `dist\YamAdventure.exe` 和 `dist\_internal\`；不要回到 onefile（此环境 bootstrap temp 失败）。
+- 测试：按改动定向跑相关模块；完整验收用并行 runner 仅必要时跑；用户很在意测试耗时。
 
-## 待清理的文档/验收
-
-- `adventure/ecology/README.md` 顶部及阶段表仍滞后；`adventure/ARCHITECTURE.md` 仍有旧描述（如 `_request_json`、插件策略库 v3、旧事件类型列表）。需要同步为当前状态（P0–P6、聊天、地图、注意力、二进制 v4 已完成，P7–P9 未完成）。
-- 主分支当前没有未解决的测试失败报告，但**最终全量测试尚未执行**，也尚未重建打包版（P9）。
-
-## 关键设计决定（接手时不要改错）
-
-- 纯 Python（不使用 C++/Rust 扩展；P9 若性能验收确实不过才重新评估 native）。
-- `1 cell = 1 m²`；local 256×256、macro 1024×1024；典型目标 local 4–10 兔、1–3 对鸟，macro 0–1 狐；资源不足可为 0。
-- `SAVE_FORMAT` 仍为 5；顶层 `ecology` 当前为 version 3（P5 个体字段；P6 无持久化字段；兼容 v1/v2），另有可选 `chat`（200 条持久、view/observe 最近 50 条、`CHAT_RADIUS=7` 即 15×15 audience）。不写顶层 `creatures`；旧 `creatures` 读取忽略；旧 v1/v2 兔/狐 agent 加载时一次性迁移。旧 P2 v1 区域 `food_web=None`，保留原有 forage/population/agents，不重抽。
-- **传输协议 v4**：所有游戏 HTTP 请求/响应体是标准 MessagePack（`application/x-msgpack`，`adventure/wire.py` 与 `adventure-plugin/lib/wire.js` 零依赖子集；不支持的类型必须明确失败），没有 JSON fallback；URL/查询串/Authorization 头和 session 文件仍文本/JSON。API_VERSION=4，旧 v3 客户端/插件不再支持。
-- P2/P6 校准：`RABBIT_TURNOVER_RATE=0.35/day` 仍只是 macro 狐 0–1 的初始容量输入，不是 P5/P6 的真实出生率；P5/P6 真实出生/死亡/选择。P6 默认兔 min_age=8、interval=10；狐 metabolic_scale=2.5/23、hunger_fraction=.3、feeding_interval_days=.75。P6 基因系数 `floor + span*g`，默认 .5/1.0；默认变异率 .02/.04 未上调。默认平台温度值 `1.0/0.70/0.40/0.15/0.05`，边界 smoothstep，半过渡宽 `0.15 × min(相邻带宽)`。
-- 纬度带：五带从赤道向南北对称；四带宽基准 `1024 chunk = 16384 格`，独立 ±2%；赤道=热带中心，随机 `[0, 5×热带带宽)`；`y=0` 无特殊；遥远之地无限。**直接在 terrain-v2 上更新**，未新增 generator ID：已生成区块保留，旧世界新生成区块的温度/水文（温度进入 hydrology source）可能不同，存档格式不变。
-- 注意力（用户明确要求）：**所有事件先写日志，不能因低等级丢弃**；AI 配置 `attentionRules`、等级 0–4（4=special）、低等级声明式脚本；当前默认地形 L1 仍会进日志；去重只影响通知/脚本，重复事件仍保留并标 `duplicateOf`。持久日志在 `adventure-plugin/data/event-log/`，默认 500 条，AI 可设 50–5000；`adventure_events` 查询/单事件 override；`adventure_event_policy` 配置规则/旧按类型规则/retention。策略 v4，旧 v2/v3 自动迁移；直接解析策略 JSON 的外部脚本需接受 v4。`actor_said` 为对话事件；默认 attentionRule 让附近 human 发言 L2 唤醒，其他 AI 发言 legacy L1 记录不唤醒。
-- P3：`EntityManager` 生成/阻挡/采集/再生按 `EntitySpec` 分派；tree/bush 旧 seed label、ID、位置、变体保持；旧已 populated 区块**不补放** rock/stump；新生成区块才放四类实体。rock/stump 是 structure、阻挡、不可采、无再生。
-- 玩家地图：M 键由 `ui.py` 的 MainWindow/MapWindow 管理，161×101 用现有 `/api/world/view`，不新增 HTTP 路由；地图请求不覆盖主视野，每 1.6s 刷新（风险：冷区块生成开销）。AI 地图 glyph：`T` tree、`R` rock、`S` stump、`B/b` 树莓成熟/未成熟、`r/v/f` 兔/鸟/狐，`A/H/C` 角色，`E/?` 未知实体/生物。
-
-## 已知风险 / 未决
-
-- P2 压力场景（16 活跃区、352 合成个体）冷启动和个别 tick 曾超过 50ms；默认 P2 人口场景平均/p95 达标。P8/P9 需验收性能。
-- P4b `RegionHabitat` 的 humidity/flow 仍是陆地比例粗代理，terrain 只近似提供 grass/wetland/ocean；river/stream 等未采样。默认物种能工作，自定义物种生境过滤只是近似。
-- P6 选择证据主要是合成种群的 foraging；小种群漂变主导，没有伪收敛。默认多代会波动，部分 host local 仍会兔耗尽/狐灭绝（P8 迁移前无法跨宿主）；冷首 tick 偶发 >50ms（P9 性能验收）。离散 tick 每步最多一次繁殖/捕食，行为仍用游荡代理（非 boids）。
-- P3 `EntityRegistry` 默认按 terrain-v2 的 terrain 模块校验；自定义 generator 需注入对应 `entity_registry`/`terrain_registry`。`harvest_item` 已数据化，但 inventory 目前只支持 raspberry/flower。
-- 去重窗口是内存态（重启后重置）；重复事件滑动续窗；插件停机期间事件不补录。
-- 聊天只有附近 15×15 公开频道（`CHAT_RADIUS=7`）；说 `say` 现在立即保存；UI 为最多 50 条（服务端持久 200）；对话框默认隐藏，Enter 打开、Esc 关闭，发送后保持打开（继续输入），地图窗口内不能聊天。
-- API v4 不兼容旧 v3 进程：升级代码后需重启游戏服务端；已打开的旧服务端/客户端会因 apiVersion/Content-Type 不匹配失败。无正在运行的游戏会话时只需新开。
-- 旧 P0 文档和部分阶段状态可能滞后，见上。
-
-## 测试命令与最近结果
+## 常用命令
 
 ```powershell
-# 插件（最近一次：120 tests pass，约 4.8s；单次 node --test）
+# 相关定向测试（替换成对应模块）
+python scripts/run_adventure_tests.py adventure.tests.test_ecology_p8
+
+# 全量并行（仅最终验收；游戏并发时降低 jobs）
+python scripts/run_adventure_tests.py --jobs 4
+
+# PowerShell 包装器
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-adventure.ps1 -Modules adventure.tests.test_api,adventure.tests.test_chat
+
+# 插件（约 4s）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-adventure-plugin.ps1
 
-# 生态 P0–P6（98 tests OK，P6 选择测试 6 项）
-python -m unittest adventure.tests.test_ecology_core adventure.tests.test_ecology_foodweb adventure.tests.test_ecology_p2 adventure.tests.test_ecology_p4b adventure.tests.test_ecology_p5 adventure.tests.test_ecology_p6
+# 性能
+python scripts/benchmark_ecology_tick.py --active-mode densest
+python scripts/benchmark_ecology_tick.py --active-mode densest --stress-active-agents 360
 
-# 二进制 wire + API（12 + 12 tests OK；共享模板后 test_api 约 26.5s）
-python -m unittest adventure.tests.test_wire adventure.tests.test_api
-
-# 聊天（10 tests OK；半径 7 边界已更新）
-python -m unittest adventure.tests.test_chat
-
-# 客户端/会话/UI 子集（binary client 任务：41 tests + 94 tests OK，共 135）
-$env:QT_QPA_PLATFORM = 'offscreen'
-python -m unittest adventure.tests.test_client adventure.tests.test_remote_session adventure.tests.test_inventory_session adventure.tests.test_ui adventure.tests.test_entities_creatures adventure.tests.test_entities_ui adventure.tests.test_inventory_ui -q
-
-# 地形/纬度（latitude 分支运行时 113 tests OK）
-python -m unittest discover -s adventure/terrain/tests -t .
-
-# UI（离屏；P3 UI 分支报告通过）
-$env:QT_QPA_PLATFORM = 'offscreen'
-python -m unittest adventure.tests.test_ui adventure.tests.test_entities_ui adventure.tests.test_inventory_ui -q
-
-# 完整主套件（耗时长，P9 需要；最近未在最终 main 上完整重跑）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-adventure.ps1
+# 打包与冻结 server 冒烟
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-adventure-exe.ps1
+python scripts/smoke-adventure-exe.py
 ```
 
 ## 工作区 / 分支
 
-- `E:\projects\ds_work\yam`：main（clean，8eab6ab + 本状态文档提交）。
-- `yam-wt-entities`：`feature/ecology-p6`（已合入）；`_scratch/wt-ecology`：`feature/binary-wire`（已合入）；`yam-wt-inventory`：`feature/binary-wire-plugin`（已合入）/`feature/binary-wire-smoke`（smoke only）；`yam-wt-ui-map`：`feature/binary-client-ui`（已合入）。
-- 游戏服务端/插件已重载为 binary v4；当前没有运行中的游戏 session（`saves/session.json` 不存在）。
-
-## 接手后的最短路径
-
-1. 下一步做 P7：鸟群（独立种子/昆虫 forage guild、2–6 只小群 boids、飞行/停栖/取食/能量）。
-2. 同步过时文档状态（`adventure/ecology/README.md`、`adventure/ARCHITECTURE.md` 等）。
-3. 之后 P8/P9：离线/宏观狐迁移/性能验收、最终全量测试与打包。
+- `E:\projects\ds_work\yam`：main（clean；P0–P9 全部合入，本状态文档提交后继续同步）。
+- 已合入分支：`yam-wt-entities` 的 `feature/ecology-p5/p6/p7/p8/perf`；`_scratch/wt-ecology` 的 `feature/chat-backend`、`binary-wire`、`test-runner`、`ecology-p9`、`packaging-fix`；`yam-wt-ui-map` 的 `feature/chat-enter-dialog`、`binary-client-ui`、`ecology-debug-ui`；`yam-wt-inventory` 的 `dialogue-attention`、`binary-wire-plugin`。
+- 详细验收证据：`adventure/ecology/P9_VERIFICATION.md`、`P9_PERF_OPTIMIZATION.md`、`adventure/ecology/README.md`。
