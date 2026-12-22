@@ -117,17 +117,20 @@ class ForageField:
         }
 
     @classmethod
-    def from_payload(
-        cls, key: str, payload: Any, *, default_regeneration_rate: float = 0.0
-    ) -> "ForageField":
+    def from_payload(cls, key: str, payload: Any) -> "ForageField":
         if not isinstance(payload, dict):
             raise ValueError(f"forage field {key!r} payload must be an object")
-        regeneration_rate = payload.get("regenerationRate", default_regeneration_rate)
+        required = {"gMax", "biomass", "regenerationRate"}
+        missing = sorted(required - set(payload))
+        if missing:
+            raise ValueError(
+                f"forage field {key!r} missing fields: {', '.join(missing)}"
+            )
         return cls(
             key=key,
-            g_max=payload.get("gMax"),
-            biomass=payload.get("biomass"),
-            regeneration_rate=regeneration_rate,
+            g_max=payload["gMax"],
+            biomass=payload["biomass"],
+            regeneration_rate=payload["regenerationRate"],
         )
 
 

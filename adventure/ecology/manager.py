@@ -76,9 +76,8 @@ from .lifecycle import (
 from .resources import RegionLandEstimator
 from .traits import FlockTraits, ForageTraits, LifeHistoryTraits, PopulationTraits
 
-#: P8 adds updatedAt/interest/migration cooldown; older v1-v4 saves migrate.
+#: Current persisted ecology version.
 ECOLOGY_VERSION = 5
-SUPPORTED_ECOLOGY_VERSIONS = (1, 2, 3, 4, 5)
 #: Maximum placement attempts before falling back to the region land anchor.
 MAX_AGENT_PLACEMENT_ATTEMPTS = 8
 
@@ -174,17 +173,12 @@ class RegionState:
     last_update_at: float
     #: Macro regions only: species key -> local region hosting its projected agents.
     home_local: dict[str, RegionKey] = field(default_factory=dict)
-    #: P4b: the persisted regional food web (None only for legacy P2 regions).
+    #: The persisted regional food web.
     food_web: FoodWeb | None = None
     #: Runtime-only habitat estimate used to sample the web (never re-sampled).
     habitat: RegionHabitat | None = None
     #: P8 macro species -> wall-clock before the next migration attempt.
     migration_cooldown: dict[str, float] = field(default_factory=dict)
-    #: Runtime-only: True once a real tick/catch-up or a v5 payload supplies
-    #: the updatedAt clock.  New view-created regions stay unsaved-timestamp
-    #: until their first tick, preserving pre-P8 seed determinism of reads.
-    has_offline_timestamp: bool = False
-
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "x": self.key.x,
@@ -197,23 +191,20 @@ class RegionState:
                 key: int(self.populations[key])
                 for key in sorted(self.populations)
             },
-        }
-        if self.has_offline_timestamp:
-            payload["updatedAt"] = self.last_update_at
-        if self.migration_cooldown:
-            payload["migrationCooldown"] = {
+            "updatedAt": float(self.last_update_at),
+            "migrationCooldown": {
                 key: float(self.migration_cooldown[key])
                 for key in sorted(self.migration_cooldown)
-            }
+            },
+            "homeLocal": {
+                key: chunk_key(value.x, value.y)
+                for key, value in sorted(self.home_local.items())
+            },
+        }
         if self.food_web is not None:
             payload["foodWeb"] = self.food_web.to_payload()
         if self.agents is not None:
             payload["agents"] = self.agents.to_list()
-        if self.home_local:
-            payload["homeLocal"] = {
-                key: chunk_key(value.x, value.y)
-                for key, value in sorted(self.home_local.items())
-            }
         return payload
 
 
@@ -455,8 +446,7 @@ class EcologyManager:
         pending = sum(
             1
             for key in inactive
-            if self._local_states[key].has_offline_timestamp
-            and current > self._local_states[key].last_update_at
+            if current > self._local_states[key].last_update_at
         )
         cooldowns = sum(
             1
@@ -1836,7 +1826,6 @@ class EcologyManager:
             if field_value.regrow(days) != 0.0:
                 changed = True
         state.last_update_at = current
-        state.has_offline_timestamp = True
         if state.agents is None:
             self._offline_catchups += 1
             return changed
@@ -2284,15 +2273,8 @@ class EcologyManager:
         state_changed = False
         for key in keys:
             existed = key in self._local_states
-            state = self._ensure_local_state(key, current)
+            self._ensure_local_state(key, current)
             if not existed:
-                state_changed = True
-            elif key not in before and not state.has_offline_timestamp:
-                # Compatibility for pre-P8 payloads: they had no persisted
-                # updatedAt clock, so start their active clock at registration
-                # (the old freeze/reset behavior).  P8/v5 timestamps keep their
-                # saved clock and get lazy coarse catch-up on the next tick.
-                state.last_update_at = current
                 state_changed = True
             if key not in before:
                 self._last_active_keys.discard(key)
@@ -2412,7 +2394,6 @@ class EcologyManager:
                 creatures_born += born
                 creatures_died += died
                 predation_kills += kills
-                state.has_offline_timestamp = True
                 self._seen_active.add(key)
         self._last_active_keys = active_set
         offline_after = (
@@ -2519,16 +2500,16 @@ class EcologyManager:
         if not isinstance(state, Mapping):
             raise ValueError("ecology state must be an object")
         version = state.get("version")
-        if (
-            isinstance(version, bool)
-            or version not in SUPPORTED_ECOLOGY_VERSIONS
-        ):
+        if isinstance(version, bool) or version != ECOLOGY_VERSION:
             raise ValueError(
-                f"unsupported ecology version {version!r}; supported are "
-                f"{SUPPORTED_ECOLOGY_VERSIONS}"
+                f"unsupported ecology version {version!r}; "
+                f"supported is {ECOLOGY_VERSION}"
             )
-        raw_local = state.get("local", [])
-        raw_macro = state.get("macro", [])
+        for key in ("local", "macro", "interest"):
+            if key not in state:
+                raise ValueError(f"ecology state is missing {key}")
+        raw_local = state["local"]
+        raw_macro = state["macro"]
         if not isinstance(raw_local, list) or not isinstance(raw_macro, list):
             raise ValueError("ecology local/macro must be lists")
         for entry in raw_local:
@@ -2543,31 +2524,19 @@ class EcologyManager:
             self._macro_states[region_state.key] = region_state
         for local_state in self._local_states.values():
             self._sync_life_populations(local_state, local_state.key)
-        # Old v1-v4 payloads have no updatedAt clock or interest records.  They
-        # start with a current timestamp/empty interest (the old frozen-clock
-        # reset semantics) instead of retroactively integrating an unknown gap.
         now = self.now()
-        for region_state in list(self._local_states.values()) + list(
-            self._macro_states.values()
-        ):
-            if not region_state.has_offline_timestamp:
-                region_state.last_update_at = now
-        raw_interest = state.get("interest")
-        if raw_interest is not None:
-            self._interest.restore_payload(raw_interest, now=now)
+        self._interest.restore_payload(state["interest"], now=now)
         self._last_active_keys = set(self._interest.active_keys(now))
-        self._seen_active = {
-            key
-            for key, local_state in self._local_states.items()
-            if local_state.has_offline_timestamp
-        }
+        self._seen_active = set(self._local_states)
 
     def _load_life_agent(
         self, item: Any, region: RegionKey, updated_at: float
     ) -> Creature:
-        """Read a P5 agent or migrate an old P2 agent without resampling."""
+        """Read one current-schema life agent, rejecting missing fields."""
+        if not isinstance(item, Mapping):
+            raise ValueError("ecology agent must be an object")
         creature = Creature.from_dict(item)
-        raw_species = item.get("species") if isinstance(item, Mapping) else None
+        raw_species = item.get("species")
         if isinstance(raw_species, str) and raw_species:
             species_key = raw_species
         else:
@@ -2590,80 +2559,60 @@ class EcologyManager:
                 return creature
             return replace(creature, species_key=species_key)
         spec = self._species_specs[species_key]
-        has_full_life = (
-            isinstance(item, Mapping)
-            and all(key in item for key in ("species", "energy", "age", "genes"))
-            and raw_species == species_key
-            and creature.energy is not None
+        required = (
+            "species",
+            "energy",
+            "age",
+            "genes",
+            "nextReproduceAt",
+            "nextFeedAt",
+            "lastUpdateAt",
         )
-        if has_full_life:
-            try:
-                genes = validate_gene_values(spec, creature.genes)
-            except (TypeError, ValueError) as error:
+        missing = [key for key in required if key not in item]
+        if missing:
+            raise ValueError(
+                f"ecology life agent {creature.creature_id!r} missing fields: "
+                f"{', '.join(missing)}"
+            )
+        if raw_species != species_key or creature.energy is None:
+            raise ValueError(
+                f"invalid life agent {creature.creature_id!r} species/energy"
+            )
+        try:
+            genes = validate_gene_values(spec, creature.genes)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"invalid life genes for {creature.creature_id!r}: {error}"
+            ) from error
+        creature = replace(creature, genes=genes)
+        if species_key in self._flock:
+            flock_required = (
+                "flockId",
+                "homeX",
+                "homeY",
+                "perchX",
+                "perchY",
+                "state",
+                "stateUntil",
+            )
+            missing_flock = [key for key in flock_required if key not in item]
+            if missing_flock:
                 raise ValueError(
-                    f"invalid life genes for {creature.creature_id!r}: {error}"
-                ) from error
-            creature = replace(creature, genes=genes)
-        else:
-            fields = self._initial_life_fields(
-                species_key, creature.creature_id, updated_at
-            )
-            creature = replace(
-                creature,
-                species_key=species_key,
-                energy=fields["energy"],
-                age=fields["age"],
-                genes=fields["genes"],
-                next_reproduce_at=0.0,
-                next_feed_at=0.0,
-                last_update_at=updated_at,
-            )
-        return self._complete_flock_fields(
-            creature, species_key, region, updated_at
-        )
-
-    def _complete_flock_fields(
-        self,
-        creature: Creature,
-        species_key: str,
-        region: RegionKey,
-        now: float,
-    ) -> Creature:
-        if species_key not in self._flock:
-            return creature
-        if (
-            creature.flock_id is not None
-            and creature.home_x is not None
-            and creature.perch_x is not None
-            and creature.behavior_state is not None
-        ):
-            return creature
-        home = (
-            (creature.home_x, creature.home_y)
-            if creature.home_x is not None and creature.home_y is not None
-            else (creature.x, creature.y)
-        )
-        fields = self._initial_flock_fields(
-            species_key,
-            region,
-            creature.creature_id,
-            creature.perch_x if creature.perch_x is not None else creature.x,
-            creature.perch_y if creature.perch_y is not None else creature.y,
-            home,
-            now,
-        )
-        if creature.flock_id is not None:
-            fields["flock_id"] = creature.flock_id
-        if creature.home_x is not None and creature.home_y is not None:
-            fields["home_x"], fields["home_y"] = creature.home_x, creature.home_y
-        if creature.perch_x is not None and creature.perch_y is not None:
-            fields["perch_x"], fields["perch_y"] = (
-                creature.perch_x, creature.perch_y,
-            )
-        if creature.behavior_state is not None:
-            fields["behavior_state"] = creature.behavior_state
-            fields["state_until"] = creature.state_until
-        return replace(creature, **fields)
+                    f"ecology flock agent {creature.creature_id!r} missing fields: "
+                    f"{', '.join(missing_flock)}"
+                )
+            if (
+                creature.flock_id is None
+                or creature.home_x is None
+                or creature.home_y is None
+                or creature.perch_x is None
+                or creature.perch_y is None
+                or creature.behavior_state is None
+            ):
+                raise ValueError(
+                    f"ecology flock agent {creature.creature_id!r} has null fields"
+                )
+        return creature
 
     def _load_region_state(self, entry: Any, scale: str) -> RegionState:
         if not isinstance(entry, Mapping):
@@ -2675,22 +2624,32 @@ class EcologyManager:
         if isinstance(y, bool) or not isinstance(y, int):
             raise ValueError("ecology region y must be an integer")
         key = RegionKey(scale, x, y)
-        raw_forage = entry.get("forage", {})
+        required = {
+            "x",
+            "y",
+            "forage",
+            "populations",
+            "foodWeb",
+            "updatedAt",
+            "migrationCooldown",
+            "homeLocal",
+        }
+        if scale == SCALE_LOCAL:
+            required.add("agents")
+        missing = sorted(required - set(entry))
+        if missing:
+            raise ValueError(
+                f"ecology region {key!r} missing fields: {', '.join(missing)}"
+            )
+        raw_forage = entry["forage"]
         if not isinstance(raw_forage, Mapping):
             raise ValueError(f"ecology region {key!r} forage must be an object")
         forage: dict[str, ForageField] = {}
         for forage_key, payload in raw_forage.items():
             if not isinstance(forage_key, str) or not forage_key:
                 raise ValueError("ecology forage keys must be non-empty strings")
-            default_rate = (
-                self._producers.get(forage_key).regeneration_rate
-                if forage_key in self._producers
-                else 0.0
-            )
-            forage[forage_key] = ForageField.from_payload(
-                forage_key, payload, default_regeneration_rate=default_rate
-            )
-        raw_populations = entry.get("populations", {})
+            forage[forage_key] = ForageField.from_payload(forage_key, payload)
+        raw_populations = entry["populations"]
         if not isinstance(raw_populations, Mapping):
             raise ValueError(f"ecology region {key!r} populations must be an object")
         populations: dict[str, int] = {}
@@ -2702,21 +2661,18 @@ class EcologyManager:
                     f"ecology population {species_key!r} must be a non-negative integer"
                 )
             populations[species_key] = value
-        raw_food_web = entry.get("foodWeb")
-        food_web: FoodWeb | None = None
-        if raw_food_web is not None:
-            try:
-                food_web = FoodWeb.from_payload(raw_food_web)
-            except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"invalid ecology foodWeb for {key!r}: {error}"
-                ) from error
-        raw_updated = entry.get("updatedAt", 0.0)
+        raw_food_web = entry["foodWeb"]
+        if raw_food_web is None:
+            raise ValueError(f"ecology region {key!r} foodWeb must be an object")
+        try:
+            food_web = FoodWeb.from_payload(raw_food_web)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"invalid ecology foodWeb for {key!r}: {error}"
+            ) from error
+        raw_updated = entry["updatedAt"]
         updated_at = _finite_number(raw_updated, "ecology updatedAt")
-        # A zero timestamp is the pre-P8/handcrafted "unknown clock" value;
-        # treat it like a missing timestamp, never as a multi-year offline gap.
-        has_updated_at = "updatedAt" in entry and updated_at > 0.0
-        raw_cooldown = entry.get("migrationCooldown", {})
+        raw_cooldown = entry["migrationCooldown"]
         if not isinstance(raw_cooldown, Mapping):
             raise ValueError("ecology migrationCooldown must be an object")
         migration_cooldown: dict[str, float] = {}
@@ -2737,7 +2693,7 @@ class EcologyManager:
             migration_cooldown[species_key] = float(value)
         agents: CreatureAgentPool | None = None
         if scale == SCALE_LOCAL:
-            raw_agents = entry.get("agents", [])
+            raw_agents = entry["agents"]
             if not isinstance(raw_agents, list):
                 raise ValueError(f"ecology region {key!r} agents must be a list")
             creatures = [
@@ -2748,7 +2704,7 @@ class EcologyManager:
                 self._seed_tree, self._movement, creatures
             )
         home_local: dict[str, RegionKey] = {}
-        raw_home = entry.get("homeLocal", {})
+        raw_home = entry["homeLocal"]
         if not isinstance(raw_home, Mapping):
             raise ValueError(f"ecology region {key!r} homeLocal must be an object")
         for species_key, value in raw_home.items():
@@ -2770,7 +2726,6 @@ class EcologyManager:
             home_local=home_local,
             food_web=food_web,
             migration_cooldown=migration_cooldown,
-            has_offline_timestamp=has_updated_at,
         )
 
 
@@ -2785,7 +2740,6 @@ def _species_salt(species_key: str) -> int:
 
 __all__ = [
     "ECOLOGY_VERSION",
-    "SUPPORTED_ECOLOGY_VERSIONS",
     "EcologyConfig",
     "EcologyManager",
     "EcologyTickOutcome",

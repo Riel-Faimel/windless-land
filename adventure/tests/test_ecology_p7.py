@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from adventure.tests._save import read_save_payload
 from adventure.actors import Actor
 from adventure.ecology import (
     DEFAULT_BEHAVIOR_MODULES,
@@ -129,7 +129,7 @@ class _P7TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
     def _world(
         self,
@@ -469,7 +469,7 @@ class P7PersistenceMigrationTests(_P7TestCase):
         world.register_interest_rect(0, 0, 0, 0, now=BASE)
         world.tick(BASE + 1.0)
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["ecology"]["version"], 5)
         payload_bird = payload["ecology"]["local"][0]["agents"][0]
         for field in (
@@ -489,63 +489,6 @@ class P7PersistenceMigrationTests(_P7TestCase):
         self.assertEqual(before.to_dict(), after.to_dict())
         self.assertEqual(loaded.ecology.to_payload(), world.ecology.to_payload())
 
-    def test_v1_v2_v3_legacy_bird_agents_migrate_deterministically(self) -> None:
-        for version in (1, 2, 3):
-            with self.subTest(version=version):
-                local = _local_state(
-                    agents=[
-                        _agent(
-                            "bird", "bird", f"bird:0:0:0:{index}",
-                            10 + index, 10,
-                            energy=None,
-                        )
-                        for index in range(2)
-                    ],
-                    forage={"seeds_insects": _forge(500.0, 1000.0)},
-                    populations={"bird": 1},
-                    food_web=(
-                        _web(("seeds_insects", "bird"), (("seeds_insects", "bird"),))
-                        if version == 3
-                        else None
-                    ),
-                )
-                # Legacy P5 bird payloads do not carry a species/energy field.
-                for item in local["agents"]:
-                    for key in ("species", "age", "genes"):
-                        item.pop(key, None)
-                path = Path(self.temp.name) / f"legacy-{version}.json"
-                world = self._world(
-                    _payload([local], version=version), path=path
-                )
-                state = self._state(world)
-                birds = self._birds(world)
-                self.assertEqual(len(birds), 2)
-                self.assertEqual(state.populations["bird"], 2)
-                self.assertEqual(
-                    (state.food_web is None), version in (1, 2)
-                )
-                self.assertEqual(
-                    state.forage["seeds_insects"].biomass, 500.0
-                )
-                for bird in birds:
-                    self.assertEqual(bird.species_key, "bird")
-                    self.assertIsNotNone(bird.energy)
-                    self.assertIsNotNone(bird.behavior_state)
-                    self.assertEqual(set(bird.genes), {"activity", "foraging"})
-                    self.assertIsNotNone(bird.home_x)
-                    self.assertIsNotNone(bird.perch_x)
-                # A second identical load is byte-for-byte deterministic.
-                world2 = self._world(
-                    _payload([local], version=version),
-                    path=Path(self.temp.name) / f"legacy-{version}-b.json",
-                )
-                self.assertEqual(
-                    [b.to_dict() for b in self._birds(world)],
-                    [b.to_dict() for b in self._birds(world2)],
-                )
-                world.save()
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["ecology"]["version"], 5)
 
 
 class P7DefaultDynamicsTests(_P7TestCase):
@@ -636,7 +579,7 @@ class P7DefaultDynamicsTests(_P7TestCase):
             next_move_at=BASE,
         )
         local = _bird_local([bird], seeds=1000.0)
-        world = self._world(_payload([local]))
+        world = self._world(_payload([local], active=False))
         before = self._state(world).agents.get("bird:0:0:0:0").to_dict()
         world.tick(BASE + DAY)
         self.assertEqual(
@@ -644,9 +587,11 @@ class P7DefaultDynamicsTests(_P7TestCase):
         )
         world.register_interest_rect(0, 0, 0, 0, now=BASE)
         world.tick(BASE + DAY)
+        recovered = self._state(world).agents.get("bird:0:0:0:0")
+        world.tick(BASE + 2.0 * DAY)
         after = self._state(world).agents.get("bird:0:0:0:0")
-        self.assertNotEqual(after.to_dict(), before)
-        self.assertLess(after.energy, 40.0)
+        self.assertNotEqual(after.to_dict(), recovered.to_dict())
+        self.assertLess(after.energy, recovered.energy)
 
 
 if __name__ == "__main__":

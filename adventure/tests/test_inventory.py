@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.api import GameApiServer
 from adventure.errors import SaveError, WorldError
 from adventure.inventory import (
@@ -205,26 +206,23 @@ class InventoryModelTests(unittest.TestCase):
         self.assertEqual(payload["actor-1"]["hotbar"][1], {"item": RASPBERRY_ITEM_ID, "count": 2})
         self.assertEqual(payload["actor-2"], empty_inventory())
 
-        loaded = InventoryStore.from_payload(payload, ["actor-1", "actor-2", "actor-3"])
-        self.assertEqual(loaded.snapshot("actor-1"), payload["actor-1"])
-        self.assertEqual(loaded.snapshot("actor-3"), empty_inventory())
-
-        legacy = InventoryStore.from_payload(None, ["actor-1"])
-        self.assertEqual(legacy.snapshot("actor-1"), empty_inventory())
+        with self.assertRaises(ValueError):
+            InventoryStore.from_payload(payload, ["actor-1", "actor-2", "actor-3"])
+        with self.assertRaises(ValueError):
+            InventoryStore.from_payload(None, ["actor-1"])
         with self.assertRaises(ValueError):
             InventoryStore.from_payload([], ["actor-1"])
         with self.assertRaises(ValueError):
             InventoryStore.from_payload({"actor-1": {"hotbar": []}}, ["actor-1"])
-        # Unknown actor entries in a save are ignored.
-        ignored = InventoryStore.from_payload({"ghost": "bad"}, ["actor-1"])
-        self.assertEqual(ignored.snapshot("actor-1"), empty_inventory())
+        with self.assertRaises(ValueError):
+            InventoryStore.from_payload({"ghost": "bad"}, ["actor-1"])
 
 
 class InventoryWorldTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.world = World.create("performance", self.save_path)
         self.actor = self.world.actors[0]
         self.actor_id = self.actor.actor_id
@@ -270,7 +268,7 @@ class InventoryWorldTests(unittest.TestCase):
         area_col = x - observation["area"]["x0"]
         self.assertEqual(observation["area"]["tiles"][area_row][area_col], picked_code())
 
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertEqual(
             payload["inventories"][self.actor_id]["hotbar"][0],
@@ -455,7 +453,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual(self.world.tick_flower_regrowth(regrows_at + 1000), [])
         self.assertEqual(self.world.revision, revision_after)
 
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["flower_regrowth"], {})
         self.assertEqual(payload["chunks"]["0,0"]["tiles"][y % 16][x % 16], flower_code())
         # The harvested item stays in the inventory after regrowth.
@@ -602,7 +600,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.world.add_inventory_item(ai.actor_id, RASPBERRY_ITEM_ID, 2)
         self.world.save()
 
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         for field in (
             "worldId", "worldName", "generator", "seed", "chunkSize",
@@ -632,23 +630,13 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertIsNone(missing["self"])
         self.assertIsNone(missing["inventory"])
 
-        # An old format-5 save without the new optional keys still loads and gets
-        # empty inventories for all existing actors.
+        # Required keys are no longer optional.
         legacy = json.loads(json.dumps(payload))
         legacy.pop("inventories")
         legacy.pop("flower_regrowth")
-        self.save_path.write_text(json.dumps(legacy), encoding="utf-8")
-        old = World.load(self.save_path)
-        self.assertEqual(old.actor_count, 2)
-        self.assertEqual(old.inventory_snapshot(self.actor_id), empty_inventory())
-        self.assertEqual(old.inventory_snapshot(ai.actor_id), empty_inventory())
-        self.assertEqual(old.flower_regrowth_pending(), {})
-        self.assertEqual(set(old.chunks), set(self.world.chunks))
-        old.save()
-        rewritten = json.loads(self.save_path.read_text(encoding="utf-8"))
-        self.assertEqual(rewritten["format"], SAVE_FORMAT)
-        self.assertEqual(set(rewritten["inventories"]), {self.actor_id, ai.actor_id})
-        self.assertEqual(rewritten["flower_regrowth"], {})
+        write_save_payload(self.save_path, legacy)
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
 
         # Malformed optional keys are rejected instead of silently dropping data.
         bad_cases = []
@@ -672,7 +660,7 @@ class InventoryWorldTests(unittest.TestCase):
         bad_cases.append(bad_regrowth_time)
         for bad in bad_cases:
             with self.subTest(bad=bad.get("flower_regrowth", "inventories")):
-                self.save_path.write_text(json.dumps(bad), encoding="utf-8")
+                write_save_payload(self.save_path, bad)
                 with self.assertRaises(SaveError):
                     World.load(self.save_path)
 
@@ -681,7 +669,7 @@ class InventoryApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.session_file = Path(self.temp.name) / "session.json"
         self.world = World.create("performance", self.save_path)
         self.actor = self.world.actors[0]

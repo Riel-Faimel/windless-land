@@ -114,11 +114,9 @@ class ChatMessage:
         missing = [key for key in required if key not in payload]
         if missing:
             raise ValueError(f"chat message is missing fields: {', '.join(missing)}")
-        audience = payload.get("audience")
         if "audience" not in payload:
-            # New saves always carry audience.  A hand-written/legacy record
-            # without it is kept private to the speaker rather than broadcast.
-            audience = (payload["actorId"],)
+            raise ValueError("chat message is missing fields: audience")
+        audience = payload["audience"]
         return cls(
             id=payload["id"],
             at=payload["at"],

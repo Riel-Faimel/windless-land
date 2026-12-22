@@ -92,7 +92,7 @@ def run(
         raise ValueError("invalid benchmark shape")
 
     with tempfile.TemporaryDirectory() as temp:
-        save_path = Path(temp) / "benchmark-world.json"
+        save_path = Path(temp) / "benchmark-world.msgpack"
         ttl = max(60.0, ticks * dt + 60.0)
         world = World(
             seed=seed,

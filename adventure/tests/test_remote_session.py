@@ -137,7 +137,7 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         session_path = write_session_file(
             Path(self.temp.name) / "session.json",
-            save_path=str(Path(self.temp.name) / "world.json"),
+            save_path=str(Path(self.temp.name) / "world.msgpack"),
             world_id="world-1",
             world_name="测试世界",
             seed="session-test",

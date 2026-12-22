@@ -167,7 +167,7 @@ class RemoteWorldTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.session_file = Path(self.temp.name) / "session.json"
         self.world = World.create("performance", self.save_path, name="客户端测试世界")
         self.ai = self.world.add_actor("ai", "RemoteAI").actor
@@ -493,21 +493,21 @@ class RemoteWorldTests(unittest.TestCase):
     def test_child_commands_switch_to_modes_when_running_as_a_frozen_exe(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             session = LocalGameSession(
-                Path(temp) / "world.json",
+                Path(temp) / "world.msgpack",
                 session_file=Path(temp) / "session.json",
                 root=Path(temp),
                 log_dir=Path(temp) / "logs",
                 python="python-sentinel",
             )
-            source_server = session._mode_command("server", "--save", "world.json")
+            source_server = session._mode_command("server", "--save", "world.msgpack")
             self.assertEqual(
                 source_server,
-                ["python-sentinel", "-m", "adventure.server", "--save", "world.json"],
+                ["python-sentinel", "-m", "adventure.server", "--save", "world.msgpack"],
             )
             with mock.patch.object(sys, "frozen", True, create=True):
-                frozen_server = session._mode_command("server", "--save", "world.json")
+                frozen_server = session._mode_command("server", "--save", "world.msgpack")
                 frozen_client = session._mode_command("client", "--session", "session.json")
-            self.assertEqual(frozen_server, [sys.executable, "server", "--save", "world.json"])
+            self.assertEqual(frozen_server, [sys.executable, "server", "--save", "world.msgpack"])
             self.assertEqual(frozen_client, [sys.executable, "client", "--session", "session.json"])
 
     @unittest.skipUnless(os.name == "nt", "taskkill is Windows-specific")

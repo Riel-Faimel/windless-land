@@ -546,21 +546,34 @@ class Entity:
     ) -> "Entity":
         if not isinstance(payload, dict):
             raise ValueError("entity payload must be an object")
-        kind = payload.get("kind")
+        required = {"id", "kind", "x", "y", "variant"}
+        missing = sorted(required - set(payload))
+        if missing:
+            raise ValueError(f"entity payload is missing fields: {', '.join(missing)}")
+        kind = payload["kind"]
         resolved_registry = (
             DEFAULT_ENTITY_REGISTRY if registry is None else registry
         )
         if not isinstance(resolved_registry, EntityRegistry):
             raise TypeError("entity registry must be an EntityRegistry or None")
         spec = resolved_registry.get_spec(kind)
-        entity_id = payload.get("id")
-        x = payload.get("x")
-        y = payload.get("y")
-        variant = payload.get("variant", 0)
-        mature = payload.get("mature", True)
+        entity_id = payload["id"]
+        x = payload["x"]
+        y = payload["y"]
+        variant = payload["variant"]
+        if spec.harvestable or spec.regrows:
+            for key in ("mature", "regrowAt"):
+                if key not in payload:
+                    raise ValueError(
+                        f"entity payload is missing fields: {key}"
+                    )
+            mature = payload["mature"]
+            regrow_at = payload["regrowAt"]
+        else:
+            mature = True
+            regrow_at = None
         if not isinstance(mature, bool):
             raise ValueError("entity.mature must be a boolean")
-        regrow_at = payload.get("regrowAt")
         return cls(
             entity_id=entity_id,
             entity_kind=kind,
@@ -790,7 +803,10 @@ class EntityManager:
     def _load(self, state: Mapping[str, Any]) -> None:
         if not isinstance(state, Mapping):
             raise ValueError("entities state must be an object")
-        raw_chunks = state.get("populatedChunks", [])
+        for key in ("populatedChunks", "list"):
+            if key not in state:
+                raise ValueError(f"entities state is missing {key}")
+        raw_chunks = state["populatedChunks"]
         if not isinstance(raw_chunks, list):
             raise ValueError("entities.populatedChunks must be a list")
         populated: set[tuple[int, int]] = set()
@@ -802,7 +818,7 @@ class EntityManager:
                     f"invalid entities populated chunk {key!r}"
                 ) from error
             populated.add((cx, cy))
-        raw_items = state.get("list", [])
+        raw_items = state["list"]
         if not isinstance(raw_items, list):
             raise ValueError("entities.list must be a list")
         seen_cells: set[tuple[int, int]] = set()

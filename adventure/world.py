@@ -8,7 +8,6 @@ are addressed by stable IDs; there is no special human or AI code path.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import threading
@@ -26,6 +25,12 @@ from .actors import (
     ActorManager,
     SpawnOutcome,
     normalize_actor_kind,
+)
+from .accounts import (
+    Account,
+    AccountError,
+    AccountStore,
+    validate_password,
 )
 from . import chat as chat_module
 from .chat import ChatLog, ChatMessage
@@ -58,8 +63,11 @@ from .terrain import (
     parse_chunk_key,
 )
 from .terrain.root.derive import SeedTree
+from .wire import WireDecodeError, WireEncodeError, pack_wire, unpack_wire
 
-SAVE_FORMAT = 5
+SAVE_FORMAT = 6
+WORLD_SAVE_FILENAME = "world.msgpack"
+ACCOUNT_GRACE_SECONDS = 30.0
 CHAT_RADIUS = chat_module.CHAT_RADIUS
 CHAT_HISTORY_LIMIT = chat_module.CHAT_HISTORY_LIMIT
 CHAT_SNAPSHOT_LIMIT = chat_module.CHAT_SNAPSHOT_LIMIT
@@ -182,7 +190,6 @@ class World:
         flower_regrowth_seconds: float | None = None,
         entities: Mapping[str, Any] | None = None,
         entity_registry: EntityRegistry | None = None,
-        creatures: Mapping[str, Any] | None = None,
         ecology: Mapping[str, Any] | None = None,
         ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
         ecology_clock: Callable[[], float] | None = None,
@@ -190,6 +197,9 @@ class World:
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
+        accounts: AccountStore | Mapping[str, Any] | None = None,
+        account_grace_seconds: float = ACCOUNT_GRACE_SECONDS,
+        account_clock: Callable[[], float] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._revision_condition = threading.Condition(self._lock)
@@ -222,12 +232,36 @@ class World:
             regrow_seconds=raspberry_regrow_seconds,
             registry=entity_registry,
         )
-        # ``creatures`` is the legacy top-level save key.  P2 ignores it on
-        # purpose; old animal counts are replaced by regional ecology state.
-        del creatures
         self._actor_manager = ActorManager(
             default_actors, terrain=_WorldTerrainProbe(self)
         )
+        if accounts is None:
+            resolved_accounts = AccountStore()
+        elif isinstance(accounts, AccountStore):
+            resolved_accounts = accounts
+        elif isinstance(accounts, Mapping):
+            resolved_accounts = AccountStore.from_payload(accounts)
+        else:
+            raise TypeError("accounts must be an AccountStore, mapping or None")
+        self._accounts = resolved_accounts
+        if (
+            isinstance(account_grace_seconds, bool)
+            or not isinstance(account_grace_seconds, (int, float))
+            or not math.isfinite(float(account_grace_seconds))
+            or float(account_grace_seconds) <= 0.0
+        ):
+            raise ValueError("account_grace_seconds must be a positive finite number")
+        self.account_grace_seconds = float(account_grace_seconds)
+        if account_clock is not None and not callable(account_clock):
+            raise TypeError("account clock must be callable")
+        self._account_clock = account_clock or time.monotonic
+        for account in self._accounts:
+            actor = self._actor_manager.get(account.actor_id)
+            if actor is None or actor.actor_kind != account.kind:
+                raise ValueError(
+                    f"account {account.name!r} has no matching actor {account.actor_id!r}"
+                )
+            self._actor_manager.hide(account.actor_id)
         if ecology_config is None:
             resolved_config = EcologyConfig()
         elif isinstance(ecology_config, EcologyConfig):
@@ -261,8 +295,8 @@ class World:
         self.updated_at = updated_at or self.created_at
         self.last_saved_at: float | None = None
         self.last_view_generated = 0
-        # Inventories and flower regrowth are optional top-level save keys, so
-        # old format-5 saves and newly spawned actors both start empty.
+        # Newly spawned actors start with empty inventories; new saves always
+        # write the inventories and flower_regrowth maps.
         self._inventories = (
             inventories if inventories is not None else InventoryStore()
         )
@@ -443,19 +477,42 @@ class World:
     ) -> "World":
         path = Path(save_path)
         try:
-            text = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
         except OSError as error:
             raise SaveError(f"无法读取存档 {path}: {error}") from error
         try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as error:
-            raise SaveError(f"存档不是有效的 JSON（{path}）: {error}") from error
+            payload = unpack_wire(raw)
+        except WireDecodeError as error:
+            raise SaveError(f"存档不是有效的 MessagePack（{path}）: {error}") from error
         if not isinstance(payload, dict):
             raise SaveError("存档顶层必须是一个对象。")
         save_format = payload.get("format")
         if isinstance(save_format, bool) or save_format != SAVE_FORMAT:
             raise SaveError(
                 f"不支持的存档格式 {save_format!r}；当前需要 format {SAVE_FORMAT}。"
+            )
+        required_keys = {
+            "format",
+            "worldId",
+            "worldName",
+            "generator",
+            "seed",
+            "chunkSize",
+            "actors",
+            "chat",
+            "entities",
+            "ecology",
+            "chunks",
+            "inventories",
+            "flower_regrowth",
+            "accounts",
+            "createdAt",
+            "updatedAt",
+        }
+        missing_keys = sorted(required_keys - set(payload))
+        if missing_keys:
+            raise SaveError(
+                f"存档缺少必需字段: {', '.join(missing_keys)}"
             )
         raw_generator = payload.get("generator")
         try:
@@ -478,8 +535,12 @@ class World:
             world_id = normalize_world_id(payload.get("worldId"))
         except ValueError as error:
             raise SaveError(f"存档中的 worldId 无效: {error}") from error
-        raw_created_at = payload.get("createdAt")
-        created_at = raw_created_at if isinstance(raw_created_at, str) else None
+        created_at = payload.get("createdAt")
+        if not isinstance(created_at, str) or not created_at:
+            raise SaveError("存档中的 createdAt 必须是非空字符串。")
+        updated_at = payload.get("updatedAt")
+        if not isinstance(updated_at, str) or not updated_at:
+            raise SaveError("存档中的 updatedAt 必须是非空字符串。")
 
         raw_chunks = payload.get("chunks")
         if not isinstance(raw_chunks, dict):
@@ -509,42 +570,39 @@ class World:
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的角色无效: {error}") from error
 
-        # ``inventories`` and ``flower_regrowth`` are optional top-level keys:
-        # format-5 saves written before inventory support simply omit them.
         try:
             inventories = InventoryStore.from_payload(
-                payload.get("inventories"), actor_ids
+                payload["inventories"], actor_ids
             )
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的物品栏无效: {error}") from error
         try:
-            if "chat" in payload:
-                chat = ChatLog.from_payload(payload["chat"])
-            else:
-                chat = ChatLog()
+            chat = ChatLog.from_payload(payload["chat"])
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的聊天记录无效: {error}") from error
-        raw_regrowth = payload.get("flower_regrowth")
+        raw_regrowth = payload["flower_regrowth"]
+        if not isinstance(raw_regrowth, dict):
+            raise SaveError("存档中的 flower_regrowth 必须是一个对象。")
         flower_regrowth: dict[tuple[int, int], float] = {}
-        if raw_regrowth is not None:
-            if not isinstance(raw_regrowth, dict):
-                raise SaveError("存档中的 flower_regrowth 必须是一个对象。")
-            for key, when in raw_regrowth.items():
-                try:
-                    cell = parse_chunk_key(key)
-                except (TypeError, ValueError) as error:
-                    raise SaveError(
-                        f"存档中的花丛再生位置 {key!r} 无效: {error}"
-                    ) from error
-                if (
-                    isinstance(when, bool)
-                    or not isinstance(when, (int, float))
-                    or not math.isfinite(float(when))
-                ):
-                    raise SaveError(f"存档中的花丛再生时间 {key!r} 无效: {when!r}")
-                flower_regrowth[cell] = float(when)
+        for key, when in raw_regrowth.items():
+            try:
+                cell = parse_chunk_key(key)
+            except (TypeError, ValueError) as error:
+                raise SaveError(
+                    f"存档中的花丛再生位置 {key!r} 无效: {error}"
+                ) from error
+            if (
+                isinstance(when, bool)
+                or not isinstance(when, (int, float))
+                or not math.isfinite(float(when))
+            ):
+                raise SaveError(f"存档中的花丛再生时间 {key!r} 无效: {when!r}")
+            flower_regrowth[cell] = float(when)
+        try:
+            accounts = AccountStore.from_payload(payload["accounts"])
+        except (TypeError, ValueError) as error:
+            raise SaveError(f"存档中的账号无效: {error}") from error
 
-        updated_at = payload.get("updatedAt")
         try:
             world = cls(
                 seed=seed,
@@ -555,22 +613,23 @@ class World:
                 actors=actors,
                 generator_id=generator.id,
                 created_at=created_at,
-                updated_at=updated_at if isinstance(updated_at, str) else None,
+                updated_at=updated_at,
                 inventories=inventories,
                 chat=chat,
                 flower_regrowth=flower_regrowth,
-                entities=payload.get("entities"),
+                entities=payload["entities"],
                 entity_registry=entity_registry,
-                ecology=payload.get("ecology"),
+                ecology=payload["ecology"],
                 ecology_config=ecology_config,
                 ecology_clock=ecology_clock,
                 ecology_registry=ecology_registry,
                 interest_ttl_seconds=interest_ttl_seconds,
                 max_active_local_regions=max_active_local_regions,
                 raspberry_regrow_seconds=raspberry_regrow_seconds,
+                accounts=accounts,
             )
         except (TypeError, ValueError) as error:
-            raise SaveError(f"存档中的实体或生态数据无效: {error}") from error
+            raise SaveError(f"存档中的实体、生态或账号数据无效: {error}") from error
         return world
 
     # -------------------------------------------------------------- geometry
@@ -601,6 +660,161 @@ class World:
 
     def actor(self, actor_id: str) -> Actor | None:
         return self._actor_manager.get(actor_id)
+
+    def visible_actor(self, actor_id: str) -> Actor | None:
+        actor = self._actor_manager.get(actor_id)
+        if actor is None or self._actor_manager.is_hidden(actor.actor_id):
+            return None
+        return actor
+
+    @property
+    def visible_actors(self) -> tuple[Actor, ...]:
+        return self._actor_manager.visible_actors
+
+    def is_account_actor(self, actor_id: str) -> bool:
+        return self._accounts.by_actor(actor_id) is not None
+
+    def is_actor_hidden(self, actor_id: str) -> bool:
+        return self._actor_manager.is_hidden(actor_id)
+
+    def is_actor_visible(self, actor_id: str) -> bool:
+        return self.visible_actor(actor_id) is not None
+
+    @property
+    def accounts(self) -> tuple[Account, ...]:
+        return self._accounts.accounts
+
+    def account_for_actor(self, actor_id: str) -> Account | None:
+        return self._accounts.by_actor(actor_id)
+
+    def _account_now(self) -> float:
+        return float(self._account_clock())
+
+    def touch_account_presence(
+        self, actor_id: str, *, now: float | None = None
+    ) -> bool:
+        account = self._accounts.by_actor(actor_id)
+        if account is None or self._actor_manager.is_hidden(actor_id):
+            return False
+        account.last_seen = self._account_now() if now is None else float(now)
+        return True
+
+    def expire_account_presence(self, *, now: float | None = None) -> int:
+        with self._lock:
+            current = self._account_now() if now is None else float(now)
+            expired: list[str] = []
+            for account in self._accounts:
+                if self._actor_manager.is_hidden(account.actor_id):
+                    continue
+                last_seen = account.last_seen
+                if last_seen is None or current - last_seen >= self.account_grace_seconds:
+                    self._actor_manager.hide(account.actor_id)
+                    account.last_seen = None
+                    expired.append(account.actor_id)
+            if expired:
+                self._bump_revision(len(expired))
+            return len(expired)
+
+    def _activate_account(
+        self, account: Account, *, now: float
+    ) -> tuple[Actor, bool, int]:
+        was_hidden = self._actor_manager.is_hidden(account.actor_id)
+        actor = self._actor_manager.require(account.actor_id)
+        generated = 0
+        if was_hidden:
+            actor, generated = self._actor_manager.show_nearest(account.actor_id)
+            self._bump_revision(1 + generated)
+            self._dirty = True
+        account.last_seen = now
+        return actor, was_hidden, generated
+
+    def register_account(
+        self, name: str, password: str, kind: str
+    ) -> tuple[Account, str, Actor]:
+        validate_password(password)
+        with self._lock:
+            if self._accounts.by_name(name) is not None:
+                raise AccountError(
+                    409,
+                    "ACCOUNT_EXISTS",
+                    f"Account {str(name).strip()!r} already exists.",
+                )
+            spawn = self._actor_manager.spawn(kind, name)
+            actor = spawn.actor
+            account, resume_token = self._accounts.register(
+                actor.name, password, actor.actor_kind, actor.actor_id
+            )
+            self._actor_manager.hide(actor.actor_id)
+            self._bump_revision(1 + spawn.generated)
+            self._dirty = True
+            self.save()
+            return account, resume_token, actor
+
+    def login_account(
+        self, name: str, password: str
+    ) -> tuple[Account, str, Actor, bool]:
+        with self._lock:
+            account = self._accounts.verify_credentials(name, password)
+            actor, restored, _generated = self._activate_account(
+                account, now=self._account_now()
+            )
+            resume_token = self._accounts.rotate_resume_token(account)
+            self._dirty = True
+            self.save()
+            return account, resume_token, actor, restored
+
+    def resume_account(
+        self, resume_token: str
+    ) -> tuple[Account, str, Actor, bool]:
+        account = self._accounts.find_by_resume_token(resume_token)
+        if account is None:
+            raise AccountError(
+                401,
+                "INVALID_RESUME_TOKEN",
+                "Resume token is invalid or has been revoked.",
+            )
+        with self._lock:
+            actor, restored, generated = self._activate_account(
+                account, now=self._account_now()
+            )
+            if restored or generated:
+                self._dirty = True
+                self.save()
+            return account, resume_token, actor, restored
+
+    def logout_account(self, actor_id: str) -> Account:
+        account = self._accounts.by_actor(actor_id)
+        if account is None:
+            raise AccountError(
+                403, "ACCOUNT_REQUIRED", "A controller for an account actor is required."
+            )
+        with self._lock:
+            was_visible = not self._actor_manager.is_hidden(actor_id)
+            self._actor_manager.hide(actor_id)
+            account.last_seen = None
+            self._accounts.revoke_resume_token(account)
+            if was_visible:
+                self._bump_revision(1)
+            self._dirty = True
+            self.save()
+            return account
+
+    def heartbeat_account(
+        self, actor_id: str
+    ) -> tuple[Account, Actor, bool, int]:
+        account = self._accounts.by_actor(actor_id)
+        if account is None:
+            raise AccountError(
+                403, "ACCOUNT_REQUIRED", "A controller for an account actor is required."
+            )
+        with self._lock:
+            actor, restored, generated = self._activate_account(
+                account, now=self._account_now()
+            )
+            if restored or generated:
+                self._dirty = True
+                self.save()
+            return account, actor, restored, generated
 
     @property
     def chat(self) -> tuple[ChatMessage, ...]:
@@ -688,7 +902,7 @@ class World:
             return created
 
     def _actor_positions(self) -> set[tuple[int, int]]:
-        return {(actor.x, actor.y) for actor in self._actor_manager.actors}
+        return {(actor.x, actor.y) for actor in self._actor_manager.visible_actors}
 
     def _populate_chunk(
         self,
@@ -1182,7 +1396,7 @@ class World:
         Only local regions with unexpired view/observe interest get the full
         individual simulation.  P8 inactive regions advance lazily and coarsely
         when reactivated (or probed as a macro-fox host), using their saved
-        updatedAt; unknown v1-v4 timestamps are not retroactively integrated.
+        updatedAt.
         The tick is explicit and never starts a
         background thread; the server process owns the shared
         :class:`WorldSimulation` loop.  Core entity/creature changes are saved
@@ -1194,6 +1408,7 @@ class World:
         current = self._ecology.now() if now is None else _coerce_timestamp(now)
         with self._lock:
             revision_before = self.revision
+            self.expire_account_presence()
             regrown = self._entity_manager.regrow(current)
             outcome = self._ecology.advance(
                 current, self._probe_creature_surface
@@ -1288,6 +1503,9 @@ class World:
         if not isinstance(action, str) or action == "":
             raise ValueError("command.action must be a non-empty string")
         with self._lock:
+            self.expire_account_presence()
+            if not self.is_actor_visible(actor_id):
+                raise WorldError(f"Actor {actor_id!r} is not visible.")
             if action == "move":
                 allowed = {"action", "dx", "dy", "steps"}
                 unknown = set(command) - allowed
@@ -1329,7 +1547,7 @@ class World:
                 actor = self._actor_manager.require(actor_id)
                 audience = tuple(
                     other.actor_id
-                    for other in self._actor_manager.actors
+                    for other in self._actor_manager.visible_actors
                     if max(abs(other.x - actor.x), abs(other.y - actor.y))
                     <= CHAT_RADIUS
                 )
@@ -1405,7 +1623,10 @@ class World:
         return payload
 
     def _actors_payload(self) -> list[dict[str, Any]]:
-        return [self._actor_payload(actor) for actor in self._actor_manager.actors]
+        return [
+            self._actor_payload(actor)
+            for actor in self._actor_manager.visible_actors
+        ]
 
     def _chat_payload(self, actor_id: str | None) -> list[dict[str, Any]]:
         if actor_id is None:
@@ -1425,6 +1646,7 @@ class World:
 
     def world_snapshot(self) -> dict[str, Any]:
         with self._lock:
+            self.expire_account_presence()
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -1460,7 +1682,10 @@ class World:
         )
 
         with self._lock:
-            center = self.require_actor(center_actor_id)
+            self.expire_account_presence()
+            center = self.visible_actor(center_actor_id)
+            if center is None:
+                raise WorldError(f"Unknown visible actor {center_actor_id!r}.")
             x0 = center.x - view_width // 2
             y0 = center.y - view_height // 2
             generated = self.ensure_rect(x0, y0, view_width, view_height)
@@ -1531,7 +1756,8 @@ class World:
         )
 
         with self._lock:
-            center = self.actor(center_actor_id)
+            self.expire_account_presence()
+            center = self.visible_actor(center_actor_id)
             area = None
             entities_payload: list[dict[str, Any]] = []
             creatures_payload: list[dict[str, Any]] = []
@@ -1614,14 +1840,15 @@ class World:
                     f"{x},{y}": when
                     for (x, y), when in sorted(self._flower_regrowth.items())
                 },
+                "accounts": self._accounts.to_payload(),
                 "createdAt": self.created_at,
                 "updatedAt": self.updated_at,
             }
             temp_path = self.save_path.with_name(self.save_path.name + ".tmp")
             try:
                 self.save_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            except OSError as error:
+                temp_path.write_bytes(pack_wire(payload))
+            except (OSError, WireEncodeError) as error:
                 try:
                     temp_path.unlink(missing_ok=True)
                 except OSError:

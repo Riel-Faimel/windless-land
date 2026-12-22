@@ -31,7 +31,7 @@ class GameApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "adventure.json"
+        self.save_path = Path(self.temp.name) / "adventure.msgpack"
         self.session_file = Path(self.temp.name) / "session.json"
         shutil.copyfile(self._template_path, self.save_path)
         self.world = World.load(self.save_path)
@@ -64,7 +64,7 @@ class GameApiTests(unittest.TestCase):
         payload = json.loads(self.session_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["app"], "yam-adventure")
         self.assertEqual(payload["apiVersion"], API_VERSION)
-        self.assertEqual(API_VERSION, 4)
+        self.assertEqual(API_VERSION, 5)
         self.assertIn("actor.commands", payload["capabilities"])
         self.assertIn("controllers", payload["capabilities"])
         self.assertIn("control.shutdown", payload["capabilities"])

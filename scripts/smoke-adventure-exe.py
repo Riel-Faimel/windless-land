@@ -50,7 +50,7 @@ def main() -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     data = ROOT / ".cache" / f"exe-smoke-{stamp}-{os.getpid()}"
     data.mkdir(parents=True, exist_ok=True)
-    save = data / "world.json"
+    save = data / "world.msgpack"
     session_file = data / "session.json"
     server_log = data / "server.log"
     World.create("p9-smoke", save, name="P9 Smoke")

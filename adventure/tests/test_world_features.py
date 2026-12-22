@@ -20,7 +20,7 @@ class EntityInventoryIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.actor_id = "actor-1"
 
     def _bush(self) -> dict:
@@ -43,7 +43,6 @@ class EntityInventoryIntegrationTests(unittest.TestCase):
                 "populatedChunks": ["0,0"],
                 "list": list(entities or []),
             },
-            creatures={"populatedChunks": ["0,0"], "list": []},
             raspberry_regrow_seconds=5.0,
             flower_regrowth_seconds=5.0,
         )
