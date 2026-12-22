@@ -66,8 +66,16 @@ OCCUPANCY_MAX = 1.0
 RABBIT_INDIVIDUAL_ASSIMILATION = 0.05
 FOX_INDIVIDUAL_ASSIMILATION = 0.8
 RABBIT_REPRODUCTION_COST = 5.0
+#: P6 game calibration: faster rabbit generations and a lower, predator-safe
+#: individual fox metabolic rate keep representative host regions alive across
+#: multiple generations without target refill.  These are not natural
+#: constants; EnergySpec/PopulationTraits capacity declarations stay intact.
+RABBIT_MIN_AGE_DAYS = 8.0
+RABBIT_REPRODUCTION_INTERVAL_DAYS = 10.0
 FOX_REPRODUCTION_COST = 20.0
-FOX_FEEDING_INTERVAL_DAYS = 0.25
+FOX_FEEDING_INTERVAL_DAYS = 0.75
+FOX_HUNGER_FRACTION = 0.3
+FOX_METABOLIC_SCALE = 2.5 / 23.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +161,10 @@ RABBIT_SPECIES = _SpeciesModule(
         diet_tags=("grass",),
         energy=EnergySpec(maintenance=RABBIT_DAILY_DEMAND_GEU, activity=1.0, max_reserve=30.0),
         reproduction=ReproductionSpec(
-            min_age=20.0, energy_threshold=15.0, litter_size=3, interval=30.0
+            min_age=RABBIT_MIN_AGE_DAYS,
+            energy_threshold=15.0,
+            litter_size=3,
+            interval=RABBIT_REPRODUCTION_INTERVAL_DAYS,
         ),
         genes=(
             GeneSpec(
@@ -295,8 +306,9 @@ FOX_SPECIES = _SpeciesModule(
         reproduction_cost=FOX_REPRODUCTION_COST,
         newborn_energy_fraction=0.4,
         feeding_interval_days=FOX_FEEDING_INTERVAL_DAYS,
-        hunger_fraction=0.9,
+        hunger_fraction=FOX_HUNGER_FRACTION,
         carcass_energy_fraction=0.75,
+        metabolic_scale=FOX_METABOLIC_SCALE,
         activity_gene="activity",
         foraging_gene="hunting",
     ),
@@ -422,7 +434,9 @@ __all__ = [
     "FOX_DAILY_DEMAND_RABBIT_EQUIVALENTS",
     "FOX_EFFICIENCY",
     "FOX_FEEDING_INTERVAL_DAYS",
+    "FOX_HUNGER_FRACTION",
     "FOX_INDIVIDUAL_ASSIMILATION",
+    "FOX_METABOLIC_SCALE",
     "FOX_REPRODUCTION_COST",
     "GEU_KJ",
     "GRASS_LAND_COVER",
@@ -432,7 +446,9 @@ __all__ = [
     "RABBIT_DAILY_DEMAND_GEU",
     "RABBIT_EFFICIENCY",
     "RABBIT_INDIVIDUAL_ASSIMILATION",
+    "RABBIT_MIN_AGE_DAYS",
     "RABBIT_REPRODUCTION_COST",
+    "RABBIT_REPRODUCTION_INTERVAL_DAYS",
     "RABBIT_TURNOVER_RATE",
     "RASPBERRY_BUSH_SPECIES",
     "ROCK_SPECIES",

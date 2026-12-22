@@ -890,18 +890,21 @@ class EcologyManager:
         }
 
     @staticmethod
-    def _gene_factor(creature: Creature, key: str) -> float:
-        """Phenotype multiplier: a 0..1 gene centered on 0.5 gives 0.5..1.5."""
-        return 0.5 + max(0.0, min(1.0, gene_value(creature.genes, key)))
+    def _gene_factor(
+        creature: Creature, key: str, life: LifeHistoryTraits
+    ) -> float:
+        """Data-driven phenotype multiplier from one 0..1 gene."""
+        value = max(0.0, min(1.0, gene_value(creature.genes, key)))
+        return life.gene_effect_floor + life.gene_effect_span * value
 
     def _activity_factor(self, creature: Creature, life: LifeHistoryTraits) -> float:
-        return self._gene_factor(creature, life.activity_gene)
+        return self._gene_factor(creature, life.activity_gene, life)
 
     def _effective_assimilation(
         self, creature: Creature, life: LifeHistoryTraits
     ) -> float:
         efficiency = life.assimilation_efficiency * self._gene_factor(
-            creature, life.foraging_gene
+            creature, life.foraging_gene, life
         )
         return max(0.001, min(1.0, efficiency))
 
@@ -1087,9 +1090,12 @@ class EcologyManager:
                     continue
                 activity_factor = self._activity_factor(creature, life)
                 moved = creature.creature_id in moved_ids
+                metabolic = life.metabolic_scale
+                maintenance_per_day = energy_spec.maintenance * metabolic
+                activity_per_day = energy_spec.activity * metabolic
                 energy = creature.energy - (
-                    energy_spec.maintenance * dt_days
-                    + energy_spec.activity
+                    maintenance_per_day * dt_days
+                    + activity_per_day
                     * activity_factor
                     * dt_days
                     * (1.0 if moved else life.rest_activity_fraction)
@@ -1106,8 +1112,8 @@ class EcologyManager:
                             gross_cap = (
                                 life.max_intake_multiplier
                                 * (
-                                    energy_spec.maintenance
-                                    + energy_spec.activity * activity_factor
+                                    maintenance_per_day
+                                    + activity_per_day * activity_factor
                                 )
                                 * activity_factor
                                 * dt_days

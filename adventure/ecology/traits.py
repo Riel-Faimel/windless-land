@@ -179,6 +179,14 @@ class LifeHistoryTraits:
     feeding_interval_days: float = 0.0
     hunger_fraction: float = 0.9
     carcass_energy_fraction: float = 0.75
+    #: P6 behavior mapping: gene value g in [0, 1] becomes
+    #: ``gene_effect_floor + gene_effect_span * g``.  Defaults reproduce the P5
+    #: 0.5..1.5 phenotype range; a species/trait can tune or disable it.
+    gene_effect_floor: float = 0.5
+    gene_effect_span: float = 1.0
+    #: Game calibration multiplier for P5/P6 individual maintenance+activity;
+    #: P1 EnergySpec/P2 capacity declarations are not changed by it.
+    metabolic_scale: float = 1.0
     activity_gene: str = "activity"
     foraging_gene: str = "foraging"
     gene_combine: Callable[[object, float, float, float], float] | None = None
@@ -211,6 +219,21 @@ class LifeHistoryTraits:
             _positive(
                 self.max_intake_multiplier, "life_history max_intake_multiplier"
             ),
+        )
+        gene_floor = _nonnegative(
+            self.gene_effect_floor, "life_history gene_effect_floor"
+        )
+        gene_span = _nonnegative(
+            self.gene_effect_span, "life_history gene_effect_span"
+        )
+        if gene_floor + gene_span <= 0.0:
+            raise ValueError("life_history gene effects must have a positive range")
+        object.__setattr__(self, "gene_effect_floor", gene_floor)
+        object.__setattr__(self, "gene_effect_span", gene_span)
+        object.__setattr__(
+            self,
+            "metabolic_scale",
+            _positive(self.metabolic_scale, "life_history metabolic_scale"),
         )
         object.__setattr__(
             self,
