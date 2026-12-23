@@ -103,6 +103,16 @@ _OCEAN = TerrainAppearance(
     ),
 )
 
+_RIVERBANK = TerrainAppearance(
+    "riverbank",
+    (
+        ("#b6a37c", "#937f5d"),
+        ("#aaa391", "#827b6b"),
+        ("#958264", "#6e5f48"),
+        ("#756e60", "#514c43"),
+    ),
+)
+
 _APPEARANCE_BY_GENERATOR = {
     "terrain-v2": {
         0: _GRASS,
@@ -111,6 +121,7 @@ _APPEARANCE_BY_GENERATOR = {
         3: _STREAM,
         4: _GREAT_RIVER,
         5: _OCEAN,
+        8: _RIVERBANK,
     },
 }
 

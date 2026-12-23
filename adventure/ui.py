@@ -611,6 +611,7 @@ _MAP_TERRAIN_LABELS = {
     "stream": "小溪",
     "great_river": "江",
     "ocean": "海洋",
+    "riverbank": "河滩",
 }
 _MAP_LEGEND_MARKERS = (
     ("self", "玩家（你）"),

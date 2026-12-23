@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..spec import (
+    COMPATIBILITY_HIGH,
     COMPATIBILITY_MEDIUM,
     FieldBand,
 )
@@ -25,6 +26,7 @@ class RiverTerrain(WaterSystemTerrain):
         "wetland": COMPATIBILITY_MEDIUM,
         "stream": COMPATIBILITY_MEDIUM,
         "great_river": COMPATIBILITY_MEDIUM,
+        "riverbank": COMPATIBILITY_HIGH,
     }
 
     @classmethod
