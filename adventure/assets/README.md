@@ -1,16 +1,17 @@
 # Static sprite assets
 
-These 37 PNGs are **temporary placeholders** for static terrain tiles and
-structure blocks. They were exported at 128×128 px from the procedural Qt
-painters that the image pipeline replaced (the painters exist in the parent
-commit `9a8e5db`). They are not final art and should not be treated as an art
-direction choice.
+These 49 PNGs are **temporary placeholders** for static terrain tiles and
+structure blocks. The original 37 were exported at 128×128 px from the
+procedural Qt painters that the image pipeline replaced (the painters exist in
+the parent commit `9a8e5db`); the tundra/snow/riverbank tiles are simple
+generated placeholders from their terrain modules. They are not final art and
+should not be treated as an art direction choice.
 
 ## Inventory
 
 | Folder | File pattern | Variants | Count |
 | --- | --- | --- | --- |
-| `terrain/` | `<style>_<variant>.png` | `grass`, `river`, `wetland`, `stream`, `great_river`, `ocean` × variants `0`–`3` | 24 |
+| `terrain/` | `<style>_<variant>.png` | `grass`, `river`, `wetland`, `stream`, `great_river`, `ocean`, `tundra`, `snow`, `riverbank` × variants `0`–`3` | 36 |
 | `structures/` | `<kind>_<variant>.png` | `wall` 0–2, `pillar` 0–1, `floor` 0–3, `rubble` 0–3 | 13 |
 
 Variant numbers are zero-based and mirror the terrain appearance palette

@@ -1,6 +1,6 @@
 # 冒险世界 · 通用角色与控制者
 
-这是冒险游戏的原型：地形由纯字段逐格程序化生成并按需保存。当前 generator 是 `terrain-v2`，包含草地、河流、湿地、小溪、江和海洋六种地形。一个世界可以同时包含多个角色（人类或 AI），由不同的 **controller** 驱动。程序分成三个部分：
+这是冒险游戏的原型：地形由纯字段逐格程序化生成并按需保存。当前 generator 是 `terrain-v2`，包含草地、河流、湿地、小溪、江、海洋、苔原、雪地、河滩九种地形。一个世界可以同时包含多个角色（人类或 AI），由不同的 **controller** 驱动。程序分成三个部分：
 
 - **管理界面**（`python -m adventure`）：世界列表，新建/删除世界，启动/停止服务端和本地客户端；也提供“加入远程世界”入口（服务器地址、加入码、昵称、密码）。
 - **服务端**（`python -m adventure.server`）：唯一持有可变 `World` 和存档的进程，提供本地 HTTP API。
@@ -29,15 +29,16 @@
 
 地形代码集中在 [`adventure/terrain/`](terrain/)。当前唯一注册的 generator 是 `terrain-v2`：世界从单一根熵派生板块场，再由板块场派生高程、坡度和气候，最后由高程、有效水分源强和 D8 汇流得到 flow。所有字段都是世界坐标上的纯函数，按需采样，地图无限延伸。分层、参数、算法和限制见 [`terrain/README.md`](terrain/README.md)，模型依据和文献见 [`terrain/LITERATURE.md`](terrain/LITERATURE.md)。
 
-- 六种地形：草地（id 0，可走）、河流（id 1，不可走）、湿地（id 2，可走）、小溪（id 3，可走）、江（id 4，不可走）、海洋（id 5，不可走）。河、湿地、小溪、江共享水系统地形基类。
+- 九种地形：草地（id 0，可走）、河流（id 1，不可走）、湿地（id 2，可走）、小溪（id 3，可走）、江（id 4，不可走）、海洋（id 5，不可走）、苔原（id 6，可走）、雪地（id 7，可走）、河滩（id 8，可走）。河、湿地、小溪、江共享水系统地形基类。
+- 苔原/雪地/河滩是独立的地形模块：苔原在寒冷带，雪地在更冷的冻结带/雪线，河滩是低洼湿润、与水流相邻的沙砾沉积带的近似；它们通过同一个 `TerrainSpec`/`TerrainModule` 协议注册，不改变地形生成器的架构。真正的临河栅格邻接目前无法由纯字段生境带精确表达，河滩只是场条件近似。
 - 生成器按单元格选择地形：每个候选的 claim 由生境带成员、`base_weight`、区块邻域 `integrity` 和邻格 `local_integrity` 支持相乘得到；支持值只从纯字段函数采样，不读取已生成区块。候选两两按相合性做共享/排他仲裁，最终每格仍只有一种地形。
 - 不再按区块计算整体性、相合性组成或出现概率，也不存在区块生成顺序依赖。旧 `terrain-v1` 世界和迁移工具已删除，运行时只接受 `terrain-v2`。
 - 预览使用 `python -m adventure.terrain.tools.preview`。
 
 ## 静态贴图管线（占位图）
 
-- 静态地形与结构块不再由 UI 现画：`adventure/assets/terrain/<style>_<variant>.png`（六个 `TerrainAppearance.style` 各 4 个 palette 变体，24 个）和 `adventure/assets/structures/<kind>_<variant>.png`（wall 3、pillar 2、floor 4、rubble 4，共 13 个）是唯一来源，共 37 个透明方形 PNG。当前均为 128×128 的**临时占位图**，从旧程序化 painter 导出以保持现状外观，不是最终美术；最终图片只需按相同文件名替换（详见 [`assets/README.md`](assets/README.md)）。
-- `adventure/sprites.py` 在启动构建画布时验证全部 37 个文件（存在、PNG、可读、方形、≥16 px、带 alpha），缺一不可且没有程序化 fallback，错误为 `SpriteAssetError`。随后每个文件按目标格像素大小预缩放并缓存：`CELL_SIZE × ceil(devicePixelRatio)`（DPR 1 时 30 px）；`paintEvent` 只画内存里的 `_tile_pixmaps`/`_structure_pixmaps`，不读磁盘。默认采样为 `smooth`（占位图的平滑缩放）；换像素画时把 `sprites.DEFAULT_SAMPLING` 改为 `"nearest"` 或给 loader 传 `sampling="nearest"`。
+- 静态地形与结构块不再由 UI 现画：`adventure/assets/terrain/<style>_<variant>.png`（九个 `TerrainAppearance.style` 各 4 个 palette 变体，36 个）和 `adventure/assets/structures/<kind>_<variant>.png`（wall 3、pillar 2、floor 4、rubble 4，共 13 个）是唯一来源，共 49 个透明方形 PNG。当前均为 128×128 的**临时占位图**，从旧程序化 painter 导出或由地形模块生成，不是最终美术；最终图片只需按相同文件名替换（详见 [`assets/README.md`](assets/README.md)）。
+- `adventure/sprites.py` 在启动构建画布时验证全部 49 个文件（存在、PNG、可读、方形、≥16 px、带 alpha），缺一不可且没有程序化 fallback，错误为 `SpriteAssetError`。随后每个文件按目标格像素大小预缩放并缓存：`CELL_SIZE × ceil(devicePixelRatio)`（DPR 1 时 30 px）；`paintEvent` 只画内存里的 `_tile_pixmaps`/`_structure_pixmaps`，不读磁盘。默认采样为 `smooth`（占位图的平滑缩放）；换像素画时把 `sprites.DEFAULT_SAMPLING` 改为 `"nearest"` 或给 loader 传 `sampling="nearest"`。
 - 路径通过 `importlib.resources.files("adventure") / "assets"` 解析；`pyproject.toml` 的 package-data、`MANIFEST.in` 和 `packaging/adventure.spec` 的 `datas` 都打包这个目录（PyInstaller onedir 目标为 `adventure/assets`）。调色板/样式名和 `walk_animation_scale` 等显示元数据保留，UI 仍只导入 palette 的种类/数量和 appearance 元数据，不依赖结构/地形生成逻辑。
 
 ## 结构后层与荒原残垣（structures）

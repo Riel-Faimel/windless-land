@@ -1,6 +1,6 @@
 # 地形生成（terrain-v2）
 
-这份文档说明 `adventure/terrain/` 当前的实现。当前唯一注册的 generator 是 `terrain-v2`，包含草地、河流、湿地、小溪、江和海洋六种地形。地形不再是“按区块计算组成比例”，而是由一组世界坐标上的纯函数字段逐格决定。
+这份文档说明 `adventure/terrain/` 当前的实现。当前唯一注册的 generator 是 `terrain-v2`，包含草地、河流、湿地、小溪、江、海洋、苔原、雪地、河滩九种地形。地形不再是“按区块计算组成比例”，而是由一组世界坐标上的纯函数字段逐格决定。
 
 模型依据、文献和取舍见 [`LITERATURE.md`](LITERATURE.md)。该文档第 1–10 节保留研究当时的建议和文献依据，文末“当前实现”附注记录实际接线的参数与仍未解决的问题。当前代码以本文、源码常量和文末附注为准。
 
@@ -31,7 +31,7 @@ SeedTree -> LatitudeLayout ----------------> ClimateField
 |---|---|
 | `root/` | 根熵派生和板块场：`SeedTree`、`PlateField`、板块样本、板块属性与边界类型。板块场是无限抖动 Voronoi 场。 |
 | `fields/` | 纯字段：`ElevationField`（高程和坡度）、`LatitudeLayout`/`LatitudeBand`（种子派生的五带纬度布局）、`ClimateField`（温度、湿度、风、有效水分和 retention）、`HydrologyField`（固定瓦片 D8 汇流）、`WorldModel` 与 `FieldSample`。 |
-| `modules/` | 地形模块协议和声明：`TerrainSpec`、`FieldBand`、`TerrainModule`，六种地形，以及四个水系统地形共享的 `WaterSystemTerrain` 基类。 |
+| `modules/` | 地形模块协议和声明：`TerrainSpec`、`FieldBand`、`TerrainModule`，九种地形，以及四个水系统地形共享的 `WaterSystemTerrain` 基类。 |
 | `selection/` | 逐格候选与裁决：字段生境带成员、区块/邻格支持、相合性矩阵、成对共享/排他仲裁，以及 `ChunkGenerator`。 |
 | `core/` | 区块存储与生成基础设施：`Chunk` 与 tile 编码、生成上下文和 hash/噪声原语、地形注册表、generator 注册、`ChunkManager`（懒惰生成、可走性、出生点）。 |
 | `display/` | 与 Qt 无关的显示元数据：每种地形的样式、四色变体调色板和涉水动画倍率。 |
@@ -90,8 +90,8 @@ SeedTree -> LatitudeLayout ----------------> ClimateField
 
 - **温度**：只依赖 `y` 和世界级 `LatitudeLayout`，没有经度项或环绕。从赤道向南北两侧对称分为五带，顺序为热带 → 温带 → 寒带 → 极地 → 遥远之地；前四带宽度独立地在基准 `1024 × 16 = 16384` 格附近按 `±2%` 随机，每带一个独立 draw，遥远之地无限延伸。赤道 `c` 是热带带中心，在世界 y 上均匀取 `[0, 5 × 热带带宽)`；`y = 0` 不再是特殊点，可以落在任一带。海平面平台温度集中定义在 `latitude.py` 的 `PLATEAU_TEMPERATURES`，目前为暂定 v1 值，后续校准只需改这一处常量。相邻带的边界两侧做 smoothstep 过渡：半宽 = `TRANSITION_FRACTION × min(相邻两带宽度)`（极地/遥远之地边界取极地宽度）；`TRANSITION_FRACTION` 默认 0.15（建议可用 0.12–0.18，是游戏可读性参数而非观测常数），带内约保留 70% 平台，校验限制为不超过 0.25 以避免过渡重叠。海平面以上再按饱和递减 `0.65 * elevation / (elevation + 1)` 降温，最终限制在 `0..1`。
 - `LatitudeLayout` 由 `SeedTree` 的 generator-aware 根键经四个独立宽度标签和中心标签一次性派生；`WorldModel.latitude_layout` 与 `ClimateField.latitude_layout` 持有同一不可变对象，采样时只做 O(1) 算术，不重新随机。`LatitudeBand` 提供 band key、中文显示名、平台温度和宽度，`band_at(y)` / `band_key_at(y)` / `temperature_at(y)` / `north_boundaries` / `south_boundaries` / `boundary_distances` 可查询带与边界。band key 是稳定的 `tropical`、`temperate`、`cold`、`polar`、`remote_lands`。`latitude_degrees_at(y)` 供太阳模型使用：赤道 `center` 为 0°，`y` 更小（地图北面）为正，极地/遥远之地边界映射 ±90°，更远的遥远之地夹紧在 ±90°；与温度查询共用同一不可变布局，不重新随机。
-- **terrain-v2 兼容边界**：本次直接在 `terrain-v2` 上更新温度规则，不新增 `terrain-v3`，`SAVE_FORMAT` 和区块编码不变。已经生成的区块保留原 tile，不因本改动重算；旧世界之后新生成的区块使用新温度。当前六种地形模块的生境带不直接读取 `temperature`，但 `HydrologyField` 的 source 使用温度，因此新生成区域的 flow/河网可能与旧代码重新生成同一区块的结果不同。
-- **风**：风沿大范围高程梯度由低处吹向高处。梯度用半径 512 格的中央差分，在 64 格世界对齐格点上预计算并插值；方向为单位向量。坡度降低风速（`slope = 1` 时保留 `1 - 0.75`）但不改变方向；梯度为零时风为 `(0, 0)`。风已进入 `FieldSample`，当前六种地形的生境带没有使用风。
+- **terrain-v2 兼容边界**：直接在 `terrain-v2` 上更新温度规则并追加苔原、雪地、河滩模块，不新增 `terrain-v3`，`SAVE_FORMAT` 和区块编码不变。已经生成的区块保留原 tile，不因改动重算；之后新生成的区块使用当前地形模块集合。早期六种地形的生境带不直接读取 `temperature`；苔原与雪地按 `temperature` 带筛选，水文仍使用温度，因此新生成区域的 flow/河网可能与旧代码重新生成同一区块的结果不同。
+- **风**：风沿大范围高程梯度由低处吹向高处。梯度用半径 512 格的中央差分，在 64 格世界对齐格点上预计算并插值；方向为单位向量。坡度降低风速（`slope = 1` 时保留 `1 - 0.75`）但不改变方向；梯度为零时风为 `(0, 0)`。风已进入 `FieldSample`，当前地形模块的生境带没有使用风。
 - **湿度**：海洋格（`elevation < 0`）湿度为 1。陆地从采样点逆风回溯寻找海洋，每步 24 格，最多 64 步（共 1536 格）；每移动一格损失 `0.00035`，逆风回退时若相当于向前爬升则每单位爬升额外损失 `0.60`。回溯到达海洋时按累计损失返回，超出范围或遇到零风时用 `0.05` 的干燥回退值。湿度在 8 格世界对齐格点上计算，再双线性插值。
 
 ### 有效水分、源强与 retention
@@ -177,7 +177,7 @@ python -m adventure.terrain.tools.preview
 python -m adventure.terrain.tools.preview --seed my-seed --x -32 --y -16 --width 96 --height 48
 ```
 
-可用参数：`--seed`（默认 `terrain-v2-preview`）、`--generator`（默认 `terrain-v2`）、`--x`、`--y`、`--width`（默认 64）、`--height`（默认 32）。输出符号为：草地 `.`、河流 `R`、湿地 `w`、小溪 `s`、江 `J`、海洋 `~`。预览只读字段和生成器，不写存档。
+可用参数：`--seed`（默认 `terrain-v2-preview`）、`--generator`（默认 `terrain-v2`）、`--x`、`--y`、`--width`（默认 64）、`--height`（默认 32）。输出符号为：草地 `.`、河流 `R`、湿地 `w`、小溪 `s`、江 `J`、海洋 `~`、苔原 `t`、雪地 `*`、河滩 `b`。预览只读字段和生成器，不写存档。
 
 ## 测试
 
@@ -216,6 +216,6 @@ python -m unittest discover -s adventure/tests -v
 
 ## 显示与涉水
 
-`display/appearance.py` 只保存与 Qt 无关的元数据：每种地形的样式名、4 个 `(top, bottom)` 调色板和 `walk_animation_scale`。六种样式都有 4 个视觉变体，UI 按 `generator` 和 `terrain_id` 构建 pixmap，不包含地形规则。
+`display/appearance.py` 只保存与 Qt 无关的元数据：每种地形的样式名、4 个 `(top, bottom)` 调色板和 `walk_animation_scale`。九种样式都有 4 个视觉变体，UI 按 `generator` 和 `terrain_id` 从 `adventure/assets/terrain/` 的 PNG 加载（当前为占位图），不包含地形规则。
 
-草地、河流、江、海洋的 `walk_animation_scale` 为 1.0；**湿地和小溪为 1.8**。客户端在角色移动路径上读取经过格子的地形，取最大的倍率来拉长行走动画时长并放慢步态相位。这个倍率**只影响客户端动画**：服务端的位置、移动结果和时序完全不变，湿地和小溪在服务端仍按普通可走地形处理。`world.py` 中的移动、碰撞和存档不读取显示元数据。
+草地、河流、江、海洋、苔原、雪地、河滩的 `walk_animation_scale` 为 1.0；**湿地和小溪为 1.8**。客户端在角色移动路径上读取经过格子的地形，取最大的倍率来拉长行走动画时长并放慢步态相位。这个倍率**只影响客户端动画**：服务端的位置、移动结果和时序完全不变，湿地和小溪在服务端仍按普通可走地形处理。`world.py` 中的移动、碰撞和存档不读取显示元数据。

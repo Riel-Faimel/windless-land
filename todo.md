@@ -1,7 +1,16 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9、C++20 native 加速、账号多人、经度昼夜和第一版独立结构层已完成并合入 main**。旧格式兼容代码与旧存档已清除；账号/远程加入见下方“账号多人”一节。用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
+> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（占位）均已完成并合入本地 main**；最终美术素材等用户选择，远端尚未同步最新 main。旧格式兼容代码与旧存档已清除；用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
 > 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
+
+## 2026-12-23 追加：PNG 资产、三地形、太阳纬度季节、压花修复
+
+- **PNG 精灵管线**：`adventure/assets/` 的 49 张 128×128 RGBA PNG 是静态地形（九种样式×4 变体=36）和结构方块（wall3/pillar2/floor4/rubble4=13）的唯一来源；当前全是沿用旧外观/简单生成的占位图，最终美术待用户选择。`adventure/sprites.py` 用 `importlib.resources` 校验/加载并按格像素预缩放缓存（默认 `smooth`，像素画应换 `nearest`），`paintEvent` 不读盘、缺图不回退程序化绘制；wheel、MANIFEST、PyInstaller 都已打包。旧程序化地形/结构 painter 已从 UI 删除（约 968 行）。
+- **三种新地形模块**：苔原（id 6，`tundra`，可走；低温带 + 坡地上限，base_weight 1.0），雪地（id 7，`snow`，可走；更严格的低温/雪线，base_weight 0.85），河滩（id 8，`riverbank`，可走；低洼、平坦、flow 适中且湿度高，base_weight 0.68）。都走 `TerrainSpec`/`TerrainModule`、有 4 个变体、`TerrainAppearance`、地图标签、预览符号和占位 PNG；`terrain-v2` 区块 schema 未变。河滩是场条件近似，不能保证与最终河流/溪流栅格相邻（选择器没有邻格条件）；结构仍只放 grass/wetland。
+- **结构压花修复**：`World._clear_flowers_under_structures` 在每次区块填充时把结构格上的开花草地（variant 2）清为普通草地（variant 1）并移除对应 `_flower_regrowth` 计时；幂等、先于实体生成，存档/读档一致。结构不会改地形生成规则，仅清除覆盖格的花簇状态。
+- **太阳纬度与季节**：`LatitudeLayout.latitude_degrees_at(y)` 以种子布局的赤道/极地边界把 y 映到 [-90,90]（地图北面为正）；`solar.py` 加 `AXIAL_TILT_DEGREES=23.44`、`SOLAR_YEAR_DAYS=365.2422`（`SOLAR_YEAR_SECONDS = 1440*365.2422`），太阳高度 = 纬度/赤纬/时角几何公式；payload 增 `latitudeDegrees/seasonAngleDegrees/declinationDegrees/dayLengthHours/sunriseLocalHour/sunsetLocalHour`（极昼/极夜日出日落为 null）。经度时差不变，所有值派生不写存档；UI 提示/地图信息显示纬度与昼长。
+- **素材调研**：`docs/art/asset-candidates/REPORT.md` + `index.html` + 17 张官方预览图（untracked，调研用；不提交版权预览）。按像素/手绘/扁平/预渲染风格给 7 个主候选；推荐 A1 LPC（全包像素）、B1 CodeSpree + B3（现代厚涂）、C1 Kenney（CC0）。用户还没选最终画风。
+- **验证**：`test_solar`+`test_latitude` 27 tests OK；地形模块/metadata/assets 38 tests OK 后合并三地形又修种子并重跑 29 tests OK；UI Tile/Solar/Structure/LocalMap/Chat/Input 35 tests OK；结构压花 3 tests OK（调整过与新地形相关的测试种子/选址）；`test_riverbank` 更新为合并全部地形后的种子 `riverbank-merge-11`。远端 `origin/main` 停在 `9a8e5db`；本地 main 有多笔新提交，`git push` 因 `SEC_E_NO_CREDENTIALS` 失败，提权被拒，未绕过。
 
 ## 独立结构后置层（2026-12-23）
 
@@ -12,10 +21,10 @@
 - **AI 插件**：`formatState` 在 `state.structures` 有效时追加 `Structure blocks in view: wall N, ... Nearest: ...`，缺省/畸形不输出；提示词说明墙/柱阻挡、地板/碎石可走，结构只是遗迹，不携带任务/NPC/物品语义。
 - **验证**：核心 `test_structures` 20 tests OK + 受影响的 format-7/world/entity 定向测试 OK；客户端/UI 解析与渲染 24 tests OK（含 solar/map 回归），未跑全量 test_ui/test_world；插件全量 **153 tests pass**。主工作区 `main` 已合并三部分（核心 3734d97、插件 4fba696、UI 3ea752c/d508e74 + merge 2fb5448）。
 
-## 经度昼夜已完成（2026-12-23）
+## 经度昼夜初版（2026-12-23；此后已加入纬度与季节，事实以上文“追加”一节及当前文档为准）
 
-- `adventure/solar.py` 是无状态纯函数模块：一昼夜 1440 秒（游戏尺度的 24 现实分钟），每 1024 格（1 个宏观区域列）相差 1 太阳时（15°），24576 格经度绕行一周。`phase = (epoch/day + x/period) % 1`：0 午夜、0.25 日出、0.5 正午、0.75 日落；向东更晚。没有 `World.is_day`/全局 phase 字段，不写存档、不改变 SAVE_FORMAT/API_VERSION。
-- `World.view_snapshot`/`observation_snapshot` 顶层 `solar` 用请求 `now`（或 ecology clock）和中心角色 x 派生，含 `epoch/x/longitudeDegrees/longitudePeriodCells/dayLengthSeconds/phase/localHour/localClock/sunElevation/daylight/period`；observation 无中心角色时为 null；world_snapshot 不带 solar。
+- `adventure/solar.py` 是无状态纯函数模块：一昼夜 1440 秒（游戏尺度的 24 现实分钟），每 1024 格（1 个宏观区域列）相差 1 太阳时（15°），24576 格经度绕行一周。`phase = (epoch/day + x/period) % 1`：0 地方午夜、0.5 地方正午，向东更晚（初版所有纬度都是 6:00/18:00；后来加入纬度与赤纬后不再如此）。没有 `World.is_day`/全局 phase 字段，不写存档、不改变 SAVE_FORMAT/API_VERSION。
+- `World.view_snapshot`/`observation_snapshot` 顶层 `solar` 用请求 `now`（或 ecology clock）和中心角色 x/y 派生；初版字段含 `epoch/x/longitudeDegrees/longitudePeriodCells/dayLengthSeconds/phase/localHour/localClock/sunElevation/daylight/period`；加纬度后新增 `latitudeDegrees/seasonAngleDegrees/declinationDegrees/dayLengthHours/sunriseLocalHour/sunsetLocalHour`；observation 无中心角色时为 null；world_snapshot 不带 solar。
 - 桌面 UI：顶栏 `solar_label`（`太阳时 HH:MM · 昼/暮/夜`），主画布按每个可见世界 x 的本地白昼绘制 28 段冷蓝灰夜色渐变（峰值 alpha 128，白昼为 0）；地图信息显示太阳时并同样按列染色；0.5 秒专用时钟用 monotonic 推进而不依赖 revision/网络，关闭停表；缺少 solar 时无芯片/无染色。只叠加夜色，不改现有地形/美术，不做整体美术重做。
 - 插件：`formatState` 在 state.solar 有效时追加 `Local solar time: HH:MM (period), daylight NN%.`；缺失/畸形忽略；`adventure_get_state` 提示/工具描述说明本地太阳时随经度变化，不是全局世界开关。事件日志/自动通知不新增内容。
 - 验证：`test_solar` 10 tests OK；`test_world`/`test_client`/`test_api` 定向通过；`SolarUiTests`+`LocalMapUiTests` 15 tests OK；Input/Chat UI 9 tests OK；合并插件全量 **148 tests pass**。没有跑全量 Python/全量 test_ui。
