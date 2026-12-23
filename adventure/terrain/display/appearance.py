@@ -113,6 +113,16 @@ _TUNDRA = TerrainAppearance(
     ),
 )
 
+_SNOW = TerrainAppearance(
+    "snow",
+    (
+        ("#dfe6ee", "#b6c2d2"),
+        ("#e7edf2", "#c0cad8"),
+        ("#d5dfea", "#aebccd"),
+        ("#eef2f6", "#c6d0dc"),
+    ),
+)
+
 _APPEARANCE_BY_GENERATOR = {
     "terrain-v2": {
         0: _GRASS,
@@ -122,6 +132,7 @@ _APPEARANCE_BY_GENERATOR = {
         4: _GREAT_RIVER,
         5: _OCEAN,
         6: _TUNDRA,
+        7: _SNOW,
     },
 }
 

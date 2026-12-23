@@ -16,6 +16,7 @@ from types import MappingProxyType
 
 from ..modules.grass import GrassTerrain
 from ..modules.ocean import OceanTerrain
+from ..modules.snow import SnowTerrain
 from ..modules.spec import TerrainModule
 from ..modules.tundra import TundraTerrain
 from ..modules.water.great_river import GreatRiverTerrain
@@ -68,6 +69,7 @@ TERRAIN_V2 = GeneratorSpec(
         GreatRiverTerrain(),
         OceanTerrain(),
         TundraTerrain(),
+        SnowTerrain(),
     ),
 )
 DEFAULT_GENERATOR_ID = TERRAIN_V2.id

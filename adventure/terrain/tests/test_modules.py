@@ -10,6 +10,7 @@ from adventure.terrain.modules import (
     GreatRiverTerrain,
     OceanTerrain,
     RiverTerrain,
+    SnowTerrain,
     StreamTerrain,
     TundraTerrain,
     WetlandTerrain,
@@ -29,7 +30,12 @@ WATER_TERRAINS = (
     StreamTerrain,
     GreatRiverTerrain,
 )
-ALL_TERRAINS = (GrassTerrain, OceanTerrain, TundraTerrain) + WATER_TERRAINS
+ALL_TERRAINS = (
+    GrassTerrain,
+    OceanTerrain,
+    SnowTerrain,
+    TundraTerrain,
+) + WATER_TERRAINS
 
 
 class TerrainModuleContractTests(unittest.TestCase):
@@ -86,9 +92,10 @@ class TerrainModuleContractTests(unittest.TestCase):
             GreatRiverTerrain: (4, "great_river", "江", False, 0.75, 0.75, 1.00),
             OceanTerrain: (5, "ocean", "海洋", False, 0.75, 0.75, 1.00),
             TundraTerrain: (6, "tundra", "苔原", True, 0.20, 0.20, 1.00),
+            SnowTerrain: (7, "snow", "雪地", True, 0.20, 0.20, 0.85),
         }
-        self.assertEqual(len({values[0] for values in expected.values()}), 7)
-        self.assertEqual(len({values[1] for values in expected.values()}), 7)
+        self.assertEqual(len({values[0] for values in expected.values()}), 8)
+        self.assertEqual(len({values[1] for values in expected.values()}), 8)
         for terrain_class, values in expected.items():
             terrain_id, key, name, walkable, integrity, local, base = values
             spec = terrain_class().spec
@@ -108,6 +115,7 @@ class TerrainModuleContractTests(unittest.TestCase):
                 "wetland": COMPATIBILITY_HIGH,
                 "stream": COMPATIBILITY_HIGH,
                 "tundra": COMPATIBILITY_HIGH,
+                "snow": COMPATIBILITY_HIGH,
             },
             OceanTerrain: {},
             RiverTerrain: {
@@ -129,6 +137,9 @@ class TerrainModuleContractTests(unittest.TestCase):
                 "river": COMPATIBILITY_LOW,
             },
             TundraTerrain: {
+                "grass": COMPATIBILITY_HIGH,
+            },
+            SnowTerrain: {
                 "grass": COMPATIBILITY_HIGH,
             },
         }
@@ -190,6 +201,7 @@ class TerrainModuleContractTests(unittest.TestCase):
             "GreatRiverTerrain",
             "OceanTerrain",
             "RiverTerrain",
+            "SnowTerrain",
             "StreamTerrain",
             "TundraTerrain",
             "WetlandTerrain",

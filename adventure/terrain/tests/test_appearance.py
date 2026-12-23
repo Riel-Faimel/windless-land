@@ -20,6 +20,7 @@ EXPECTED_TERRAINS = {
     4: ("great_river", 1.0),
     5: ("ocean", 1.0),
     6: ("tundra", 1.0),
+    7: ("snow", 1.0),
 }
 
 

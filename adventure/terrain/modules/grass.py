@@ -30,6 +30,7 @@ class GrassTerrain:
             "wetland": COMPATIBILITY_HIGH,
             "stream": COMPATIBILITY_HIGH,
             "tundra": COMPATIBILITY_HIGH,
+            "snow": COMPATIBILITY_HIGH,
         },
     )
 

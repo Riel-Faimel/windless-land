@@ -18,6 +18,7 @@ _SYMBOLS = {
     "great_river": "J",
     "ocean": "~",
     "tundra": "t",
+    "snow": "*",
 }
 
 

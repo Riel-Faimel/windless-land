@@ -412,7 +412,7 @@ class TilePaintingTests(_QtTestCase):
             for terrain_id, appearance in self.appearances.items()
             for variant in range(len(appearance.palette))
         }
-        self.assertEqual(len(expected), 28)
+        self.assertEqual(len(expected), 32)
         self.assertEqual(set(self.canvas._tile_pixmaps), expected)
         self.assertTrue(
             all(not pixmap.isNull() for pixmap in self.canvas._tile_pixmaps.values())
@@ -438,11 +438,20 @@ class TilePaintingTests(_QtTestCase):
             images_by_style[appearance.style] = tuple(images)
         self.assertEqual(
             set(images_by_style),
-            {"grass", "river", "wetland", "stream", "great_river", "ocean", "tundra"},
+            {
+                "grass",
+                "river",
+                "wetland",
+                "stream",
+                "great_river",
+                "ocean",
+                "tundra",
+                "snow",
+            },
         )
         self.assertEqual(
             len(set(images_by_style.values())),
-            7,
+            8,
             "terrain styles are not visually distinct",
         )
 
