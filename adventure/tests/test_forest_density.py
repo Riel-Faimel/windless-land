@@ -290,7 +290,7 @@ class ForestDensityWorldTests(unittest.TestCase):
                     module, _variant = world.chunk_manager.registry.decode(
                         world.chunk_manager.tile_code(x, y)
                     )
-                    if module.spec.key in ("grass", "tundra"):
+                    if module.spec.key in ("grass", "tundra", "snow"):
                         allowed += 1
                         self.assertEqual(
                             tree_probability(
@@ -300,8 +300,9 @@ class ForestDensityWorldTests(unittest.TestCase):
                             ),
                             0.0,
                         )
-            # The polar origin is not all snow: open ground is present, yet the
-            # climate envelope leaves it treeless.
+            # After the terrain habitat gates, the polar origin is snow rather
+            # than grass. Snow never hosts trees and its climate suitability is
+            # zero.
             self.assertGreater(allowed, 0)
             self.assertEqual(
                 [entity for entity in world.entities if entity.entity_kind == "tree"],

@@ -490,11 +490,11 @@ class WorldBodyTests(unittest.TestCase):
         # The injected RNG always fails the opportunistic flu roll, so this
         # test isolates the health recovery path from a concurrent flu.
         world = World(
-            seed="performance",
+            seed="forest-warm-197",
             save_path=self.path,
             actors=[Actor("a", "human", "A", 0, 0, 0)],
             bodies=BodyStore(
-                seed="performance",
+                seed="forest-warm-197",
                 rng_factory=lambda key: _NoInfectionRandom(),
             ),
         )
