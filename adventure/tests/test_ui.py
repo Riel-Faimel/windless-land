@@ -57,6 +57,7 @@ from adventure.ui import (
     _MAP_LEGEND_MARKERS,
     _paint_map_marker,
     _path_cells,
+    _sleep_quality_label,
     apply_dark_theme,
     solar_tint_alpha,
     solar_tint_gradient,
@@ -1066,6 +1067,9 @@ class _SurvivalWorld(_FakeWorld):
         campfires=(),
         resting: bool = False,
         allow_rest: bool = True,
+        sleeping: bool = False,
+        sleep_quality: float | None = None,
+        allow_sleep: bool = True,
         inventory=None,
         use_result=None,
     ) -> None:
@@ -1075,11 +1079,35 @@ class _SurvivalWorld(_FakeWorld):
         self.campfire_count = len(self.campfires)
         self.resting = resting
         self.allow_rest = allow_rest
+        self.sleeping = sleeping
+        self.sleep_quality = sleep_quality
+        self.allow_sleep = allow_sleep
         self.inventory = inventory if inventory is not None else empty_inventory()
         self.use_result = use_result
 
     def command(self, command: dict) -> dict:
         action = command.get("action")
+        if action == "sleep":
+            self.commands.append(dict(command))
+            requested = command.get("sleeping") is True
+            if requested and not self.allow_sleep:
+                # Same shape a future server rejection could use; the UI must
+                # still show a readable refusal and stay awake.
+                return {
+                    "actorId": self.actor_id,
+                    "action": "sleep",
+                    "result": {"sleeping": False, "reason": "downed"},
+                }
+            self.sleeping = requested
+            result: dict = {"sleeping": requested}
+            if requested:
+                self.resting = False
+                result["sleepQuality"] = (
+                    0.8 if self.sleep_quality is None else self.sleep_quality
+                )
+            else:
+                self.sleep_quality = None
+            return {"actorId": self.actor_id, "action": "sleep", "result": result}
         if action == "use_item":
             self.commands.append(dict(command))
             result = (
@@ -1120,7 +1148,7 @@ class SurvivalUiTests(_QtTestCase):
         self.actor = _actor("self", kind="human", name="我", x=0, y=0)
         self.body = _survival_body(
             conditions=(
-                SimpleNamespace(key="flu", name="感冒", phase="symptomatic"),
+                SimpleNamespace(key="flu", name="流感", phase="symptomatic"),
             ),
             symptoms=("发热", "咳嗽"),
         )
@@ -1293,6 +1321,145 @@ class SurvivalUiTests(_QtTestCase):
         self._send_key(Qt.Key.Key_R, autorepeat=True)
         self.assertEqual(len(self._commands("rest")), count)
 
+    def test_ctrl_r_toggles_sleep_and_reports_quality(self) -> None:
+        self.world.sleep_quality = 0.8
+        self.assertFalse(self.world.sleeping)
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("sleep")[-1], {"action": "sleep", "sleeping": True}
+        )
+        self.assertTrue(self.world.sleeping)
+        self.assertFalse(self.world.resting)
+        self.assertIn("开始睡眠", self.window.hint_label.text())
+        self.assertIn("质量 好", self.window.hint_label.text())
+        self.assertEqual(
+            self.window.body_panel.symptom_label.text(),
+            "睡眠中 · 质量 好 · 症状：发热、咳嗽",
+        )
+        self.assertTrue(self.window.body_panel.rest_label.isHidden())
+
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("sleep")[-1], {"action": "sleep", "sleeping": False}
+        )
+        self.assertFalse(self.world.sleeping)
+        self.assertIsNone(self.world.sleep_quality)
+        self.assertIn("已醒来", self.window.hint_label.text())
+        self.assertEqual(
+            self.window.body_panel.symptom_label.text(), "症状：发热、咳嗽"
+        )
+
+        # Auto-repeat and non-exact modifier chords must not toggle sleep.
+        count = len(self._commands("sleep"))
+        self._send_key(
+            Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier, autorepeat=True
+        )
+        self._send_key(
+            Qt.Key.Key_R,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        self._send_key(
+            Qt.Key.Key_R,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+        )
+        self._send_key(Qt.Key.Key_R, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(len(self._commands("sleep")), count)
+
+    def test_sleep_refusal_is_readable_and_keeps_awake_state(self) -> None:
+        self.world.allow_sleep = False
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("sleep")[-1], {"action": "sleep", "sleeping": True}
+        )
+        self.assertFalse(self.world.sleeping)
+        self.assertIn("无法睡眠", self.window.hint_label.text())
+        self.assertNotIn("睡眠中", self.window.body_panel.symptom_label.text())
+        self.assertEqual(
+            self.window.body_panel.symptom_label.text(), "症状：发热、咳嗽"
+        )
+
+    def test_sleep_quality_label_bands(self) -> None:
+        for quality, label in (
+            (1.0, "好"),
+            (0.75, "好"),
+            (0.7499, "一般"),
+            (0.45, "一般"),
+            (0.4499, "差"),
+            (0.0, "差"),
+        ):
+            self.assertEqual(_sleep_quality_label(quality), label)
+            self.window.body_panel.set_body(
+                self.body, False, True, quality
+            )
+            self.assertTrue(
+                self.window.body_panel.symptom_label.text().startswith(
+                    f"睡眠中 · 质量 {label}"
+                )
+            )
+        for invalid in (None, "good", True, float("nan"), float("inf")):
+            self.assertIsNone(_sleep_quality_label(invalid))
+        panel = self.window.body_panel
+        panel.set_body(self.body, False, True, None)
+        self.assertEqual(
+            panel.symptom_label.text(), "睡眠中 · 症状：发热、咳嗽"
+        )
+        self.assertEqual(len(panel._need_value_labels), 5)
+        self.assertEqual(
+            list(panel._need_value_labels),
+            ["hydration", "nutrition", "bodyTemperatureC", "energy", "morale"],
+        )
+
+    def test_closed_symptom_line_mentions_sleep_and_rest_is_distinct(self) -> None:
+        panel = self.window.body_panel
+        self.assertFalse(panel.is_expanded())
+        self.world.body = _survival_body()
+        self.world.sleeping = True
+        self.world.sleep_quality = 0.9
+        self.window._refresh_hud()
+        self.app.processEvents()
+        self.assertTrue(panel.details_widget.isHidden())
+        self.assertTrue(panel.title_label.isHidden())
+        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 好")
+        self.assertTrue(panel.rest_label.isHidden())
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_H)
+        self.app.processEvents()
+        self.assertTrue(panel.is_expanded())
+        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 好")
+        self.assertEqual(
+            list(panel._need_value_labels),
+            ["hydration", "nutrition", "bodyTemperatureC", "energy", "morale"],
+        )
+        # The sleep state is shown on the compact strip; it is not a new need.
+        for label in panel._need_name_labels.values():
+            self.assertNotIn("睡眠", label.text())
+
+        self.world.sleep_quality = 0.5
+        self.window._refresh_body_panel()
+        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 一般")
+        self.world.sleep_quality = 0.1
+        self.window._refresh_body_panel()
+        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 差")
+
+        # Waking and resting again uses the pre-existing resting chip only.
+        self.world.sleeping = False
+        self.world.sleep_quality = None
+        self.world.resting = True
+        self.window._refresh_hud()
+        self.app.processEvents()
+        self.assertEqual(panel.symptom_label.text(), "状态尚可")
+        self.assertFalse(panel.rest_label.isHidden())
+        self.assertEqual(panel.rest_label.text(), "休息中")
+
     def test_h_toggles_details_and_symptom_strip_never_shows_hidden_health(
         self,
     ) -> None:
@@ -1330,7 +1497,7 @@ class SurvivalUiTests(_QtTestCase):
         self.assertEqual(panel._need_value_labels["bodyTemperatureC"].text(), "36.5")
         self.assertEqual(panel._need_value_labels["energy"].text(), "83.0")
         self.assertEqual(panel._need_value_labels["morale"].text(), "61.0")
-        self.assertEqual(panel.condition_label.text(), "疾病：感冒 · 症状期")
+        self.assertEqual(panel.condition_label.text(), "疾病：流感 · 症状期")
         self.assertEqual(panel.symptom_label.text(), "症状：发热、咳嗽")
         all_text = " ".join(label.text() for label in panel.findChildren(QLabel))
         self.assertNotIn("健康", all_text)
@@ -1381,6 +1548,15 @@ class SurvivalUiTests(_QtTestCase):
         self.assertEqual(
             world.commands[-1], {"action": "rest", "resting": True}
         )
+        # Worlds that never exposed sleeping state still default to awake and
+        # handle Ctrl+R without AttributeError.
+        QTest.keyClick(
+            window.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            world.commands[-1], {"action": "sleep", "sleeping": True}
+        )
         self.assertFalse(window.canvas.grab().isNull())
         window.close()
         self.app.processEvents()
@@ -1396,11 +1572,15 @@ class SurvivalUiTests(_QtTestCase):
         self.assertEqual(chat.text(), "frh123")
         QTest.keyClick(chat, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
         QTest.keyClick(chat, Qt.Key.Key_1, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(chat, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier)
         self.app.processEvents()
         self.assertEqual(self._commands("use_item"), [])
         self.assertEqual(self._commands("rest"), [])
+        self.assertEqual(self._commands("sleep"), [])
+        self.assertEqual(chat.text(), "frh123")
         self.assertEqual(self.window.selected_hand_slots, {"right": 0, "left": 0})
         self.assertFalse(self.window.body_panel.is_expanded())
+        self.assertFalse(self.world.sleeping)
         self.assertTrue(self.window._chat_active)
 
         QTest.keyClick(chat, Qt.Key.Key_Escape)
@@ -1409,6 +1589,14 @@ class SurvivalUiTests(_QtTestCase):
         QTest.keyClick(self.canvas, Qt.Key.Key_H)
         self.app.processEvents()
         self.assertTrue(self.window.body_panel.is_expanded())
+
+        # Once chat releases the keyboard, Ctrl+R works again on the canvas.
+        QTest.keyClick(self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("sleep")[-1], {"action": "sleep", "sleeping": True}
+        )
+        self.assertTrue(self.world.sleeping)
 
     def test_map_dialog_blocks_new_survival_handlers(self) -> None:
         QTest.keyClick(self.canvas, Qt.Key.Key_M)
@@ -1419,14 +1607,17 @@ class SurvivalUiTests(_QtTestCase):
 
         self.window._use_hand("right")
         self.window._toggle_rest()
+        self.window._toggle_sleep()
         self.window._toggle_body_panel()
         QTest.keyClick(map_window, Qt.Key.Key_F)
         QTest.keyClick(map_window, Qt.Key.Key_R)
+        QTest.keyClick(map_window, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier)
         QTest.keyClick(map_window, Qt.Key.Key_H)
         self.app.processEvents()
         self.assertEqual(self.world.commands, [])
         self.assertFalse(self.window._body_panel_open)
         self.assertFalse(self.window.body_panel.is_expanded())
+        self.assertEqual(self._commands("sleep"), [])
         map_window.close()
         self.app.processEvents()
 
@@ -2120,6 +2311,8 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("M 地图", self.window.hint_label.text())
         self.assertIn("C 区块边界", self.window.hint_label.text())
         self.assertIn("H 身体", self.window.hint_label.text())
+        self.assertIn("R 休息", self.window.hint_label.text())
+        self.assertIn("Ctrl+R 睡眠", self.window.hint_label.text())
         self.assertFalse(hasattr(self.window, "map_button"))
         self.assertFalse(hasattr(self.window, "chunk_button"))
         with patch("adventure.ui.QMessageBox.information") as information:
@@ -2132,6 +2325,9 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("Esc", text)
         self.assertIn("Ctrl+1", text)
         self.assertIn("Ctrl+F", text)
+        self.assertIn("Ctrl+R 睡眠", text)
+        self.assertIn("流感", text)
+        self.assertNotIn("感冒", text)
         self.assertIn("H：", text)
 
 

@@ -98,7 +98,8 @@ _STRUCTURE_MAP_MARKERS = {
 WINDOW_TITLE = "冒险世界"
 HINT_TEXT = (
     "方向键 / WASD 移动 · E 采集 · F / Ctrl+F 使用 · 1-3 / Ctrl+1-3 选槽 · "
-    "R 休息 · H 身体 · Tab / I 背包 · Enter 聊天 · M 地图 · C 区块边界 · F1 帮助"
+    "R 休息 · Ctrl+R 睡眠 · H 身体 · Tab / I 背包 · Enter 聊天 · M 地图 · "
+    "C 区块边界 · F1 帮助"
 )
 INVENTORY_SLOT_SIZE = 42
 INVENTORY_SLOT_GAP = 5
@@ -706,6 +707,21 @@ _BODY_PHASE_LABELS = {
     "symptomatic": "症状期",
     "recovering": "恢复期",
 }
+#: Readable sleep quality bands (server value 0..1): good / fair / poor.
+_SLEEP_QUALITY_GOOD = 0.75
+_SLEEP_QUALITY_FAIR = 0.45
+
+
+def _sleep_quality_label(value: object) -> str | None:
+    """Map the visible ``sleepQuality`` number to 好 / 一般 / 差."""
+    number = _finite_body_number(value)
+    if number is None:
+        return None
+    if number >= _SLEEP_QUALITY_GOOD:
+        return "好"
+    if number >= _SLEEP_QUALITY_FAIR:
+        return "一般"
+    return "差"
 
 
 def _body_field(body: object, name: str, default=None):
@@ -731,9 +747,10 @@ class BodyStatusPanel(QFrame):
     """Compact top-left body overlay.
 
     While collapsed it paints exactly one line: the current readable symptoms,
-    or the neutral ``状态尚可`` when there are none.  Expanding (H) adds the
-    five public needs and active conditions.  The hidden health aggregate is
-    never part of the public payload and is never drawn here.
+    the visible sleep state (``睡眠中 · 质量 好/一般/差``), or the neutral
+    ``状态尚可`` when there are none.  Expanding (H) adds the five public needs
+    and active conditions.  The hidden health aggregate is never part of the
+    public payload and is never drawn here.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -743,6 +760,7 @@ class BodyStatusPanel(QFrame):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.expanded = False
         self._resting = False
+        self._sleeping = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(9, 5, 9, 6)
@@ -810,7 +828,13 @@ class BodyStatusPanel(QFrame):
         self.set_expanded(False)
         self.set_body(None, False)
 
-    def set_body(self, body: object | None, resting: bool = False) -> None:
+    def set_body(
+        self,
+        body: object | None,
+        resting: bool = False,
+        sleeping: bool = False,
+        sleep_quality: object = None,
+    ) -> None:
         raw_needs = _body_field(body, "needs", None)
         if not isinstance(raw_needs, dict):
             raw_needs = {}
@@ -830,9 +854,23 @@ class BodyStatusPanel(QFrame):
                     and symptom.strip() not in symptoms
                 ):
                     symptoms.append(symptom.strip())
-        if symptoms:
-            symptom_text = "症状：" + "、".join(symptoms)
-            symptom_accessible = "身体症状：" + "、".join(symptoms)
+        symptom_list = "、".join(symptoms)
+        if sleeping:
+            quality_label = _sleep_quality_label(sleep_quality)
+            sleep_text = (
+                "睡眠中" if quality_label is None else f"睡眠中 · 质量 {quality_label}"
+            )
+            if symptoms:
+                symptom_text = sleep_text + " · 症状：" + symptom_list
+                symptom_accessible = (
+                    "身体状态：" + sleep_text + "；身体症状：" + symptom_list
+                )
+            else:
+                symptom_text = sleep_text
+                symptom_accessible = "身体状态：" + sleep_text
+        elif symptoms:
+            symptom_text = "症状：" + symptom_list
+            symptom_accessible = "身体症状：" + symptom_list
         else:
             symptom_text = "状态尚可"
             symptom_accessible = "身体症状：无"
@@ -858,6 +896,7 @@ class BodyStatusPanel(QFrame):
         self.condition_label.setText(condition_text)
         self.condition_label.setAccessibleName(condition_text)
         self._resting = bool(resting)
+        self._sleeping = bool(sleeping)
         self.rest_label.setVisible(self._resting)
         self.adjustSize()
 
@@ -2060,6 +2099,7 @@ class GameCanvas(QWidget):
     handSelectionChanged = Signal(str, int)
     useItemRequested = Signal(str)
     restToggleRequested = Signal()
+    sleepToggleRequested = Signal()
     bodyPanelToggled = Signal()
     mapRequested = Signal()
     chatRequested = Signal()
@@ -2396,6 +2436,11 @@ class GameCanvas(QWidget):
                 event.accept()
                 if not event.isAutoRepeat():
                     self.useItemRequested.emit("left")
+                return
+            if key == Qt.Key.Key_R:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.sleepToggleRequested.emit()
                 return
             key_value = int(key)
             if int(Qt.Key.Key_1) <= key_value < int(Qt.Key.Key_1) + HAND_SIZE:
@@ -4851,6 +4896,7 @@ class MainWindow(QMainWindow):
         self.canvas.handSelectionChanged.connect(self._select_hand_slot)
         self.canvas.useItemRequested.connect(self._use_hand)
         self.canvas.restToggleRequested.connect(self._toggle_rest)
+        self.canvas.sleepToggleRequested.connect(self._toggle_sleep)
 
     def _build_hand_group(self, parent: QWidget, hand: str) -> QWidget:
         """Create one labelled 3-slot hand group and store its widgets."""
@@ -5249,6 +5295,7 @@ class MainWindow(QMainWindow):
         add_inventory_action("F", lambda _checked=False: self._use_hand("right"))
         add_inventory_action("Ctrl+F", lambda _checked=False: self._use_hand("left"))
         add_inventory_action("R", lambda _checked=False: self._toggle_rest())
+        add_inventory_action("Ctrl+R", lambda _checked=False: self._toggle_sleep())
         add_inventory_action("H", lambda _checked=False: self._toggle_body_panel())
 
     # -------------------------------------------------------------- state
@@ -5360,6 +5407,34 @@ class MainWindow(QMainWindow):
             elif resting is False:
                 self._show_hint("已停止休息", color="#a9e6bf")
             return
+        if action == "sleep":
+            sleeping = result.get("sleeping")
+            if isinstance(sleeping, bool):
+                # The command result is authoritative for the next Ctrl+R
+                # toggle, so apply it before the next view refresh arrives.
+                self.world.sleeping = sleeping
+                self.world.sleep_quality = (
+                    _finite_body_number(result.get("sleepQuality"))
+                    if sleeping
+                    else None
+                )
+                if sleeping:
+                    # Sleeping and resting are mutually exclusive server-side.
+                    self.world.resting = False
+                self._refresh_body_panel()
+            if sleeping is True:
+                quality_label = _sleep_quality_label(result.get("sleepQuality"))
+                hint = "开始睡眠"
+                if quality_label is not None:
+                    hint += f" · 质量 {quality_label}"
+                self._show_hint(hint, color="#a9e6bf")
+            elif result.get("reason") == "downed":
+                self._show_hint("无法睡眠：当前状态无法行动")
+            elif sleeping is False:
+                self._show_hint("已醒来", color="#a9e6bf")
+            else:
+                self._show_hint("无法睡眠：服务端未确认睡眠状态")
+            return
         if action == "inventory_move":
             if result.get("moved"):
                 self._show_hint("已移动物品", color="#a9e6bf")
@@ -5369,7 +5444,10 @@ class MainWindow(QMainWindow):
 
     def _on_session_command_result(self, action, payload, error) -> None:
         if error is not None:
-            self._show_hint(f"操作失败：{error}")
+            if action == "sleep":
+                self._show_hint(f"无法睡眠：{error}")
+            else:
+                self._show_hint(f"操作失败：{error}")
             if action == "say":
                 self._show_chat_status(f"聊天发送失败：{error}", error=True)
         else:
@@ -5475,6 +5553,34 @@ class MainWindow(QMainWindow):
             self.canvas.setFocus()
             return
         self._show_command_result("rest", response)
+        self._refresh_after_command()
+        self.canvas.setFocus()
+
+    def _toggle_sleep(self) -> None:
+        """Ask the server to sleep or wake; sleep is allowed anywhere."""
+        if self._game_input_blocked():
+            return
+        target = not bool(getattr(self.world, "sleeping", False))
+        command = {"action": "sleep", "sleeping": target}
+        if self.session is not None:
+            try:
+                self.session.queue_command(command)
+            except (RuntimeError, ValueError) as error:
+                self._show_hint(f"无法睡眠：{error}")
+            else:
+                self._show_hint(
+                    "正在请求开始睡眠…" if target else "正在请求醒来…",
+                    color="#cfe3d5",
+                )
+            self.canvas.setFocus()
+            return
+        try:
+            response = self.world.command(command)
+        except (WorldError, OSError) as error:
+            self._show_hint(f"无法睡眠：{error}")
+            self.canvas.setFocus()
+            return
+        self._show_command_result("sleep", response)
         self._refresh_after_command()
         self.canvas.setFocus()
 
@@ -5640,6 +5746,8 @@ class MainWindow(QMainWindow):
         panel.set_body(
             getattr(self.world, "body", None),
             bool(getattr(self.world, "resting", False)),
+            bool(getattr(self.world, "sleeping", False)),
+            getattr(self.world, "sleep_quality", None),
         )
         panel.set_expanded(self._body_panel_open)
         self._position_body_panel()
@@ -5814,13 +5922,14 @@ class MainWindow(QMainWindow):
             "操作说明",
             "方向键或 WASD：移动一格；按住可连续移动，同时按住两个方向可斜向移动\n"
             "Enter：打开附近公开聊天对话框；输入文字后 Enter 发送（发送后保留输入框，可继续输入），Esc 关闭并返回游戏\n"
-            "  输入框有焦点时，字母、数字、E、F、R、H、M 等会正常输入文字，不会触发行走或物品栏等快捷键\n"
+            "  输入框有焦点时，字母、数字、E、F、R、H、M 等会正常输入文字，Ctrl+R 等快捷键不会触发游戏动作\n"
             "E：采集身边一个目标（花簇、树莓或枯枝），附近有干净水域时可饮水；从当前格开始再检查相邻 8 格\n"
             "Tab 或 I：打开/关闭 27 格背包\n"
             "1 / 2 / 3：选择右手第 1-3 格；Ctrl+1 / Ctrl+2 / Ctrl+3：选择左手第 1-3 格\n"
             "F：使用当前右手格；Ctrl+F：使用当前左手格（吃树莓/花簇，或用 3 根枯枝点燃篝火）\n"
             "R：在篝火旁开始/停止休息；附近没有篝火时服务端会拒绝并在底部提示\n"
-            "H：展开/收起左上角身体状态（水分、饱食、体温 °C、精力、精神及感冒等状况；不显示隐藏生命）\n"
+            "Ctrl+R 睡眠：开始/停止睡眠（随处可睡；与休息互斥；移动、采集、使用物品、休息会先醒来；质量显示在左上角）\n"
+            "H：展开/收起左上角身体状态（水分、饱食、体温 °C、精力、精神及流感等状况；不显示隐藏生命）\n"
             "点击物品格：先点来源格再点目标格，整堆移动（可在右手、左手、背包间互移）；同物品合并到堆叠上限，不同物品交换\n"
             f"M：打开/关闭本地地图（以玩家为中心显示 {MAP_VIEW_MAX_WIDTH}×{MAP_VIEW_MAX_HEIGHT} 格，"
             "地图窗口内按 M 或 Esc 关闭，并会自动刷新）\n"
