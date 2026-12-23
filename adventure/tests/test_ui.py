@@ -27,6 +27,7 @@ from adventure.client import (
 )
 from adventure.client_session import ClientSession
 from adventure.ecology import ECOLOGY_VERSION
+from adventure.errors import WorldError
 from adventure.inventory import HAND_SIZE, empty_inventory
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.solar import (
@@ -1069,6 +1070,8 @@ class _SurvivalWorld(_FakeWorld):
         allow_rest: bool = True,
         sleeping: bool = False,
         sleep_quality: float | None = None,
+        sleep_elapsed: float = 0.0,
+        sleep_can_wake: bool = False,
         allow_sleep: bool = True,
         inventory=None,
         use_result=None,
@@ -1081,6 +1084,8 @@ class _SurvivalWorld(_FakeWorld):
         self.allow_rest = allow_rest
         self.sleeping = sleeping
         self.sleep_quality = sleep_quality
+        self.sleep_elapsed = sleep_elapsed
+        self.sleep_can_wake = sleep_can_wake
         self.allow_sleep = allow_sleep
         self.inventory = inventory if inventory is not None else empty_inventory()
         self.use_result = use_result
@@ -1098,15 +1103,36 @@ class _SurvivalWorld(_FakeWorld):
                     "action": "sleep",
                     "result": {"sleeping": False, "reason": "downed"},
                 }
-            self.sleeping = requested
-            result: dict = {"sleeping": requested}
             if requested:
+                self.sleeping = True
                 self.resting = False
-                result["sleepQuality"] = (
+                self.sleep_quality = (
                     0.8 if self.sleep_quality is None else self.sleep_quality
                 )
+                self.sleep_elapsed = 0.0
+                self.sleep_can_wake = False
+                result: dict = {
+                    "sleeping": True,
+                    "sleepElapsed": 0.0,
+                    "sleepCanWake": False,
+                    "sleepQuality": self.sleep_quality,
+                }
             else:
+                if self.sleeping and not self.sleep_can_wake:
+                    # The real server rejects an early wake with WorldError and
+                    # leaves the actor asleep.
+                    raise WorldError(
+                        "睡眠至少需要 4.0 游戏小时，还差 2.0 游戏小时"
+                    )
+                self.sleeping = False
                 self.sleep_quality = None
+                self.sleep_elapsed = 0.0
+                self.sleep_can_wake = False
+                result = {
+                    "sleeping": False,
+                    "sleepElapsed": 0.0,
+                    "sleepCanWake": False,
+                }
             return {"actorId": self.actor_id, "action": "sleep", "result": result}
         if action == "use_item":
             self.commands.append(dict(command))
@@ -1334,13 +1360,50 @@ class SurvivalUiTests(_QtTestCase):
         self.assertTrue(self.world.sleeping)
         self.assertFalse(self.world.resting)
         self.assertIn("开始睡眠", self.window.hint_label.text())
+        self.assertIn("至少 4.0 游戏小时", self.window.hint_label.text())
         self.assertIn("质量 好", self.window.hint_label.text())
         self.assertEqual(
             self.window.body_panel.symptom_label.text(),
-            "睡眠中 · 质量 好 · 症状：发热、咳嗽",
+            "睡眠中 · 质量 好 · 已睡 0.0/4.0 游戏小时 · 症状：发热、咳嗽",
         )
         self.assertTrue(self.window.body_panel.rest_label.isHidden())
 
+        # An early Ctrl+R still sends sleep:false, but the server refuses and
+        # keeps the actor asleep.  The UI must not optimistically wake or show
+        # the misleading "无法睡眠" message.
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("sleep")[-1], {"action": "sleep", "sleeping": False}
+        )
+        self.assertTrue(self.world.sleeping)
+        self.assertAlmostEqual(self.world.sleep_quality, 0.8)
+        self.assertIn("还不能醒来：", self.window.hint_label.text())
+        self.assertIn("睡眠至少需要 4.0 游戏小时", self.window.hint_label.text())
+        self.assertNotIn("无法睡眠", self.window.hint_label.text())
+        self.assertEqual(
+            self.window.body_panel.symptom_label.text(),
+            "睡眠中 · 质量 好 · 已睡 0.0/4.0 游戏小时 · 症状：发热、咳嗽",
+        )
+
+        # Progress refreshes from the world snapshot without another command.
+        self.world.sleep_elapsed = 1.2
+        self.window._refresh_body_panel()
+        self.assertEqual(
+            self.window.body_panel.symptom_label.text(),
+            "睡眠中 · 质量 好 · 已睡 1.2/4.0 游戏小时 · 症状：发热、咳嗽",
+        )
+        self.world.sleep_elapsed = 4.0
+        self.world.sleep_can_wake = True
+        self.window._refresh_body_panel()
+        self.assertEqual(
+            self.window.body_panel.symptom_label.text(),
+            "睡眠中 · 质量 好 · 已睡满，可按 Ctrl+R 醒来 · 症状：发热、咳嗽",
+        )
+
+        # After the minimum the same Ctrl+R wakes successfully.
         QTest.keyClick(
             self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
         )
@@ -1350,6 +1413,8 @@ class SurvivalUiTests(_QtTestCase):
         )
         self.assertFalse(self.world.sleeping)
         self.assertIsNone(self.world.sleep_quality)
+        self.assertEqual(self.world.sleep_elapsed, 0.0)
+        self.assertFalse(self.world.sleep_can_wake)
         self.assertIn("已醒来", self.window.hint_label.text())
         self.assertEqual(
             self.window.body_panel.symptom_label.text(), "症状：发热、咳嗽"
@@ -1398,19 +1463,36 @@ class SurvivalUiTests(_QtTestCase):
         ):
             self.assertEqual(_sleep_quality_label(quality), label)
             self.window.body_panel.set_body(
-                self.body, False, True, quality
+                self.body,
+                False,
+                True,
+                quality,
+                sleep_elapsed=1.2,
+                sleep_can_wake=False,
             )
             self.assertTrue(
                 self.window.body_panel.symptom_label.text().startswith(
                     f"睡眠中 · 质量 {label}"
                 )
             )
+            self.assertIn(
+                "已睡 1.2/4.0 游戏小时",
+                self.window.body_panel.symptom_label.text(),
+            )
         for invalid in (None, "good", True, float("nan"), float("inf")):
             self.assertIsNone(_sleep_quality_label(invalid))
         panel = self.window.body_panel
-        panel.set_body(self.body, False, True, None)
+        panel.set_body(
+            self.body,
+            False,
+            True,
+            None,
+            sleep_elapsed=1.2,
+            sleep_can_wake=False,
+        )
         self.assertEqual(
-            panel.symptom_label.text(), "睡眠中 · 症状：发热、咳嗽"
+            panel.symptom_label.text(),
+            "睡眠中 · 已睡 1.2/4.0 游戏小时 · 症状：发热、咳嗽",
         )
         self.assertEqual(len(panel._need_value_labels), 5)
         self.assertEqual(
@@ -1424,17 +1506,25 @@ class SurvivalUiTests(_QtTestCase):
         self.world.body = _survival_body()
         self.world.sleeping = True
         self.world.sleep_quality = 0.9
+        self.world.sleep_elapsed = 1.2
+        self.world.sleep_can_wake = False
         self.window._refresh_hud()
         self.app.processEvents()
         self.assertTrue(panel.details_widget.isHidden())
         self.assertTrue(panel.title_label.isHidden())
-        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 好")
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 好 · 已睡 1.2/4.0 游戏小时",
+        )
         self.assertTrue(panel.rest_label.isHidden())
 
         QTest.keyClick(self.canvas, Qt.Key.Key_H)
         self.app.processEvents()
         self.assertTrue(panel.is_expanded())
-        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 好")
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 好 · 已睡 1.2/4.0 游戏小时",
+        )
         self.assertEqual(
             list(panel._need_value_labels),
             ["hydration", "nutrition", "bodyTemperatureC", "energy", "morale"],
@@ -1445,14 +1535,51 @@ class SurvivalUiTests(_QtTestCase):
 
         self.world.sleep_quality = 0.5
         self.window._refresh_body_panel()
-        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 一般")
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 一般 · 已睡 1.2/4.0 游戏小时",
+        )
         self.world.sleep_quality = 0.1
         self.window._refresh_body_panel()
-        self.assertEqual(panel.symptom_label.text(), "睡眠中 · 质量 差")
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 差 · 已睡 1.2/4.0 游戏小时",
+        )
+
+        # Server sleepCanWake is authoritative when present: elapsed alone
+        # does not override an explicit False.
+        self.world.sleep_elapsed = 4.0
+        self.world.sleep_can_wake = True
+        self.window._refresh_body_panel()
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 差 · 已睡满，可按 Ctrl+R 醒来",
+        )
+        self.world.sleep_can_wake = False
+        self.window._refresh_body_panel()
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 差 · 已睡 4.0/4.0 游戏小时",
+        )
+        # Legacy/watcher states without a boolean fall back to elapsed >= 4h.
+        self.world.sleep_can_wake = None
+        self.window._refresh_body_panel()
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 差 · 已睡满，可按 Ctrl+R 醒来",
+        )
+        self.world.sleep_elapsed = 2.0
+        self.window._refresh_body_panel()
+        self.assertEqual(
+            panel.symptom_label.text(),
+            "睡眠中 · 质量 差 · 已睡 2.0/4.0 游戏小时",
+        )
 
         # Waking and resting again uses the pre-existing resting chip only.
         self.world.sleeping = False
         self.world.sleep_quality = None
+        self.world.sleep_elapsed = 0.0
+        self.world.sleep_can_wake = False
         self.world.resting = True
         self.window._refresh_hud()
         self.app.processEvents()
@@ -2313,6 +2440,10 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("H 身体", self.window.hint_label.text())
         self.assertIn("R 休息", self.window.hint_label.text())
         self.assertIn("Ctrl+R 睡眠", self.window.hint_label.text())
+        self.assertIn("至少 4 游戏小时", self.window.hint_label.text())
+        self.assertIn("4 分钟", self.window.hint_label.text())
+        self.assertIn("睡满后按 Ctrl+R 醒来", self.window.hint_label.text())
+        self.assertIn("精力恢复强", self.window.hint_label.text())
         self.assertFalse(hasattr(self.window, "map_button"))
         self.assertFalse(hasattr(self.window, "chunk_button"))
         with patch("adventure.ui.QMessageBox.information") as information:
@@ -2326,6 +2457,12 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("Ctrl+1", text)
         self.assertIn("Ctrl+F", text)
         self.assertIn("Ctrl+R 睡眠", text)
+        self.assertIn("休息不是睡眠", text)
+        self.assertIn("至少睡满 4 游戏小时", text)
+        self.assertIn("4 分钟", text)
+        self.assertIn("后可按 Ctrl+R 醒来", text)
+        self.assertIn("精力", text)
+        self.assertIn("很强", text)
         self.assertIn("流感", text)
         self.assertNotIn("感冒", text)
         self.assertIn("H：", text)

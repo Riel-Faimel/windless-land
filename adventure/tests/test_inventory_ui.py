@@ -590,10 +590,41 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertFalse(view["resting"])
         self.assertTrue(self.remote.sleeping)
         self.assertIsInstance(self.remote.sleep_quality, float)
+        self.assertEqual(self.remote.sleep_elapsed, 0.0)
+        self.assertFalse(self.remote.sleep_can_wake)
         self.assertIn("开始睡眠", self.window.hint_label.text())
         self.assertIn("睡眠中 · 质量", self.window.body_panel.symptom_label.text())
+        self.assertIn(
+            "已睡 0.0/4.0 游戏小时",
+            self.window.body_panel.symptom_label.text(),
+        )
         self.assertTrue(self.window.body_panel.rest_label.isHidden())
 
+        # R is a physical action: before 4 game hours the server refuses it
+        # and the actor stays asleep (no auto-wake).
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertIn("无法休息", self.window.hint_label.text())
+        self.assertIn(
+            "睡眠至少需要 4.0 游戏小时", self.window.hint_label.text()
+        )
+        view = self.world.view_snapshot(self.actor_id, 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertFalse(view["resting"])
+        self.assertTrue(self.remote.sleeping)
+
+        # After the minimum, R auto-wakes the sleeper first and then rests.
+        self.world._bodies.require(self.actor_id).sleep_elapsed = 4.0
+        with self.world._lock:
+            self.world._bump_revision(1)
+        self.window._poll_world()
+        self.app.processEvents()
+        self.assertTrue(self.remote.sleep_can_wake)
+        self.assertEqual(self.remote.sleep_elapsed, 4.0)
+        self.assertIn(
+            "已睡满，可按 Ctrl+R 醒来",
+            self.window.body_panel.symptom_label.text(),
+        )
         QTest.keyClick(self.canvas, Qt.Key.Key_R)
         self.app.processEvents()
         view = self.world.view_snapshot(self.actor_id, 5, 5)
@@ -621,10 +652,67 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertLessEqual(view["sleepQuality"], 1.0)
         self.assertTrue(self.remote.sleeping)
         self.assertAlmostEqual(self.remote.sleep_quality, view["sleepQuality"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
+        self.assertEqual(self.remote.sleep_elapsed, 0.0)
+        self.assertFalse(self.remote.sleep_can_wake)
         self.assertIn("开始睡眠", self.window.hint_label.text())
+        self.assertIn("至少 4.0 游戏小时", self.window.hint_label.text())
         self.assertIn("质量 ", self.window.hint_label.text())
         self.assertIn("睡眠中 · 质量 ", self.window.body_panel.symptom_label.text())
+        self.assertIn(
+            "已睡 0.0/4.0 游戏小时",
+            self.window.body_panel.symptom_label.text(),
+        )
 
+        # An early Ctrl+R sends sleep:false; the server refuses it and keeps
+        # the sleeper asleep.  Show "还不能醒来", never an optimistic wake.
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertIn("还不能醒来：", self.window.hint_label.text())
+        self.assertIn(
+            "睡眠至少需要 4.0 游戏小时", self.window.hint_label.text()
+        )
+        self.assertNotIn("无法睡眠", self.window.hint_label.text())
+        view = self.world.view_snapshot(self.actor_id, 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertIs(view["sleepCanWake"], False)
+        self.assertTrue(self.remote.sleeping)
+        self.assertIsInstance(self.remote.sleep_quality, float)
+        self.assertEqual(self.remote.sleep_elapsed, 0.0)
+        self.assertFalse(self.remote.sleep_can_wake)
+        self.assertIn(
+            "睡眠中", self.window.body_panel.symptom_label.text()
+        )
+
+        # View refreshes carry progress and update the strip without another
+        # sleep command.
+        self.world._bodies.require(self.actor_id).sleep_elapsed = 1.2
+        with self.world._lock:
+            self.world._bump_revision(1)
+        self.window._poll_world()
+        self.app.processEvents()
+        self.assertAlmostEqual(self.remote.sleep_elapsed, 1.2)
+        self.assertFalse(self.remote.sleep_can_wake)
+        self.assertIn(
+            "已睡 1.2/4.0 游戏小时",
+            self.window.body_panel.symptom_label.text(),
+        )
+        self.world._bodies.require(self.actor_id).sleep_elapsed = 4.0
+        with self.world._lock:
+            self.world._bump_revision(1)
+        self.window._poll_world()
+        self.app.processEvents()
+        self.assertTrue(self.remote.sleep_can_wake)
+        self.assertEqual(self.remote.sleep_elapsed, 4.0)
+        self.assertIn(
+            "已睡满，可按 Ctrl+R 醒来",
+            self.window.body_panel.symptom_label.text(),
+        )
+
+        # After 4 game hours Ctrl+R wakes successfully and clears progress.
         QTest.keyClick(
             self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
         )
@@ -632,8 +720,12 @@ class SyncInventoryUiTests(_ServerCase):
         view = self.world.view_snapshot(self.actor_id, 5, 5)
         self.assertFalse(view["sleeping"])
         self.assertIsNone(view["sleepQuality"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertFalse(self.remote.sleeping)
         self.assertIsNone(self.remote.sleep_quality)
+        self.assertEqual(self.remote.sleep_elapsed, 0.0)
+        self.assertFalse(self.remote.sleep_can_wake)
         self.assertIn("已醒来", self.window.hint_label.text())
         self.assertNotIn("睡眠中", self.window.body_panel.symptom_label.text())
 
@@ -907,8 +999,14 @@ class AsyncInventoryUiTests(_ServerCase):
         self.assertIn(
             "睡眠中 · 质量", self.window.body_panel.symptom_label.text()
         )
+        self.assertIn(
+            "已睡 0.0/4.0 游戏小时",
+            self.window.body_panel.symptom_label.text(),
+        )
         self.assertEqual(self.session.pending_commands, 0)
 
+        # An early wake is refused asynchronously: show "还不能醒来" with the
+        # server reason and keep the sleeping state (no optimistic wake).
         self.connection.command_started.clear()
         self.connection.release_commands.clear()
         QTest.keyClick(
@@ -918,6 +1016,61 @@ class AsyncInventoryUiTests(_ServerCase):
         self.assertTrue(
             self._wait_until(self.connection.command_started.is_set),
             "the worker never started the wake command",
+        )
+        QTest.qWait(100)
+        self.assertEqual(self.session.pending_commands, 1)
+        self.connection.release_commands.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: "还不能醒来：" in self.window.hint_label.text()
+            ),
+            "the early-wake refusal was not shown",
+        )
+        self.assertIn(
+            "睡眠至少需要 4.0 游戏小时", self.window.hint_label.text()
+        )
+        self.assertNotIn("无法睡眠", self.window.hint_label.text())
+        self.assertTrue(
+            self._wait_until(lambda: self.session.pending_commands == 0)
+        )
+        self.assertTrue(self.window.world.sleeping)
+        self.assertIsNotNone(self.window.world.sleep_quality)
+        self.assertFalse(self.window.world.sleep_can_wake)
+        self.assertTrue(
+            self.world.view_snapshot(self.actor_id, 5, 5)["sleeping"]
+        )
+        self.assertIn(
+            "睡眠中", self.window.body_panel.symptom_label.text()
+        )
+
+        # A later view delivers the 4h milestone and the strip updates without
+        # another command.
+        self.world._bodies.require(self.actor_id).sleep_elapsed = 4.0
+        with self.world._lock:
+            self.world._bump_revision(1)
+        self.assertTrue(
+            self._wait_until(lambda: self.window.world.sleep_can_wake),
+            "the sleep progress view never reached the client",
+        )
+        self.assertEqual(self.window.world.sleep_elapsed, 4.0)
+        self.assertTrue(
+            self._wait_until(
+                lambda: "已睡满，可按 Ctrl+R 醒来"
+                in self.window.body_panel.symptom_label.text()
+            ),
+            "the can-wake progress text was not refreshed",
+        )
+
+        # After the minimum the same Ctrl+R wakes successfully.
+        self.connection.command_started.clear()
+        self.connection.release_commands.clear()
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.assertIn("正在请求醒来", self.window.hint_label.text())
+        self.assertTrue(
+            self._wait_until(self.connection.command_started.is_set),
+            "the worker never started the second wake command",
         )
         QTest.qWait(100)
         self.assertEqual(self.session.pending_commands, 1)
@@ -934,6 +1087,8 @@ class AsyncInventoryUiTests(_ServerCase):
         self.assertNotIn(
             "睡眠中", self.window.body_panel.symptom_label.text()
         )
+        self.assertEqual(self.window.world.sleep_elapsed, 0.0)
+        self.assertFalse(self.window.world.sleep_can_wake)
         self.assertEqual(self.session.pending_commands, 0)
 
 

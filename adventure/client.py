@@ -360,6 +360,23 @@ def _parse_sleep_quality(raw: object) -> float | None:
     return value
 
 
+def _parse_sleep_elapsed(raw: object) -> float:
+    """Parse the optional public ``sleepElapsed`` (game hours) safely.
+
+    Missing, non-numeric, non-finite or negative values fall back to ``0.0``
+    so a partial/legacy payload never breaks the view or observation.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value < 0.0:
+        return 0.0
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectionInfo:
     """Immutable credentials used by the background client transport."""
@@ -582,6 +599,10 @@ class RemoteWorld:
         self.sleeping: bool = False
         #: Visible sleep quality (0..1) while sleeping; None when awake/unknown.
         self.sleep_quality: float | None = None
+        #: Game hours slept in the current sleep (0.0 while awake/unknown).
+        self.sleep_elapsed: float = 0.0
+        #: Whether the server says this sleeper may wake now (default False).
+        self.sleep_can_wake: bool = False
         #: Derived local solar sample from the latest view (None without solar).
         self.solar: SolarSnapshot | None = None
         self.x = 0
@@ -966,6 +987,11 @@ class RemoteWorld:
         raw_sleeping = source.get("sleeping")
         self.sleeping = raw_sleeping if isinstance(raw_sleeping, bool) else False
         self.sleep_quality = _parse_sleep_quality(source.get("sleepQuality"))
+        self.sleep_elapsed = _parse_sleep_elapsed(source.get("sleepElapsed"))
+        raw_sleep_can_wake = source.get("sleepCanWake")
+        self.sleep_can_wake = (
+            raw_sleep_can_wake if isinstance(raw_sleep_can_wake, bool) else False
+        )
 
     def _view_size(self, cols: int, rows: int) -> tuple[int, int]:
         if isinstance(cols, bool) or isinstance(rows, bool) or cols < 1 or rows < 1:
