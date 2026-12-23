@@ -77,6 +77,25 @@ export function describeRecentChat(chat) {
   return lines
 }
 
+const SOLAR_PERIODS = new Set(['night', 'twilight', 'day'])
+const LOCAL_CLOCK_PATTERN = /^(?:[01]\d|2[0-3]):[0-5]\d$/
+
+/**
+ * One compact read-only local-solar line when the server's state.solar payload
+ * is valid. Missing or malformed solar data is simply omitted so legacy state
+ * output stays unchanged.
+ */
+export function describeSolar(solar) {
+  if (!solar || typeof solar !== 'object' || Array.isArray(solar)) return null
+  const { localClock, period, daylight } = solar
+  if (typeof localClock !== 'string' || !LOCAL_CLOCK_PATTERN.test(localClock)) return null
+  if (typeof period !== 'string' || !SOLAR_PERIODS.has(period)) return null
+  if (typeof daylight !== 'number' || !Number.isFinite(daylight) || daylight < 0 || daylight > 1) {
+    return null
+  }
+  return `Local solar time: ${localClock} (${period}), daylight ${Math.round(daylight * 100)}%.`
+}
+
 export function directionName(dx, dy) {
   let vertical = ''
   let horizontal = ''
@@ -447,6 +466,8 @@ export function formatState(state) {
     lines.push('Your bound Adventure account character is not present in the running world (it may be offline or a different world may be running). Call adventure_login to sign in again; the plugin never creates a replacement character automatically.')
   } else {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
+    const solar = describeSolar(state.solar)
+    if (solar) lines.push(solar)
     lines.push(...describeOthers(state))
     lines.push(...describeRecentChat(state.chat))
     lines.push(...describeVisibleObjects(state, self))

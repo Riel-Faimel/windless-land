@@ -51,6 +51,14 @@ test('control prompt reflects fixed actions and per-actor policy levels', () => 
   assert.match(prompt, /You are not currently bound to an actor/)
 })
 
+test('control prompt explains the local solar time line and its longitude dependence', () => {
+  const prompt = buildControlPrompt(defaultPolicy(), { worldId: 'world-7', actorId: 'ai-1' })
+  assert.match(prompt, /adventure_get_state:.*solar data/)
+  assert.match(prompt, /Local solar time: 12:34 \(day\), daylight 93%/)
+  assert.match(prompt, /follow your character's longitude \(east-west position\)/)
+  assert.match(prompt, /not one global world day\/night flag/)
+})
+
 test('bound control prompt shows account, character and takeover status', () => {
   const prompt = buildControlPrompt(
     defaultPolicy(),
