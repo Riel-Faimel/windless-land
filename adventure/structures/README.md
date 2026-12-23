@@ -1,6 +1,6 @@
 # 结构后层（structures）
 
-这个包是 Windless Land 的第一层 **结构（ruin / structure block）** 系统。它与地形层同级独立：**地形先按原样生成，之后结构层才运行**。结构模块不能修改 terrain，也不参与地形候选、权重或仲裁；它们只读取已经生成完成的区块和纯字段样本，然后放置由 `StructureBlock` 组成的残垣。这里没有 instances、dungeon、任务、NPC 或新的地表美术系统。
+这个包是 Windless Land 的独立 **结构（ruin / structure block）** 后置层，不并入地形生成模块或 `TerrainRegistry`：**地形先按原样生成，之后结构层才运行**。结构模块不能修改 terrain，也不参与地形候选、权重或仲裁；它们只读取已经生成完成的区块和纯字段样本，然后放置由 `StructureBlock` 组成的残垣。这里没有 instances、dungeon、任务、NPC 或新的地表美术系统。
 
 ## 生成顺序（World 集成）
 
@@ -103,4 +103,4 @@ class MyStructure:
 - 结构只在区块首次 pop 时生成一次并随存档保存；没有运行时生成、拆除或重建。区块已经 pop 后才站到其上的 actor 只可能站在可走结构格上（墙/柱在 `_probe_surface` 中已被阻挡）。
 - 一种模块只实例化一次（默认注册表只有 `ruined_foundation`）；每次 pop 每模块最多一处结构。不支持同一区块放多个同类模块（可注册多个 key 并共享布局参数）。
 - `field_sample` 是给后续模块留的只读入口；荒原残垣目前只使用地形 key 与 occupancy。
-- 尚无客户端/UI 绘制集成（由后续独立提交接入）；`world_snapshot` 不包含结构。
+- 客户端/UI 已按 `structures` payload 绘制结构方块并在地图显示；`world_snapshot` 不包含结构。
