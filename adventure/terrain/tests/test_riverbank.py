@@ -78,7 +78,9 @@ class RiverbankSpecTests(unittest.TestCase):
 
     def test_habitat_is_a_low_wet_flow_proxy(self) -> None:
         bands = {band.field: band for band in self.spec.habitat}
-        self.assertEqual(set(bands), {"elevation", "slope", "flow", "humidity"})
+        self.assertEqual(
+            set(bands), {"elevation", "slope", "flow", "humidity", "temperature"}
+        )
         for band in bands.values():
             self.assertIsInstance(band, FieldBand)
         self.assertGreaterEqual(bands["elevation"].minimum, 0.0)
@@ -87,9 +89,13 @@ class RiverbankSpecTests(unittest.TestCase):
         self.assertGreaterEqual(bands["humidity"].minimum, 0.55)
         self.assertLess(bands["flow"].maximum, 0.40)
         self.assertGreater(bands["flow"].minimum, 0.0)
+        self.assertEqual(
+            (bands["temperature"].minimum, bands["temperature"].maximum),
+            (0.45, 1.0),
+        )
 
         self.assertEqual(self.spec.membership(_sample()), 1.0)
-        self.assertEqual(self.spec.membership(_sample(temperature=0.0)), 1.0)
+        self.assertEqual(self.spec.membership(_sample(temperature=0.0)), 0.0)
         self.assertEqual(self.spec.membership(_sample(temperature=1.0)), 1.0)
 
         rejecting_cases = {
@@ -100,6 +106,8 @@ class RiverbankSpecTests(unittest.TestCase):
             "no_flow": {"flow": 0.02},
             "river_core": {"flow": 0.45},
             "great_river_core": {"flow": 0.70},
+            "frozen": {"temperature": 0.0},
+            "polar": {"temperature": 0.10},
         }
         for label, overrides in rejecting_cases.items():
             with self.subTest(label=label):
@@ -107,9 +115,11 @@ class RiverbankSpecTests(unittest.TestCase):
 
         soft_elevation = self.spec.membership(_sample(elevation=0.335))
         soft_humidity = self.spec.membership(_sample(humidity=0.58))
-        for membership in (soft_elevation, soft_humidity):
+        soft_temperature = self.spec.membership(_sample(temperature=0.425))
+        for membership in (soft_elevation, soft_humidity, soft_temperature):
             self.assertGreater(membership, 0.0)
             self.assertLess(membership, 1.0)
+        self.assertAlmostEqual(soft_temperature, 0.5, places=6)
 
     def test_compatibility_with_wet_and_water_terrains_is_reciprocal(self) -> None:
         self.assertEqual(
@@ -154,14 +164,16 @@ class RiverbankVariationTests(unittest.TestCase):
 
 class RiverbankMapTests(unittest.TestCase):
     def test_real_seed_map_contains_riverbank_without_erasing_water_or_wetland(self) -> None:
-        # A fixed 2x2-chunk region around the origin of a real terrain-v2 seed.
-        # The merged terrain set (including snow/tundra) shifts arbitration in
-        # the original sanity seed, so this window uses a seed chosen after all
-        # current terrain modules are registered.
-        chunk_generator = ChunkGenerator(TERRAIN_V2, seed_value("riverbank-merge-11"))
+        # A fixed 2x2-chunk cold/mild transition window of the preview seed
+        # (about 53-55 degN).  The old origin window of "riverbank-merge-11"
+        # is now polar under the insolation climate and its wet cells are
+        # above the new riverbank temperature band, so that region no longer
+        # contains a riverbank.  This window keeps the bank/flow/humidity
+        # overlap while river and wetland remain present.
+        chunk_generator = ChunkGenerator(TERRAIN_V2, seed_value("terrain-v2-preview"))
         counts: Counter[str] = Counter()
-        for chunk_y in range(0, 2):
-            for chunk_x in range(0, 2):
+        for chunk_y in (2301, 2302):
+            for chunk_x in (-31, -30):
                 chunk = chunk_generator.generate_chunk(chunk_x, chunk_y)
                 TERRAIN_V2.registry.validate_chunk(chunk)
                 for row in chunk.tiles:

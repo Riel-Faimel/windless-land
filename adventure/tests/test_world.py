@@ -42,9 +42,12 @@ class WorldGenerationTests(unittest.TestCase):
 
     def test_chunk_generation_is_deterministic_and_seed_dependent(self) -> None:
         generator = get_generator(DEFAULT_GENERATOR_ID)
-        first = make_generator("alpha").generate_chunk(2, -3)
-        second = make_generator("alpha").generate_chunk(2, -3)
-        other = make_generator("beta").generate_chunk(2, -3)
+        # A seeded-equator chunk of "alpha": warm enough for grass after the
+        # climate habitat gate (the old (2, -3) window is now polar snow/ocean
+        # and honestly contains no grass).
+        first = make_generator("alpha").generate_chunk(2, 4588)
+        second = make_generator("alpha").generate_chunk(2, 4588)
+        other = make_generator("beta").generate_chunk(2, 4588)
         self.assertEqual(first, second)
         self.assertNotEqual(first.tiles, other.tiles)
         self.assertEqual(len(first.tiles), CHUNK_SIZE)
