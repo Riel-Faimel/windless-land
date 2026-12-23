@@ -16,10 +16,11 @@ from adventure.inventory import (
     DEFAULT_MAX_STACK_SIZE,
     FLOWER_ITEM_ID,
     FLOWER_REGROWTH_SECONDS,
-    HOTBAR_SIZE,
+    HAND_SIZE,
     ITEM_DEFINITIONS,
     MAX_STACK_SIZE,
     RASPBERRY_ITEM_ID,
+    TWIG_ITEM_ID,
     Inventory,
     InventoryStore,
     empty_inventory,
@@ -52,38 +53,60 @@ def plain_grass_code():
 
 class InventoryModelTests(unittest.TestCase):
     def test_item_definitions_and_stack_limits(self) -> None:
-        self.assertEqual(set(ITEM_DEFINITIONS), {FLOWER_ITEM_ID, RASPBERRY_ITEM_ID})
+        self.assertEqual(
+            set(ITEM_DEFINITIONS),
+            {FLOWER_ITEM_ID, RASPBERRY_ITEM_ID, TWIG_ITEM_ID},
+        )
         self.assertEqual(item_name(FLOWER_ITEM_ID), "花簇")
         self.assertEqual(item_name(RASPBERRY_ITEM_ID), "树莓")
+        self.assertEqual(item_name(TWIG_ITEM_ID), "枯枝")
         self.assertEqual(MAX_STACK_SIZE, 99)
         self.assertEqual(DEFAULT_MAX_STACK_SIZE, 99)
-        self.assertEqual((HOTBAR_SIZE, BACKPACK_SIZE), (9, 27))
+        self.assertEqual((HAND_SIZE, BACKPACK_SIZE), (3, 27))
+        self.assertEqual(
+            set(empty_inventory()), {"right_hand", "left_hand", "backpack"}
+        )
+        self.assertEqual(len(empty_inventory()["right_hand"]), HAND_SIZE)
+        self.assertEqual(len(empty_inventory()["left_hand"]), HAND_SIZE)
         for definition in ITEM_DEFINITIONS.values():
             self.assertEqual(definition.max_stack, 99)
 
         inventory = Inventory()
         self.assertEqual(inventory.add(FLOWER_ITEM_ID, 150), 0)
-        hotbar = inventory.to_dict()["hotbar"]
-        self.assertEqual(hotbar[0], {"item": FLOWER_ITEM_ID, "count": 99})
-        self.assertEqual(hotbar[1], {"item": FLOWER_ITEM_ID, "count": 51})
+        right_hand = inventory.to_dict()["right_hand"]
+        self.assertEqual(right_hand[0], {"item": FLOWER_ITEM_ID, "count": 99})
+        self.assertEqual(right_hand[1], {"item": FLOWER_ITEM_ID, "count": 51})
+        self.assertIsNone(right_hand[2])
         self.assertEqual(inventory.total(FLOWER_ITEM_ID), 150)
 
         # Adding tops up existing partial stacks before opening a new slot.
         self.assertEqual(inventory.add(FLOWER_ITEM_ID, 15), 0)
-        hotbar = inventory.to_dict()["hotbar"]
-        self.assertEqual(hotbar[0], {"item": FLOWER_ITEM_ID, "count": 99})
-        self.assertEqual(hotbar[1], {"item": FLOWER_ITEM_ID, "count": 66})
+        right_hand = inventory.to_dict()["right_hand"]
+        self.assertEqual(right_hand[0], {"item": FLOWER_ITEM_ID, "count": 99})
+        self.assertEqual(right_hand[1], {"item": FLOWER_ITEM_ID, "count": 66})
+        self.assertIsNone(right_hand[2])
+        # New stacks fill the right hand, then the left hand, then backpack.
+        self.assertEqual(inventory.add(TWIG_ITEM_ID, 7), 0)
+        self.assertEqual(
+            inventory.to_dict()["right_hand"][2],
+            {"item": TWIG_ITEM_ID, "count": 7},
+        )
+        self.assertEqual(inventory.add(RASPBERRY_ITEM_ID, 4), 0)
+        self.assertEqual(
+            inventory.to_dict()["left_hand"][0],
+            {"item": RASPBERRY_ITEM_ID, "count": 4},
+        )
 
-        # 36 slots * 99: everything beyond capacity stays as leftover.
+        # 33 slots * 99: everything beyond capacity stays as leftover.
         full = Inventory()
-        capacity = (HOTBAR_SIZE + BACKPACK_SIZE) * 99
+        capacity = (HAND_SIZE * 2 + BACKPACK_SIZE) * 99
         self.assertEqual(full.add(FLOWER_ITEM_ID, capacity + 7), 7)
         self.assertFalse(full.has_space())
         self.assertFalse(full.can_accept(RASPBERRY_ITEM_ID, 1))
         self.assertFalse(full.can_accept(FLOWER_ITEM_ID, 1))
         self.assertTrue(all(
             stack == {"item": FLOWER_ITEM_ID, "count": 99}
-            for container in ("hotbar", "backpack")
+            for container in ("right_hand", "left_hand", "backpack")
             for stack in full.to_dict()[container]
         ))
         self.assertEqual(full.add(RASPBERRY_ITEM_ID, 3), 3)
@@ -92,21 +115,16 @@ class InventoryModelTests(unittest.TestCase):
         berries = Inventory()
         self.assertEqual(berries.add(RASPBERRY_ITEM_ID, 99 * 2 + 1), 0)
         self.assertEqual(berries.total(RASPBERRY_ITEM_ID), 199)
-        self.assertEqual(berries.to_dict()["hotbar"][1], {"item": RASPBERRY_ITEM_ID, "count": 99})
+        self.assertEqual(berries.to_dict()["right_hand"][1], {"item": RASPBERRY_ITEM_ID, "count": 99})
 
     def test_move_merge_swap_and_same_container(self) -> None:
         inventory = Inventory(
-            hotbar=[
+            right_hand=[
                 {"item": FLOWER_ITEM_ID, "count": 60},
                 {"item": FLOWER_ITEM_ID, "count": 70},
                 {"item": RASPBERRY_ITEM_ID, "count": 5},
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
             ],
+            left_hand=[None, None, None],
             backpack=[
                 {"item": FLOWER_ITEM_ID, "count": 50},
                 {"item": RASPBERRY_ITEM_ID, "count": 1},
@@ -115,27 +133,27 @@ class InventoryModelTests(unittest.TestCase):
         )
 
         # Same container merge: fills the target to 99 and keeps the remainder.
-        self.assertTrue(inventory.move("hotbar", 0, "hotbar", 1))
-        slots = inventory.to_dict()["hotbar"]
+        self.assertTrue(inventory.move("right_hand", 0, "right_hand", 1))
+        slots = inventory.to_dict()["right_hand"]
         self.assertEqual(slots[0], {"item": FLOWER_ITEM_ID, "count": 31})
         self.assertEqual(slots[1], {"item": FLOWER_ITEM_ID, "count": 99})
 
         # A full same-item target is a successful no-op.
-        self.assertFalse(inventory.move("hotbar", 0, "hotbar", 1))
-        self.assertEqual(inventory.stack("hotbar", 0), {"item": FLOWER_ITEM_ID, "count": 31})
+        self.assertFalse(inventory.move("right_hand", 0, "right_hand", 1))
+        self.assertEqual(inventory.stack("right_hand", 0), {"item": FLOWER_ITEM_ID, "count": 31})
 
         # Moving onto an empty slot transfers the whole stack.
-        self.assertTrue(inventory.move("hotbar", 0, "backpack", 2))
-        self.assertIsNone(inventory.stack("hotbar", 0))
+        self.assertTrue(inventory.move("right_hand", 0, "backpack", 2))
+        self.assertIsNone(inventory.stack("right_hand", 0))
         self.assertEqual(
             inventory.stack("backpack", 2),
             {"item": FLOWER_ITEM_ID, "count": 31},
         )
 
         # A different item in the target swaps the stacks (cross-container).
-        self.assertTrue(inventory.move("hotbar", 2, "backpack", 0))
+        self.assertTrue(inventory.move("right_hand", 2, "backpack", 0))
         self.assertEqual(
-            inventory.stack("hotbar", 2),
+            inventory.stack("right_hand", 2),
             {"item": FLOWER_ITEM_ID, "count": 50},
         )
         self.assertEqual(
@@ -144,9 +162,9 @@ class InventoryModelTests(unittest.TestCase):
         )
 
         # Same slot and empty source behavior.
-        self.assertFalse(inventory.move("hotbar", 1, "hotbar", 1))
+        self.assertFalse(inventory.move("right_hand", 1, "right_hand", 1))
         with self.assertRaises(ValueError):
-            inventory.move("hotbar", 3, "backpack", 3)
+            inventory.move("right_hand", 3, "backpack", 3)
 
         # Partial merge within the backpack inside the same container.
         inventory2 = Inventory(
@@ -167,31 +185,40 @@ class InventoryModelTests(unittest.TestCase):
             {"item": FLOWER_ITEM_ID, "count": 11},
         )
 
-        for bad in (True, 9, -1, 1.0, "1"):
+        for bad in (True, 3, 9, -1, 1.0, "1"):
             with self.subTest(index=bad), self.assertRaises(ValueError):
-                inventory.move("hotbar", bad, "hotbar", 0)
+                inventory.move("right_hand", bad, "right_hand", 0)
         for bad in (27, -1, True):
             with self.subTest(index=bad), self.assertRaises(ValueError):
-                inventory.move("hotbar", 0, "backpack", bad)
+                inventory.move("right_hand", 0, "backpack", bad)
         with self.assertRaises(ValueError):
-            inventory.move("pocket", 0, "hotbar", 0)
+            inventory.move("pocket", 0, "right_hand", 0)
         with self.assertRaises(ValueError):
-            inventory.move("hotbar", 0, "pocket", 0)
+            inventory.move("right_hand", 0, "pocket", 0)
 
     def test_inventory_validation_and_store_payloads(self) -> None:
         self.assertEqual(normalize_inventory(empty_inventory()), empty_inventory())
         self.assertIsNone(normalize_inventory("not-an-inventory"))
-        self.assertIsNone(normalize_inventory({"hotbar": [], "backpack": []}))
         self.assertIsNone(normalize_inventory({
-            "hotbar": [{"item": "unknown_item", "count": 1}] + [None] * 8,
+            "right_hand": [], "left_hand": [], "backpack": [],
+        }))
+        # The old 9-slot hotbar shape is no longer accepted.
+        self.assertIsNone(normalize_inventory({
+            "hotbar": [None] * 9, "backpack": [None] * 27,
+        }))
+        self.assertIsNone(normalize_inventory({
+            "right_hand": [{"item": "unknown_item", "count": 1}] + [None] * 2,
+            "left_hand": [None] * 3,
             "backpack": [None] * 27,
         }))
         self.assertIsNone(normalize_inventory({
-            "hotbar": [{"item": FLOWER_ITEM_ID, "count": 100}] + [None] * 8,
+            "right_hand": [{"item": FLOWER_ITEM_ID, "count": 100}] + [None] * 2,
+            "left_hand": [None] * 3,
             "backpack": [None] * 27,
         }))
         self.assertIsNone(normalize_inventory({
-            "hotbar": [{"item": FLOWER_ITEM_ID, "count": 0}] + [None] * 8,
+            "right_hand": [{"item": FLOWER_ITEM_ID, "count": 0}] + [None] * 2,
+            "left_hand": [None] * 3,
             "backpack": [None] * 27,
         }))
 
@@ -202,8 +229,8 @@ class InventoryModelTests(unittest.TestCase):
         self.assertEqual(store.add_item(actor_id, RASPBERRY_ITEM_ID, 2), 0)
         payload = store.to_payload(["actor-1", "actor-2"])
         self.assertEqual(set(payload), {"actor-1", "actor-2"})
-        self.assertEqual(payload["actor-1"]["hotbar"][0], {"item": FLOWER_ITEM_ID, "count": 3})
-        self.assertEqual(payload["actor-1"]["hotbar"][1], {"item": RASPBERRY_ITEM_ID, "count": 2})
+        self.assertEqual(payload["actor-1"]["right_hand"][0], {"item": FLOWER_ITEM_ID, "count": 3})
+        self.assertEqual(payload["actor-1"]["right_hand"][1], {"item": RASPBERRY_ITEM_ID, "count": 2})
         self.assertEqual(payload["actor-2"], empty_inventory())
 
         with self.assertRaises(ValueError):
@@ -213,7 +240,7 @@ class InventoryModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             InventoryStore.from_payload([], ["actor-1"])
         with self.assertRaises(ValueError):
-            InventoryStore.from_payload({"actor-1": {"hotbar": []}}, ["actor-1"])
+            InventoryStore.from_payload({"actor-1": {"right_hand": []}}, ["actor-1"])
         with self.assertRaises(ValueError):
             InventoryStore.from_payload({"ghost": "bad"}, ["actor-1"])
 
@@ -250,7 +277,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual((collected["source"]["x"], collected["source"]["y"]), (x, y))
         self.assertIn("regrowsAt", collected["source"])
         self.assertGreater(response["revision"], revision_before)
-        self.assertEqual(response["inventory"]["hotbar"][0], {"item": FLOWER_ITEM_ID, "count": 1})
+        self.assertEqual(response["inventory"]["right_hand"][0], {"item": FLOWER_ITEM_ID, "count": 1})
 
         # The tile itself became plain grass, not just the snapshot.
         self.assertEqual(self.world.tile_code(x, y), picked_code())
@@ -271,7 +298,7 @@ class InventoryWorldTests(unittest.TestCase):
         payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertEqual(
-            payload["inventories"][self.actor_id]["hotbar"][0],
+            payload["inventories"][self.actor_id]["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 1},
         )
         self.assertEqual(
@@ -303,7 +330,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual(self.world.tile_code(x + 1, y), picked_code())
         # Four flowers stack into one hotbar stack.
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 4},
         )
 
@@ -319,7 +346,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual(empty["revision"], revision_before)
         self.assertEqual(self.world.revision, revision_before)
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 4},
         )
 
@@ -341,8 +368,8 @@ class InventoryWorldTests(unittest.TestCase):
         revision_before = self.world.revision
         noop = self.world.apply_command(self.actor_id, {
             "action": "inventory_move",
-            "from": "hotbar", "fromIndex": 1,
-            "to": "hotbar", "toIndex": 0,
+            "from": "right_hand", "fromIndex": 1,
+            "to": "right_hand", "toIndex": 0,
         })
         self.assertFalse(noop["result"]["moved"])
         self.assertEqual(noop["revision"], revision_before)
@@ -351,36 +378,36 @@ class InventoryWorldTests(unittest.TestCase):
         # Swap two different items.
         swapped = self.world.apply_command(self.actor_id, {
             "action": "inventory_move",
-            "from": "hotbar", "fromIndex": 2,
-            "to": "hotbar", "toIndex": 1,
+            "from": "right_hand", "fromIndex": 2,
+            "to": "right_hand", "toIndex": 1,
         })
         self.assertTrue(swapped["result"]["moved"])
-        self.assertEqual(swapped["inventory"]["hotbar"][1], {"item": RASPBERRY_ITEM_ID, "count": 5})
-        self.assertEqual(swapped["inventory"]["hotbar"][2], {"item": FLOWER_ITEM_ID, "count": 51})
+        self.assertEqual(swapped["inventory"]["right_hand"][1], {"item": RASPBERRY_ITEM_ID, "count": 5})
+        self.assertEqual(swapped["inventory"]["right_hand"][2], {"item": FLOWER_ITEM_ID, "count": 51})
         self.assertGreater(swapped["revision"], revision_before)
 
         # Move a stack into the empty backpack.
         moved = self.world.apply_command(self.actor_id, {
             "action": "inventory_move",
-            "from": "hotbar", "fromIndex": 0,
+            "from": "right_hand", "fromIndex": 0,
             "to": "backpack", "toIndex": 0,
         })
         self.assertTrue(moved["result"]["moved"])
-        self.assertIsNone(moved["inventory"]["hotbar"][0])
+        self.assertIsNone(moved["inventory"]["right_hand"][0])
         self.assertEqual(moved["inventory"]["backpack"][0], {"item": FLOWER_ITEM_ID, "count": 99})
 
         # Adding more flowers tops up the partial hotbar stack (51 -> 81);
         # moving it transfers the whole stack into the empty backpack slot 2.
         added = self.world.add_inventory_item(self.actor_id, FLOWER_ITEM_ID, 30)
-        self.assertEqual(added["inventory"]["hotbar"][2], {"item": FLOWER_ITEM_ID, "count": 81})
+        self.assertEqual(added["inventory"]["right_hand"][2], {"item": FLOWER_ITEM_ID, "count": 81})
         merged = self.world.apply_command(self.actor_id, {
             "action": "inventory_move",
-            "from": "hotbar", "fromIndex": 2,
+            "from": "right_hand", "fromIndex": 2,
             "to": "backpack", "toIndex": 1,
         })
         self.assertTrue(merged["result"]["moved"])
         self.assertEqual(merged["inventory"]["backpack"][1], {"item": FLOWER_ITEM_ID, "count": 81})
-        self.assertIsNone(merged["inventory"]["hotbar"][2])
+        self.assertIsNone(merged["inventory"]["right_hand"][2])
 
         loaded = World.load(self.save_path)
         self.assertEqual(loaded.inventory_snapshot(self.actor_id), merged["inventory"])
@@ -388,16 +415,17 @@ class InventoryWorldTests(unittest.TestCase):
         invalid_commands = [
             {"action": "interact", "extra": 1},
             {"action": "inventory", "extra": 1},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 0, "to": "hotbar"},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 0, "to": "hotbar", "toIndex": 1, "x": 1},
-            {"action": "inventory_move", "from": "pocket", "fromIndex": 0, "to": "hotbar", "toIndex": 1},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": -1, "to": "hotbar", "toIndex": 1},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 9, "to": "hotbar", "toIndex": 1},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": True, "to": "hotbar", "toIndex": 1},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 1.0, "to": "hotbar", "toIndex": 1},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 0, "to": "backpack", "toIndex": 27},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 0, "to": "right_hand"},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 0, "to": "right_hand", "toIndex": 1, "x": 1},
+            {"action": "inventory_move", "from": "pocket", "fromIndex": 0, "to": "right_hand", "toIndex": 1},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": -1, "to": "right_hand", "toIndex": 1},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 3, "to": "right_hand", "toIndex": 1},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 9, "to": "right_hand", "toIndex": 1},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": True, "to": "right_hand", "toIndex": 1},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 1.0, "to": "right_hand", "toIndex": 1},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 0, "to": "backpack", "toIndex": 27},
             # Valid target, but the source slot is empty.
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 8, "to": "hotbar", "toIndex": 0},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 0, "to": "right_hand", "toIndex": 2},
         ]
         for command in invalid_commands:
             with self.subTest(command=command), self.assertRaises(ValueError):
@@ -408,8 +436,8 @@ class InventoryWorldTests(unittest.TestCase):
             {"action": "inventory"},
             {
                 "action": "inventory_move",
-                "from": "hotbar", "fromIndex": 0,
-                "to": "hotbar", "toIndex": 1,
+                "from": "right_hand", "fromIndex": 0,
+                "to": "right_hand", "toIndex": 1,
             },
         ]
         for command in unknown_actor_commands:
@@ -458,7 +486,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual(payload["chunks"]["0,0"]["tiles"][y % 16][x % 16], flower_code())
         # The harvested item stays in the inventory after regrowth.
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 1},
         )
 
@@ -505,17 +533,17 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual(first["result"]["collected"]["source"]["x"], x)
         self.assertEqual(second["result"]["collected"]["source"]["x"], x + 1)
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 2},
         )
 
         # Fill every remaining stack; only 2 flowers are already stored.
-        capacity = (HOTBAR_SIZE + BACKPACK_SIZE) * 99 - 2
+        capacity = (HAND_SIZE * 2 + BACKPACK_SIZE) * 99 - 2
         filled = self.world.add_inventory_item(self.actor_id, FLOWER_ITEM_ID, capacity)
         self.assertEqual(filled["added"], capacity)
         self.assertTrue(all(
             stack is not None and stack["count"] == 99
-            for container in ("hotbar", "backpack")
+            for container in ("right_hand", "left_hand", "backpack")
             for stack in filled["inventory"][container]
         ))
         self._place_flower(x, y)
@@ -560,7 +588,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual((collected["source"]["x"], collected["source"]["y"]), (x, y))
         self.assertEqual(calls, [(self.actor_id, x, y)])
         self.assertEqual(
-            result["inventory"]["hotbar"][0],
+            result["inventory"]["right_hand"][0],
             {"item": RASPBERRY_ITEM_ID, "count": 1},
         )
         self.assertEqual(bushes[(x, y)], 0)
@@ -581,7 +609,7 @@ class InventoryWorldTests(unittest.TestCase):
         self.assertEqual((berry["result"]["collected"]["source"]["x"], berry["result"]["collected"]["source"]["y"]), (x + 1, y))
         self.assertEqual(calls, [(self.actor_id, x, y), (self.actor_id, x + 1, y)])
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": RASPBERRY_ITEM_ID, "count": 2},
         )
 
@@ -608,18 +636,18 @@ class InventoryWorldTests(unittest.TestCase):
         ):
             self.assertIn(field, payload)
         self.assertEqual(set(payload["inventories"]), {self.actor_id, ai.actor_id})
-        self.assertEqual(len(payload["inventories"][self.actor_id]["hotbar"]), HOTBAR_SIZE)
+        self.assertEqual(len(payload["inventories"][self.actor_id]["right_hand"]), HAND_SIZE)
         self.assertEqual(len(payload["inventories"][ai.actor_id]["backpack"]), BACKPACK_SIZE)
         self.assertEqual(payload["flower_regrowth"], {})
 
         # Every actor's inventory round-trips independently.
         loaded = World.load(self.save_path)
         self.assertEqual(
-            loaded.inventory_snapshot(self.actor_id)["hotbar"][0],
+            loaded.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 3},
         )
         self.assertEqual(
-            loaded.inventory_snapshot(ai.actor_id)["hotbar"][0],
+            loaded.inventory_snapshot(ai.actor_id)["right_hand"][0],
             {"item": RASPBERRY_ITEM_ID, "count": 2},
         )
         self.assertEqual(loaded.view_snapshot(self.actor_id, 9, 5)["inventory"],
@@ -641,13 +669,13 @@ class InventoryWorldTests(unittest.TestCase):
         # Malformed optional keys are rejected instead of silently dropping data.
         bad_cases = []
         bad_inventory = json.loads(json.dumps(payload))
-        bad_inventory["inventories"][self.actor_id]["hotbar"] = []
+        bad_inventory["inventories"][self.actor_id]["right_hand"] = []
         bad_cases.append(bad_inventory)
         bad_item = json.loads(json.dumps(payload))
-        bad_item["inventories"][self.actor_id]["hotbar"][0] = {"item": "mystery", "count": 1}
+        bad_item["inventories"][self.actor_id]["right_hand"][0] = {"item": "mystery", "count": 1}
         bad_cases.append(bad_item)
         bad_overfull = json.loads(json.dumps(payload))
-        bad_overfull["inventories"][self.actor_id]["hotbar"][0] = {"item": FLOWER_ITEM_ID, "count": 100}
+        bad_overfull["inventories"][self.actor_id]["right_hand"][0] = {"item": FLOWER_ITEM_ID, "count": 100}
         bad_cases.append(bad_overfull)
         bad_regrowth_type = json.loads(json.dumps(payload))
         bad_regrowth_type["flower_regrowth"] = []
@@ -712,7 +740,7 @@ class InventoryApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(harvested["result"]["collected"]["item"], FLOWER_ITEM_ID)
         self.assertEqual(
-            harvested["inventory"]["hotbar"][0],
+            harvested["inventory"]["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 1},
         )
 
@@ -734,12 +762,12 @@ class InventoryApiTests(unittest.TestCase):
 
         status, moved = self._command({
             "action": "inventory_move",
-            "from": "hotbar", "fromIndex": 0,
+            "from": "right_hand", "fromIndex": 0,
             "to": "backpack", "toIndex": 0,
         }, token)
         self.assertEqual(status, 200)
         self.assertTrue(moved["result"]["moved"])
-        self.assertIsNone(moved["inventory"]["hotbar"][0])
+        self.assertIsNone(moved["inventory"]["right_hand"][0])
         self.assertEqual(
             moved["inventory"]["backpack"][0],
             {"item": FLOWER_ITEM_ID, "count": 1},
@@ -749,7 +777,7 @@ class InventoryApiTests(unittest.TestCase):
         for command in (
             {"action": "interact"},
             {"action": "inventory"},
-            {"action": "inventory_move", "from": "hotbar", "fromIndex": 0, "to": "backpack", "toIndex": 0},
+            {"action": "inventory_move", "from": "right_hand", "fromIndex": 0, "to": "backpack", "toIndex": 0},
         ):
             with self.subTest(command=command):
                 status, error = self._command(command, token, actor_id=self.other.actor_id)
@@ -757,7 +785,7 @@ class InventoryApiTests(unittest.TestCase):
                 self.assertEqual(error["error"]["code"], "FORBIDDEN")
 
         # Unknown actions and malformed inventory commands are client errors.
-        status, error = self._command({"action": "inventory_move", "from": "hotbar", "fromIndex": 0, "to": "backpack"}, token)
+        status, error = self._command({"action": "inventory_move", "from": "right_hand", "fromIndex": 0, "to": "backpack"}, token)
         self.assertEqual(status, 400)
         self.assertEqual(error["error"]["code"], "INVALID_REQUEST")
         status, error = self._command({"action": "interact", "extra": True}, token)

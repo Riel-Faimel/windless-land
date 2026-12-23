@@ -1093,7 +1093,7 @@ class WorldStructureFlowerTests(unittest.TestCase):
         response = world.apply_command("flower-test", {"action": "interact"})
         self.assertIsNone(response["result"]["collected"])
         self.assertEqual(
-            [stack for stack in world.inventory_snapshot("flower-test")["hotbar"] if stack],
+            [stack for stack in world.inventory_snapshot("flower-test")["right_hand"] if stack],
             [{"item": FLOWER_ITEM_ID, "count": 1}],
         )
 

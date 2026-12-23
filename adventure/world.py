@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ from .ecology import (
 )
 from .entities import (
     HARVEST_ITEM_ID,
+    TREE_KIND,
     Entity,
     EntityManager,
     EntityRegistry,
@@ -62,8 +64,12 @@ from .errors import SaveError, WorldError
 from .inventory import (
     FLOWER_ITEM_ID,
     FLOWER_REGROWTH_SECONDS,
+    HAND_SIZE,
     ITEM_DEFINITIONS,
     InventoryStore,
+    RASPBERRY_ITEM_ID,
+    TWIG_ITEM_ID,
+    hand_container,
 )
 from .seeds import normalize_seed, random_seed
 from .solar import SolarSnapshot
@@ -115,6 +121,85 @@ INTERACT_OFFSETS = (
     (1, -1),
     (-1, -1),
 )
+
+#: Terrain keys ``interact`` can drink from: fresh surface water, not ocean.
+FRESH_WATER_TERRAIN_KEYS = frozenset({"river", "stream", "great_river"})
+#: Any water terrain can never hold a campfire.
+_WATER_TERRAIN_KEYS = FRESH_WATER_TERRAIN_KEYS | frozenset({"ocean"})
+
+#: Seconds one tree takes to regrow a stripped twig (per tree entity).
+TWIG_COOLDOWN_SECONDS = 120.0
+#: Twigs consumed by one campfire built with ``use_item``.
+CAMPFIRE_TWIG_COST = 3
+#: Wall-clock seconds a lit campfire burns: 8 game hours at 1440 s/day.
+CAMPFIRE_BURN_SECONDS = 480.0
+#: Chebyshev radius credited as "near" a lit campfire (warmth + rest).
+CAMPFIRE_RADIUS = 2
+#: Adjacent cells tried for a new campfire, first free one wins: N,E,S,W,NE,NW,SE,SW.
+CAMPFIRE_PLACEMENT_OFFSETS = (
+    (0, -1),
+    (1, 0),
+    (0, 1),
+    (-1, 0),
+    (1, -1),
+    (-1, -1),
+    (1, 1),
+    (-1, 1),
+)
+#: ``use_item`` need deltas (applied through the body API).
+RASPBERRY_NUTRITION = 8.0
+RASPBERRY_HYDRATION = 4.0
+FLOWER_MORALE = 5.0
+FRESH_WATER_HYDRATION = 12.0
+
+
+@dataclass(frozen=True, slots=True)
+class Campfire:
+    """One lit, blocking campfire persisted in the world save."""
+
+    campfire_id: str
+    x: int
+    y: int
+    expires_at: float
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "id": self.campfire_id,
+            "x": self.x,
+            "y": self.y,
+            "expiresAt": self.expires_at,
+        }
+
+
+def _normalize_campfire_payload(payload: Any) -> Campfire:
+    """Validate one persisted/public campfire object."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("campfire must be an object")
+    if set(payload) != {"id", "x", "y", "expiresAt"}:
+        raise ValueError(
+            "campfire must contain exactly id, x, y and expiresAt"
+        )
+    campfire_id = payload["id"]
+    if (
+        not isinstance(campfire_id, str)
+        or campfire_id.strip() == ""
+        or len(campfire_id) > 128
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in campfire_id)
+    ):
+        raise ValueError("campfire id must be a non-empty printable string")
+    x = payload["x"]
+    y = payload["y"]
+    for label, value in (("campfire.x", x), ("campfire.y", y)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{label} must be an integer")
+    expires_at = payload["expiresAt"]
+    if (
+        isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or not math.isfinite(float(expires_at))
+    ):
+        raise ValueError("campfire.expiresAt must be a finite number")
+    return Campfire(campfire_id, x, y, float(expires_at))
 
 
 def _utc_now() -> str:
@@ -208,6 +293,9 @@ class World:
         chat: ChatLog | None = None,
         flower_regrowth: Mapping[tuple[int, int], float] | None = None,
         flower_regrowth_seconds: float | None = None,
+        twig_cooldowns: Mapping[str, float] | None = None,
+        campfires: Iterable[Mapping[str, Any]] | None = None,
+        resting: Iterable[str] | None = None,
         entities: Mapping[str, Any] | None = None,
         entity_registry: EntityRegistry | None = None,
         structures: Mapping[str, Any] | None = None,
@@ -386,6 +474,55 @@ class World:
                 ):
                     raise ValueError(f"invalid flower regrowth time {when!r}")
                 self._flower_regrowth[cell] = float(when)
+        # --- survival hands state: campfires, twig cooldowns, resting ---------
+        self._campfires: dict[str, Campfire] = {}
+        if campfires is not None:
+            if isinstance(campfires, (str, bytes, Mapping)):
+                raise ValueError("campfires must be an iterable of campfire objects")
+            seen_cells: set[tuple[int, int]] = set()
+            for raw_campfire in campfires:
+                campfire = _normalize_campfire_payload(raw_campfire)
+                if campfire.campfire_id in self._campfires:
+                    raise ValueError(f"duplicate campfire id {campfire.campfire_id!r}")
+                cell = (campfire.x, campfire.y)
+                if cell in seen_cells:
+                    raise ValueError(f"duplicate campfire cell {cell!r}")
+                seen_cells.add(cell)
+                self._campfires[campfire.campfire_id] = campfire
+        self._next_campfire_id = 1
+        for campfire in self._campfires.values():
+            prefix, _sep, suffix = campfire.campfire_id.rpartition(":")
+            if prefix == "campfire" and suffix.isdigit():
+                self._next_campfire_id = max(
+                    self._next_campfire_id, int(suffix) + 1
+                )
+        self._twig_cooldowns: dict[str, float] = {}
+        if twig_cooldowns is not None:
+            if not isinstance(twig_cooldowns, Mapping):
+                raise ValueError("twig cooldowns must be an object")
+            for entity_id, when in twig_cooldowns.items():
+                if not isinstance(entity_id, str) or entity_id.strip() == "":
+                    raise ValueError("twig cooldown tree id must be a non-empty string")
+                if (
+                    isinstance(when, bool)
+                    or not isinstance(when, (int, float))
+                    or not math.isfinite(float(when))
+                ):
+                    raise ValueError("twig cooldown time must be a finite number")
+                self._twig_cooldowns[entity_id] = float(when)
+        self._resting: set[str] = set()
+        if resting is not None:
+            if isinstance(resting, (str, bytes)):
+                raise ValueError("resting must be an iterable of actor ids")
+            known_actor_ids = {
+                actor.actor_id for actor in self._actor_manager.actors
+            }
+            for actor_id in resting:
+                if not isinstance(actor_id, str) or actor_id not in known_actor_ids:
+                    raise ValueError(f"invalid resting actor id {actor_id!r}")
+                if actor_id in self._resting:
+                    raise ValueError(f"duplicate resting actor id {actor_id!r}")
+                self._resting.add(actor_id)
         # Flower regrowth participates in the same explicit tick as the
         # entity/regional ecology simulation.
         self._tick_listeners.append(self._on_tick_flower_regrowth)
@@ -574,6 +711,9 @@ class World:
             "inventories",
             "bodies",
             "flower_regrowth",
+            "campfires",
+            "twig_cooldowns",
+            "resting",
             "accounts",
             "createdAt",
             "updatedAt",
@@ -701,6 +841,9 @@ class World:
                 bodies=bodies,
                 chat=chat,
                 flower_regrowth=flower_regrowth,
+                twig_cooldowns=payload["twig_cooldowns"],
+                campfires=payload["campfires"],
+                resting=payload["resting"],
                 entities=payload["entities"],
                 entity_registry=entity_registry,
                 structures=raw_structures,
@@ -1051,9 +1194,15 @@ class World:
                 self._bump_revision(1)
                 self._dirty = True
             actor_cells = self._actor_positions()
+            campfire_cells = {
+                (campfire.x, campfire.y)
+                for campfire in self._campfires.values()
+            }
             changed = False
             # Structure layer first, reading finalized terrain and actor cells.
-            if self._structure_manager.populate_chunk(chunk, actor_cells):
+            if self._structure_manager.populate_chunk(
+                chunk, actor_cells | campfire_cells
+            ):
                 changed = True
             structure_cells = self._structure_manager.cells_in_chunk(cx, cy)
             # Structure cells hide terrain resources: clear any flower or
@@ -1064,7 +1213,7 @@ class World:
             if cleared:
                 changed = True
             if populate_entities and self._entity_manager.populate_chunk(
-                chunk, actor_cells | structure_cells
+                chunk, actor_cells | structure_cells | campfire_cells
             ):
                 changed = True
             if changed:
@@ -1129,6 +1278,7 @@ class World:
                 if (
                     self._structure_manager.blocking_at(x, y) is not None
                     or self._entity_manager.blocking_at(x, y) is not None
+                    or self._campfire_at(x, y) is not None
                 ):
                     walkable = False
             return walkable, created
@@ -1157,6 +1307,7 @@ class World:
                     if (
                         self._structure_manager.blocking_at(x, y) is not None
                         or self._entity_manager.blocking_at(x, y) is not None
+                        or self._campfire_at(x, y) is not None
                     ):
                         walkable = False
                 return walkable, False
@@ -1274,10 +1425,76 @@ class World:
         """Shared-tick listener: restore flowers and report the change count."""
         return len(self.tick_flower_regrowth(now))
 
+    # -------------------------------------------------------------- campfires / twigs
+
+    @property
+    def campfires(self) -> tuple[Campfire, ...]:
+        """Lit campfires, ordered deterministically by cell then id."""
+        with self._lock:
+            return tuple(
+                sorted(
+                    self._campfires.values(),
+                    key=lambda campfire: (campfire.y, campfire.x, campfire.campfire_id),
+                )
+            )
+
+    def _campfire_at(self, x: int, y: int) -> Campfire | None:
+        """Return the campfire on one cell (callers hold ``self._lock``)."""
+        for campfire in self._campfires.values():
+            if campfire.x == x and campfire.y == y:
+                return campfire
+        return None
+
+    def _campfire_near(
+        self, x: int, y: int, radius: int = CAMPFIRE_RADIUS
+    ) -> Campfire | None:
+        """Return a lit campfire within *radius* Chebyshev cells of ``(x, y)``."""
+        nearest: Campfire | None = None
+        nearest_distance = radius + 1
+        for campfire in self._campfires.values():
+            distance = max(abs(campfire.x - x), abs(campfire.y - y))
+            if distance <= radius and distance < nearest_distance:
+                nearest = campfire
+                nearest_distance = distance
+        return nearest
+
+    def _campfires_payload(
+        self, x0: int, y0: int, x1: int, y1: int
+    ) -> list[dict[str, Any]]:
+        return [
+            campfire.to_payload()
+            for campfire in self.campfires
+            if x0 <= campfire.x <= x1 and y0 <= campfire.y <= y1
+        ]
+
+    def twig_cooldowns(self) -> dict[str, float]:
+        """Return ``{tree entity id: next twig available at epoch seconds}``."""
+        with self._lock:
+            return dict(self._twig_cooldowns)
+
+    def _allocate_campfire_id(self) -> str:
+        while True:
+            campfire_id = f"campfire:{self._next_campfire_id}"
+            self._next_campfire_id += 1
+            if campfire_id not in self._campfires:
+                return campfire_id
+
+    def _expire_campfires(self, now: float) -> list[Campfire]:
+        """Remove campfires whose burn time has elapsed; callers hold the lock."""
+        expired = [
+            campfire
+            for campfire in self._campfires.values()
+            if campfire.expires_at <= now
+        ]
+        for campfire in expired:
+            del self._campfires[campfire.campfire_id]
+        expired.sort(key=lambda campfire: (campfire.y, campfire.x, campfire.campfire_id))
+        return expired
+
     # -------------------------------------------------------------- inventory / harvesting
 
     def inventory_snapshot(self, actor_id: str) -> dict[str, Any]:
-        """Return the actor's authoritative inventory (hotbar + backpack)."""
+        """Return the actor's authoritative inventory (hands + backpack)."""
         with self._lock:
             actor = self._actor_manager.require(actor_id)
             return self._inventories.snapshot(actor.actor_id)
@@ -1340,8 +1557,74 @@ class World:
         normalized_source["y"] = int(y)
         return {"item": item, "count": count, "source": normalized_source}
 
+    def _harvest_twig(self, actor: Actor) -> dict[str, Any] | None:
+        """Strip one twig from the first eligible tree in the 8 neighbours.
+
+        Each tree entity has its own cooldown (``TWIG_COOLDOWN_SECONDS``) kept
+        on the world clock. The tree entity itself is never changed, damaged or
+        removed. Callers hold ``self._lock``.
+        """
+        if not self._inventories.can_accept(actor.actor_id, TWIG_ITEM_ID, 1):
+            return None
+        self.ensure_rect(actor.x - 1, actor.y - 1, 3, 3, save=False)
+        now = float(self._ecology.now())
+        for dx, dy in INTERACT_OFFSETS:
+            if dx == 0 and dy == 0:
+                continue
+            x, y = actor.x + dx, actor.y + dy
+            entity = self._entity_manager.at(x, y)
+            if entity is None or entity.entity_kind != TREE_KIND:
+                continue
+            ready_at = self._twig_cooldowns.get(entity.entity_id)
+            if ready_at is not None and now < ready_at:
+                continue
+            if self._inventories.add_item(actor.actor_id, TWIG_ITEM_ID, 1):
+                continue
+            cooldown_until = now + TWIG_COOLDOWN_SECONDS
+            self._twig_cooldowns[entity.entity_id] = cooldown_until
+            return {
+                "item": TWIG_ITEM_ID,
+                "count": 1,
+                "source": {
+                    "kind": TREE_KIND,
+                    "x": x,
+                    "y": y,
+                    "entityId": entity.entity_id,
+                    "cooldownUntil": cooldown_until,
+                },
+            }
+        return None
+
+    def _drink_fresh_water(self, actor: Actor) -> dict[str, Any] | None:
+        """Drink from the first fresh-water cell in interact range.
+
+        Handled only after harvestable entities, flowers and twigs failed.
+        Drinking needs no container item and only goes through the body API
+        (``BodyStore.apply_effects``); the flu rules stay body-owned.
+        """
+        for dx, dy in INTERACT_OFFSETS:
+            x, y = actor.x + dx, actor.y + dy
+            terrain_key = self._terrain_key_for_code(self.tile_code(x, y))
+            if terrain_key not in FRESH_WATER_TERRAIN_KEYS:
+                continue
+            changed = self._bodies.apply_effects(
+                actor.actor_id, hydration=FRESH_WATER_HYDRATION
+            )
+            return {
+                "source": {
+                    "kind": "fresh_water",
+                    "terrain": terrain_key,
+                    "x": x,
+                    "y": y,
+                },
+                "hydration": FRESH_WATER_HYDRATION,
+                "changed": changed,
+            }
+        return None
+
     def _interact_command(self, actor_id: str) -> dict[str, Any]:
         actor = self._actor_manager.require(actor_id)
+        revision_before = self.revision
         flower_code = self._generator.registry.encode(
             FLOWER_TERRAIN_ID, FLOWER_VARIANT
         )
@@ -1401,20 +1684,249 @@ class World:
             }
             changed = True
             break
+        # Twig and fresh-water fallbacks only run when no harvest/flower was
+        # picked by the existing pass above, in that order.
+        if collected is None:
+            twig = self._harvest_twig(actor)
+            if twig is not None:
+                collected = twig
+                changed = True
+        drink: dict[str, Any] | None = None
+        if collected is None:
+            water = self._drink_fresh_water(actor)
+            if water is not None:
+                changed = changed or bool(water["changed"])
+                drink = {
+                    "source": water["source"],
+                    "hydration": water["hydration"],
+                }
         if generated:
             self._bump_revision(generated)
         if changed:
             self._bump_revision(1)
             self.save()
+        elif self.revision != revision_before:
+            # Lazy materialization while looking for a target is persistent.
+            self.save()
         result: dict[str, Any] = {"collected": collected}
-        if collected is None and reason is not None:
+        if collected is None and drink is None and reason is not None:
             result["reason"] = reason
+        if drink is not None:
+            result["drink"] = drink
         return {
             "actorId": actor.actor_id,
             "action": "interact",
             "result": result,
             "revision": self.revision,
             "inventory": self._inventories.snapshot(actor.actor_id),
+        }
+
+    def _campfire_site_for(self, actor: Actor) -> tuple[int, int] | None:
+        """Return the first valid adjacent campfire cell for *actor*.
+
+        Order is :data:`CAMPFIRE_PLACEMENT_OFFSETS` (N, E, S, W, NE, NW, SE,
+        SW). A valid cell is walkable, not water, and has no actor, campfire,
+        structure block or entity on it. The 3x3 area is materialized first so
+        lazily generated entities/structures are taken into account.
+        """
+        self.ensure_rect(actor.x - 1, actor.y - 1, 3, 3, save=False)
+        occupied = {(other.x, other.y) for other in self._actor_manager.actors}
+        for dx, dy in CAMPFIRE_PLACEMENT_OFFSETS:
+            x, y = actor.x + dx, actor.y + dy
+            if (x, y) in occupied or self._campfire_at(x, y) is not None:
+                continue
+            code = self.tile_code(x, y)
+            if not self._chunk_manager.is_walkable(code):
+                continue
+            if self._terrain_key_for_code(code) in _WATER_TERRAIN_KEYS:
+                continue
+            if self._structure_manager.structures_at(x, y):
+                continue
+            if self._entity_manager.at(x, y) is not None:
+                continue
+            return x, y
+        return None
+
+    def _place_campfire(self, x: int, y: int, now: float) -> Campfire:
+        campfire = Campfire(
+            self._allocate_campfire_id(),
+            x,
+            y,
+            float(now) + CAMPFIRE_BURN_SECONDS,
+        )
+        self._campfires[campfire.campfire_id] = campfire
+        return campfire
+
+    def _use_item_result(
+        self, actor: Actor, result: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "actorId": actor.actor_id,
+            "action": "use_item",
+            "result": result,
+            "revision": self.revision,
+            "inventory": self._inventories.snapshot(actor.actor_id),
+        }
+
+    def _use_item_command(
+        self, actor_id: str, command: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        allowed = {"action", "hand", "slot"}
+        unknown = set(command) - allowed
+        if unknown:
+            raise ValueError(
+                f"unknown use_item fields: {', '.join(sorted(unknown))}"
+            )
+        missing = [
+            name for name in ("hand", "slot") if name not in command
+        ]
+        if missing:
+            raise ValueError(f"use_item missing fields: {', '.join(missing)}")
+        hand = command["hand"]
+        if hand not in ("left", "right"):
+            raise ValueError("use_item.hand must be 'left' or 'right'")
+        slot = command["slot"]
+        if isinstance(slot, bool) or not isinstance(slot, int):
+            raise ValueError("use_item.slot must be an integer")
+        if slot < 0 or slot >= HAND_SIZE:
+            raise ValueError(
+                f"use_item.slot must be between 0 and {HAND_SIZE - 1}"
+            )
+        actor = self._actor_manager.require(actor_id)
+        container = hand_container(hand)
+        revision_before = self.revision
+        stack = self._inventories.stack(actor.actor_id, container, slot)
+        if stack is None:
+            return self._use_item_result(
+                actor, {"used": False, "reason": "empty_slot"}
+            )
+        item = stack["item"]
+        if item == TWIG_ITEM_ID:
+            if self._inventories.total(actor.actor_id, TWIG_ITEM_ID) < CAMPFIRE_TWIG_COST:
+                return self._use_item_result(
+                    actor,
+                    {
+                        "used": False,
+                        "item": TWIG_ITEM_ID,
+                        "reason": "not_enough_twigs",
+                    },
+                )
+            site = self._campfire_site_for(actor)
+            if site is None:
+                if self.revision != revision_before:
+                    self.save()
+                return self._use_item_result(
+                    actor,
+                    {
+                        "used": False,
+                        "item": TWIG_ITEM_ID,
+                        "reason": "no_campfire_site",
+                    },
+                )
+            if not self._inventories.consume(
+                actor.actor_id,
+                TWIG_ITEM_ID,
+                CAMPFIRE_TWIG_COST,
+                prefer_container=container,
+            ):
+                # Unreachable under the lock after the total check above.
+                return self._use_item_result(
+                    actor,
+                    {
+                        "used": False,
+                        "item": TWIG_ITEM_ID,
+                        "reason": "not_enough_twigs",
+                    },
+                )
+            campfire = self._place_campfire(
+                site[0], site[1], float(self._ecology.now())
+            )
+            # A successful use ends resting; a failed one leaves it alone.
+            self._resting.discard(actor.actor_id)
+            self._bump_revision(1)
+            self.save()
+            return self._use_item_result(
+                actor,
+                {
+                    "used": True,
+                    "item": TWIG_ITEM_ID,
+                    "consumed": CAMPFIRE_TWIG_COST,
+                    "campfire": campfire.to_payload(),
+                },
+            )
+        effects = {
+            RASPBERRY_ITEM_ID: {
+                "nutrition": RASPBERRY_NUTRITION,
+                "hydration": RASPBERRY_HYDRATION,
+            },
+            FLOWER_ITEM_ID: {"morale": FLOWER_MORALE},
+        }.get(item)
+        if effects is None:
+            return self._use_item_result(
+                actor,
+                {"used": False, "item": item, "reason": "not_usable"},
+            )
+        if not self._inventories.remove(actor.actor_id, container, slot, 1):
+            return self._use_item_result(
+                actor, {"used": False, "reason": "empty_slot"}
+            )
+        self._bodies.apply_effects(actor.actor_id, **effects)
+        self._resting.discard(actor.actor_id)
+        self._bump_revision(1)
+        self.save()
+        return self._use_item_result(
+            actor,
+            {
+                "used": True,
+                "item": item,
+                "consumed": 1,
+                "effects": dict(effects),
+            },
+        )
+
+    def _rest_command(
+        self, actor_id: str, command: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        allowed = {"action", "resting"}
+        unknown = set(command) - allowed
+        if unknown:
+            raise ValueError(
+                f"unknown rest fields: {', '.join(sorted(unknown))}"
+            )
+        if "resting" not in command:
+            raise ValueError("rest missing fields: resting")
+        resting = command["resting"]
+        if not isinstance(resting, bool):
+            raise ValueError("rest.resting must be a boolean")
+        actor = self._actor_manager.require(actor_id)
+        if resting:
+            campfire = self._campfire_near(actor.x, actor.y, CAMPFIRE_RADIUS)
+            if campfire is None:
+                return {
+                    "actorId": actor.actor_id,
+                    "action": "rest",
+                    "result": {
+                        "resting": False,
+                        "reason": "campfire_required",
+                    },
+                    "revision": self.revision,
+                }
+            if actor.actor_id not in self._resting:
+                self._resting.add(actor.actor_id)
+                self._bump_revision(1)
+                self.save()
+            result = {"resting": True, "campfireId": campfire.campfire_id}
+        else:
+            if actor.actor_id in self._resting:
+                self._resting.discard(actor.actor_id)
+                self._bump_revision(1)
+                self.save()
+            result = {"resting": False}
+        return {
+            "actorId": actor.actor_id,
+            "action": "rest",
+            "result": result,
+            "revision": self.revision,
         }
 
     # -------------------------------------------------------------- entities / creatures
@@ -1711,14 +2223,39 @@ class World:
                 self._bump_revision(
                     outcome.creatures_changed + outcome.generated_chunks
                 )
+            # Campfires burn out on the same explicit world clock. Resting is
+            # only valid while a lit campfire is in range, so clear it when the
+            # last nearby fire has expired (or the actor moved/was placed away).
+            expired_campfires = self._expire_campfires(current)
+            if expired_campfires:
+                self._bump_revision(len(expired_campfires))
+            cleared_resting = 0
+            for resting_actor_id in sorted(self._resting):
+                resting_actor = self._actor_manager.get(resting_actor_id)
+                if (
+                    resting_actor is None
+                    or self._campfire_near(
+                        resting_actor.x, resting_actor.y, CAMPFIRE_RADIUS
+                    )
+                    is None
+                ):
+                    self._resting.discard(resting_actor_id)
+                    cleared_resting += 1
+            if cleared_resting:
+                self._bump_revision(cleared_resting)
             visible_actors = self._actor_manager.visible_actors
+            environments: dict[str, BodyEnvironment] = {}
+            for actor in visible_actors:
+                environment = self._body_environment(actor)
+                if self._campfire_near(actor.x, actor.y, CAMPFIRE_RADIUS) is not None:
+                    environment = replace(environment, warm=True)
+                if actor.actor_id in self._resting:
+                    environment = replace(environment, resting=True)
+                environments[actor.actor_id] = environment
             body_changes = self._bodies.advance(
                 current,
                 (actor.actor_id for actor in visible_actors),
-                {
-                    actor.actor_id: self._body_environment(actor)
-                    for actor in visible_actors
-                },
+                environments,
             )
             if body_changes:
                 self._bump_revision(body_changes)
@@ -1729,6 +2266,8 @@ class World:
                 or outcome.forage_changed
                 or outcome.state_changed
                 or body_changes
+                or expired_campfires
+                or cleared_resting
             ):
                 self._dirty = True
             listener_changes = 0
@@ -1749,6 +2288,8 @@ class World:
                 "generatedChunks": outcome.generated_chunks,
                 "listenerChanges": listener_changes,
                 "bodyChanges": body_changes,
+                "campfiresExpired": len(expired_campfires),
+                "restingCleared": cleared_resting,
                 "activeRegions": outcome.active_regions,
                 "ecologyRegionsAdvanced": outcome.regions_advanced,
                 "forageChanged": outcome.forage_changed,
@@ -1798,8 +2339,9 @@ class World:
         """Apply one generic command to one actor.
 
         Supported commands are ``move`` (dx/dy, optional steps), ``say``
-        (text, optional duration), ``interact`` (harvest one nearby target),
-        ``inventory`` (read the actor's inventory) and ``inventory_move``
+        (text, optional duration), ``interact`` (harvest/drink one nearby
+        target), ``use_item`` (hand/slot), ``rest`` (resting), ``inventory``
+        (read the actor's inventory) and ``inventory_move``
         (from/fromIndex/to/toIndex). The command envelope is the same for every
         actor kind and every controller.
         """
@@ -1848,6 +2390,10 @@ class World:
                     # Fatigue: low health multiplies the energy cost per step.
                     if self._bodies.apply_move_effort(actor_id, outcome.moved):
                         self._bump_revision(1)
+                    # Any successful move ends resting (a blocked move does not).
+                    if actor_id in self._resting:
+                        self._resting.discard(actor_id)
+                        self._bump_revision(1)
                 if outcome.moved or outcome.generated or self._dirty:
                     self.save()
                 return {
@@ -1893,6 +2439,10 @@ class World:
                 if unknown:
                     raise ValueError(f"unknown interact fields: {', '.join(sorted(unknown))}")
                 return self._interact_command(actor_id)
+            if action == "use_item":
+                return self._use_item_command(actor_id, command)
+            if action == "rest":
+                return self._rest_command(actor_id, command)
             if action == "inventory":
                 unknown = set(command) - {"action"}
                 if unknown:
@@ -2050,6 +2600,8 @@ class World:
                 "chat": self._chat_payload(center.actor_id),
                 "inventory": self._inventories.snapshot(center.actor_id),
                 "body": self._bodies.public_snapshot(center.actor_id),
+                "resting": center.actor_id in self._resting,
+                "campfires": self._campfires_payload(x0, y0, x1, y1),
                 "entities": [
                     entity.to_dict()
                     for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
@@ -2102,6 +2654,8 @@ class World:
             entities_payload: list[dict[str, Any]] = []
             structures_payload: list[dict[str, Any]] = []
             creatures_payload: list[dict[str, Any]] = []
+            campfires_payload: list[dict[str, Any]] = []
+            resting = False
             if center is not None:
                 width = radius * 2 + 1
                 x0 = center.x - radius
@@ -2135,6 +2689,8 @@ class World:
                         x0, y0, x1, y1
                     )
                 ]
+                campfires_payload = self._campfires_payload(x0, y0, x1, y1)
+                resting = center.actor_id in self._resting
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -2165,6 +2721,10 @@ class World:
                     if center is not None
                     else None
                 ),
+                "resting": (
+                    resting if center is not None else None
+                ),
+                "campfires": campfires_payload,
                 "entities": entities_payload,
                 "structures": structures_payload,
                 "creatures": creatures_payload,
@@ -2193,6 +2753,22 @@ class World:
                 "chunks": self._chunk_manager.save_payload(),
                 "inventories": self._inventories.to_payload(actor_ids),
                 "bodies": self._bodies.to_payload(actor_ids),
+                "campfires": [
+                    campfire.to_payload()
+                    for campfire in sorted(
+                        self._campfires.values(),
+                        key=lambda campfire: (
+                            campfire.y,
+                            campfire.x,
+                            campfire.campfire_id,
+                        ),
+                    )
+                ],
+                "twig_cooldowns": {
+                    entity_id: self._twig_cooldowns[entity_id]
+                    for entity_id in sorted(self._twig_cooldowns)
+                },
+                "resting": sorted(self._resting),
                 "flower_regrowth": {
                     f"{x},{y}": when
                     for (x, y), when in sorted(self._flower_regrowth.items())

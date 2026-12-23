@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from adventure.actors import Actor
-from adventure.inventory import FLOWER_ITEM_ID, HOTBAR_SIZE, BACKPACK_SIZE, MAX_STACK_SIZE, RASPBERRY_ITEM_ID
+from adventure.inventory import FLOWER_ITEM_ID, HAND_SIZE, BACKPACK_SIZE, MAX_STACK_SIZE, RASPBERRY_ITEM_ID
 from adventure.world import (
     FLOWER_PICKED_VARIANT,
     FLOWER_TERRAIN_ID,
@@ -64,7 +64,7 @@ class EntityInventoryIntegrationTests(unittest.TestCase):
         self.assertFalse(collected["source"]["mature"])
         regrows_at = collected["source"]["regrowAt"]
         self.assertEqual(
-            response["inventory"]["hotbar"][0],
+            response["inventory"]["right_hand"][0],
             {"item": RASPBERRY_ITEM_ID, "count": 1},
         )
         self.assertFalse(world.entity("bush:integration").mature)
@@ -98,7 +98,7 @@ class EntityInventoryIntegrationTests(unittest.TestCase):
 
     def test_full_inventory_does_not_consume_raspberry_bush(self) -> None:
         world = self._make_world(entities=[self._bush()])
-        capacity = (HOTBAR_SIZE + BACKPACK_SIZE) * MAX_STACK_SIZE
+        capacity = (HAND_SIZE * 2 + BACKPACK_SIZE) * MAX_STACK_SIZE
         added = world.add_inventory_item(self.actor_id, FLOWER_ITEM_ID, capacity)
         self.assertEqual(added["leftover"], 0)
         self.assertFalse(world.inventory_can_accept(self.actor_id, RASPBERRY_ITEM_ID))

@@ -29,12 +29,16 @@ VIEW_Y0 = -10
 
 
 def _empty_inventory() -> dict:
-    return {"hotbar": [None] * 9, "backpack": [None] * 27}
+    return {
+        "right_hand": [None] * 3,
+        "left_hand": [None] * 3,
+        "backpack": [None] * 27,
+    }
 
 
-def _inventory_with_hotbar(stack: dict, index: int = 0) -> dict:
+def _inventory_with_hand(stack: dict, index: int = 0) -> dict:
     inventory = _empty_inventory()
-    inventory["hotbar"][index] = dict(stack)
+    inventory["right_hand"][index] = dict(stack)
     return inventory
 
 
@@ -166,7 +170,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
         self.assertEqual(self.worker.commands, [(request_id, {"action": "interact"})])
         self.assertEqual(self.world.inventory, _empty_inventory())
 
-        inventory = _inventory_with_hotbar({"item": "flower_cluster", "count": 2})
+        inventory = _inventory_with_hand({"item": "flower_cluster", "count": 2})
         payload = {
             "ok": True,
             "actorId": "self",
@@ -193,7 +197,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
         self.assertEqual(len(self.worker.views), 1)
 
         # A later authoritative view replaces the inventory...
-        newer = _inventory_with_hotbar({"item": "flower_cluster", "count": 3})
+        newer = _inventory_with_hand({"item": "flower_cluster", "count": 3})
         self.worker.emit(ViewEvent(WIDTH, HEIGHT, _view_state(revision=11, inventory=newer), None))
         self.assertTrue(self.session.pump())
         self.assertEqual(self.world.inventory, newer)
@@ -222,7 +226,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
 
         move_id = self.session.queue_command({
             "action": "inventory_move",
-            "from": "hotbar",
+            "from": "right_hand",
             "fromIndex": 0,
             "to": "backpack",
             "toIndex": 0,
@@ -231,7 +235,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
             self.worker.commands[-1][1],
             {
                 "action": "inventory_move",
-                "from": "hotbar",
+                "from": "right_hand",
                 "fromIndex": 0,
                 "to": "backpack",
                 "toIndex": 0,
@@ -313,7 +317,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
         self.assertEqual(self.session.pending_commands, 1)
         self.assertEqual((self.world.x, self.world.y), (2, 0))
 
-        inventory = _inventory_with_hotbar({"item": "flower_cluster", "count": 1})
+        inventory = _inventory_with_hand({"item": "flower_cluster", "count": 1})
         self.worker.emit(
             CommandEvent(
                 command_id,
@@ -345,7 +349,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
             session.queue_command({"action": "inventory"})
 
     def test_remote_world_merges_inventory_from_views(self) -> None:
-        inventory = _inventory_with_hotbar({"item": "raspberry", "count": 4})
+        inventory = _inventory_with_hand({"item": "raspberry", "count": 4})
         self.world._apply_state(_view_state(inventory=inventory))
         self.assertEqual(self.world.inventory, inventory)
         self.assertEqual(self.world.self_actor.inventory, inventory)
@@ -354,7 +358,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
         self.world._apply_state(_view_state())
         self.assertEqual(self.world.inventory, inventory)
         with self.assertRaises(RemoteWorldError):
-            self.world._apply_state(_view_state(inventory={"hotbar": [], "backpack": []}))
+            self.world._apply_state(_view_state(inventory={"right_hand": [], "backpack": []}))
         with self.assertRaises(RemoteWorldError):
             self.world.apply_inventory("not-an-inventory")
         self.assertEqual(self.world.inventory, inventory)
@@ -412,17 +416,17 @@ class RealWorkerTests(unittest.TestCase):
         self.assertEqual(events[1].payload["action"], "interact")
         self.assertEqual(events[1].payload["result"]["collected"]["item"], "flower_cluster")
         self.assertEqual(
-            events[1].payload["inventory"]["hotbar"][0],
+            events[1].payload["inventory"]["right_hand"][0],
             {"item": "flower_cluster", "count": 1},
         )
         # The view queued after the commands sees the harvest.
         self.assertEqual(
-            events[2].state["inventory"]["hotbar"][0],
+            events[2].state["inventory"]["right_hand"][0],
             {"item": "flower_cluster", "count": 1},
         )
         self.assertEqual(self.world.tile_code(self.actor.x, self.actor.y), 1)
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor.actor_id)["right_hand"][0],
             {"item": "flower_cluster", "count": 1},
         )
         view = events[2].state["view"]
