@@ -120,12 +120,21 @@ function formatBodyNumber(value) {
   return Object.is(rounded, -0) ? '0' : String(rounded)
 }
 
+/** Public sleep quality is a 0..1 number; anything else is simply omitted. */
+function formatSleepQuality(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    return null
+  }
+  return formatBodyNumber(value)
+}
+
 /**
  * One compact line for the public body snapshot (needs, conditions, symptoms
- * and the top-level resting flag). Only whitelisted public fields are read;
- * missing or malformed needs omit the whole line so legacy output is unchanged.
+ * and the top-level resting/sleeping flags). Only whitelisted public fields
+ * are read; hidden health, sleep debt and sleep reserve are never printed.
+ * Missing or malformed needs omit the whole line so legacy output is unchanged.
  */
-export function describeBody(body, resting = false) {
+export function describeBody(body, resting = false, sleeping = undefined, sleepQuality = undefined) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null
   const needs = body.needs
   if (!needs || typeof needs !== 'object' || Array.isArray(needs)) return null
@@ -166,6 +175,12 @@ export function describeBody(body, resting = false) {
     + `conditions: ${conditions.length > 0 ? conditions.join(', ') : 'none'}; `
     + `symptoms: ${symptoms.length > 0 ? symptoms.join(', ') : 'none'}`
   if (resting === true) line += '; resting'
+  if (sleeping === true) {
+    const quality = formatSleepQuality(sleepQuality)
+    line += quality === null ? '; sleeping' : `; sleeping (sleep quality ${quality})`
+  } else if (sleeping === false) {
+    line += '; awake'
+  }
   return `${line}.`
 }
 
@@ -585,7 +600,7 @@ export function formatState(state) {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     const solar = describeSolar(state.solar)
     if (solar) lines.push(solar)
-    const body = describeBody(state.body, state.resting)
+    const body = describeBody(state.body, state.resting, state.sleeping, state.sleepQuality)
     if (body) lines.push(body)
     lines.push(...describeOthers(state))
     lines.push(...describeRecentChat(state.chat))
@@ -761,4 +776,25 @@ export function formatRestResult(result, requested) {
   if (requested === false) return 'Resting: you stopped resting.'
   if (outcome?.resting === false) return 'Resting: you are not resting.'
   return 'Resting: the rest state did not change.'
+}
+
+export function formatSleepResult(result, requested) {
+  const outcome = result && typeof result === 'object' && !Array.isArray(result) ? result : null
+  if (outcome?.sleeping === true) {
+    if (requested === false) return 'Sleeping: you are still sleeping.'
+    const quality = formatSleepQuality(outcome.sleepQuality)
+    return quality === null
+      ? 'Sleeping: you are now sleeping.'
+      : `Sleeping: you are now sleeping (sleep quality ${quality}).`
+  }
+  if (outcome?.sleeping === false) {
+    if (requested === true) {
+      const reason = cleanBodyText(outcome.reason, 80)
+      return reason === ''
+        ? 'Could not start sleeping: the server did not enter the sleeping state.'
+        : `Could not start sleeping: ${reason}.`
+    }
+    return 'Sleeping: you woke up.'
+  }
+  return 'Sleeping: the sleep state did not change.'
 }

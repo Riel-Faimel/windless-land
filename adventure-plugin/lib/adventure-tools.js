@@ -16,6 +16,7 @@ import {
   formatInventory,
   formatMoveResult,
   formatRestResult,
+  formatSleepResult,
   formatState,
   formatUseItemResult,
   INVENTORY_SLOTS,
@@ -53,6 +54,7 @@ export const ADVENTURE_TOOL_NAMES = Object.freeze([
   'adventure_interact',
   'adventure_use_item',
   'adventure_rest',
+  'adventure_sleep',
   'adventure_inventory',
   'adventure_events',
   'adventure_event_policy',
@@ -383,6 +385,17 @@ function restArgs(args) {
   return { resting: value }
 }
 
+function sleepArgs(args) {
+  const input = argObject(args)
+  for (const key of Object.keys(input)) {
+    if (key !== 'sleeping') throw new Error(`unknown parameter "${key}".`)
+  }
+  const value = input.sleeping
+  if (value === undefined || value === null) return { sleeping: undefined }
+  if (typeof value !== 'boolean') throw new Error('sleeping must be a boolean.')
+  return { sleeping: value }
+}
+
 function agentIdOf(exec) {
   const id = exec?.agent?.id
   return typeof id === 'string' && id.trim() !== '' ? id : undefined
@@ -527,7 +540,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_get_state',
-    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). When the running world provides it, the state text also shows your character's local solar time, period (night/twilight/day), and daylight percentage; these follow your character's longitude (east-west position), not a single global world day/night flag. When body data is present, a single "Body:" line shows hydration, nutrition, temperature, energy and morale, any condition names and phases (for example 感冒), current symptoms, and whether you are resting. When the state includes visible ruin blocks (state.structures), a compact "Structure blocks in view:" line gives counts by kind (wall and pillar are blocking; floor and rubble are walkable) and the nearest block; these are independent ruins without quest, task or NPC meaning. Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
+    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). When the running world provides it, the state text also shows your character's local solar time, period (night/twilight/day), and daylight percentage; these follow your character's longitude (east-west position), not a single global world day/night flag. When body data is present, a single "Body:" line shows hydration, nutrition, temperature, energy (your 精力/fatigue; there is no attention stat) and morale, any condition names and phases (for example 流感), current symptoms, resting when true, and the sleep state: sleeping with its public sleep quality, or awake. Hidden health, sleep debt and sleep reserve are never shown. When the state includes visible ruin blocks (state.structures), a compact "Structure blocks in view:" line gives counts by kind (wall and pillar are blocking; floor and rubble are walkable) and the nearest block; these are independent ruins without quest, task or NPC meaning. Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
     parameters: {
       type: 'object',
       properties: {},
@@ -669,7 +682,12 @@ export function defineAdventureTools({
       const lines = [formatUseItemResult(outcome.result)]
       if (inventory) lines.push('', formatInventory(inventory))
       if (outcome.state) {
-        const body = describeBody(outcome.state.body, outcome.state.resting)
+        const body = describeBody(
+          outcome.state.body,
+          outcome.state.resting,
+          outcome.state.sleeping,
+          outcome.state.sleepQuality,
+        )
         if (body) lines.push('', body)
       }
       return { text: lines.join('\n') }
@@ -678,7 +696,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_rest',
-    description: 'Start, stop or toggle resting at a lit campfire. Pass resting=true to start resting (only possible within 2 tiles of a lit campfire; otherwise the server reports campfire_required and you stay not resting), resting=false to stop resting, or omit resting to toggle based on your current state. Resting improves energy and morale recovery. Returns the rest outcome and the updated body line when available. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    description: 'Start, stop or toggle a short fire-side rest at a lit campfire (the R key in the human client). Pass resting=true to start resting (only possible within 2 tiles of a lit campfire; otherwise the server reports campfire_required and you stay not resting), resting=false to stop resting, or omit resting to toggle based on your current state. This is a short fire-side rest, not sleep: it requires a lit campfire, while adventure_sleep (Ctrl+R) can start anywhere. Resting improves energy and morale recovery; resting wakes a sleeping actor. Returns the rest outcome and the updated body line when available. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {
@@ -710,7 +728,58 @@ export function defineAdventureTools({
       observeIfPossible(agentId, outcome.state, observeState)
       const lines = [formatRestResult(outcome.result, resting)]
       if (outcome.state) {
-        const body = describeBody(outcome.state.body, outcome.state.resting)
+        const body = describeBody(
+          outcome.state.body,
+          outcome.state.resting,
+          outcome.state.sleeping,
+          outcome.state.sleepQuality,
+        )
+        if (body) lines.push('', body)
+      }
+      return { text: lines.join('\n') }
+    },
+  })
+
+  tools.push({
+    name: 'adventure_sleep',
+    description: 'Start or stop sleeping (the Ctrl+R sleep in the human client). Pass sleeping=true to start sleeping, sleeping=false to wake up, or omit sleeping to toggle based on your current state. Any actor can sleep anywhere; no campfire is required. Sleeping is separate from adventure_rest (R by a lit campfire), which is only a short fire-side rest. Sleep quality depends on your environment and is shown in the body line while sleeping; energy is your 精力/fatigue need, not an attention stat. Moving, harvesting, using an item or resting wakes you automatically. Returns the sleep outcome (sleeping or waking, with sleep quality when available) and the updated body line. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    parameters: {
+      type: 'object',
+      properties: {
+        sleeping: {
+          type: 'boolean',
+          description: 'true to start sleeping, false to wake up; omit to toggle from your current state.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const parsed = sleepArgs(args)
+      const agentId = requireAgent(exec)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
+      const bound = getServiceFor(agentId)
+      if (typeof bound.sleep !== 'function') {
+        throw new Error('This game adapter does not support sleeping.')
+      }
+      let sleeping = parsed.sleeping
+      if (sleeping === undefined) {
+        if (typeof bound.getState !== 'function') {
+          throw new Error('This game adapter cannot read your current sleep state; pass sleeping=true or sleeping=false.')
+        }
+        const current = await bound.getState({ signal: exec?.signal })
+        sleeping = current?.sleeping !== true
+      }
+      const outcome = await bound.sleep({ sleeping, signal: exec?.signal })
+      observeIfPossible(agentId, outcome.state, observeState)
+      const lines = [formatSleepResult(outcome.result, sleeping)]
+      if (outcome.state) {
+        const body = describeBody(
+          outcome.state.body,
+          outcome.state.resting,
+          outcome.state.sleeping,
+          outcome.state.sleepQuality,
+        )
         if (body) lines.push('', body)
       }
       return { text: lines.join('\n') }

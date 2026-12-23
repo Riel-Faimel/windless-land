@@ -750,6 +750,30 @@ export class AdventureHttpService {
     return { result, state }
   }
 
+  async sleep({ actorId, controllerOwner = '', sleeping, signal, expectedWorldId } = {}) {
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'sleep', sleeping },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
+    const result = response.result && typeof response.result === 'object'
+      ? response.result
+      : { sleeping: false }
+    const state = await this.getState({ actorId, controllerOwner, expectedWorldId, signal })
+    return { result, state }
+  }
+
   async inventory({ actorId, controllerOwner = '', signal, expectedWorldId } = {}) {
     const response = await this._withController(
       actorId, expectedWorldId, controllerOwner,
@@ -859,6 +883,12 @@ export function bindAdventureService(service, binding, { controllerOwner = '' } 
       controllerOwner,
     }),
     rest: (options = {}) => service.rest({
+      ...options,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
+    }),
+    sleep: (options = {}) => service.sleep({
       ...options,
       actorId,
       expectedWorldId,

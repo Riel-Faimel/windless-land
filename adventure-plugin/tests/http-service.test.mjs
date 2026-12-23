@@ -497,6 +497,50 @@ test('adapter sends use_item and rest commands and returns refreshed state', asy
   })
 })
 
+test('adapter sends sleep commands and returns refreshed sleep state', async () => {
+  await withServer({}, async ({ service, server, state }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+
+    const started = await bound.sleep({ sleeping: true })
+    assert.equal(started.result.sleeping, true)
+    assert.equal(started.result.sleepQuality, 0.72)
+    assert.equal(started.state.sleeping, true)
+    assert.equal(started.state.sleepQuality, 0.72)
+
+    const stopped = await bound.sleep({ sleeping: false })
+    assert.equal(stopped.result.sleeping, false)
+    assert.equal(stopped.result.sleepQuality, undefined)
+    assert.equal(stopped.state.sleeping, false)
+    assert.equal(stopped.state.sleepQuality, null)
+
+    // Server v1.1: ordinary physical actions wake a sleeping actor first.
+    await bound.sleep({ sleeping: true })
+    const moved = await bound.move({ dx: 0, dy: 1 })
+    assert.equal(moved.state.sleeping, false)
+    assert.equal(moved.state.sleepQuality, null)
+
+    const commands = server.requests.filter((r) => r.url === '/api/actors/ai-1/commands')
+    assert.deepEqual(
+      commands.map((r) => r.body),
+      [
+        { action: 'sleep', sleeping: true },
+        { action: 'sleep', sleeping: false },
+        { action: 'sleep', sleeping: true },
+        { action: 'move', dx: 0, dy: 1 },
+      ],
+    )
+    assert.ok(commands.every((r) => r.authorization === `Bearer ${registered.token}`))
+    assert.ok(commands.every((r) => r.worldHeader === WORLD_ID))
+    assert.equal(state.sleeping, false)
+  })
+})
+
 test('logout and heartbeat use the account controller token and binary request bodies', async () => {
   await withServer({}, async ({ service, server, state }) => {
     const registered = await service.registerAccount({

@@ -7,10 +7,10 @@
 - **账号登录与自动续接**：`adventure_login` 用昵称 + 密码登录；只有首次注册新账号才额外提供当前世界的 `joinCode`。服务器在 register/密码 login 时轮换 `resumeToken`（插件立即保存新值），resume 保留 token 但接管 controller。新 DSH 对话自动用保存的 token 恢复**同一账号的同一角色**并接管 controller。`adventure_logout` 立即隐藏角色、撤销 controller/resume token 并删除本地凭据。
 - **多对话/多账号**：每个 DSH 对话有独立的 controller 授权；同账号的多个对话只有一个持 controller，旧对话不会在失败后自动反抢。不同账号（同一世界）各有自己的角色。没有账号凭据的对话只会要求 `adventure_login`，**不会**创建角色；旧的 host-token 创建/认领入口已删除。
 - **在线心跳**：watcher 存活期间插件按不超过 10 秒的间隔发送 `POST /api/accounts/heartbeat`（若会话文件报告更短的 presence grace，则进一步缩短）。agent dispose / watcher 停止后心跳停止，服务器在 grace（默认 30 秒）后隐藏角色，但角色状态和存档保留。
-- **通用角色操作**：读取状态、移动、说话、采集和整理物品栏都通过服务端统一的 actor 命令路由；不再有“AI 专用移动”和“人类专用移动”两套角色规则。AI 和人类角色一样拥有 9 格物品栏和 27 格背包。
+- **通用角色操作**：读取状态、移动、说话、采集、使用物品、休息、睡眠和整理物品栏都通过服务端统一的 actor 命令路由；不再有“AI 专用移动”和“人类专用移动”两套角色规则。AI 和人类角色一样拥有左右手各 3 格（`right_hand` / `left_hand`）加 27 格背包，没有 9 格 hotbar。
 - **事件分级与固定处理**：按角色 5×5 附近的其他角色和地形变化生成事件；每个绑定有独立事件策略，可执行固定 `say` / `follow` 而不唤醒模型。
 - **紧凑事件通知**：事件带世界名、`worldId`、revision、其他角色的 `actorId`/名称/类型，不附完整地图；地图仍由 `adventure_get_state` 按需提供。
-- **API v5 二进制 MessagePack 长轮询**：所有游戏 HTTP 请求/响应体使用标准 MessagePack（`Content-Type`/`Accept: application/x-msgpack`）；`/api/world/observe` 返回紧凑观察；watcher 用 host token 只做世界读取/观察，controller 操作全部使用账号登录换取的 controller token。
+- **API v6 二进制 MessagePack 长轮询**：所有游戏 HTTP 请求/响应体使用标准 MessagePack（`Content-Type`/`Accept: application/x-msgpack`）；`/api/world/observe` 返回紧凑观察；watcher 用 host token 只做世界读取/观察，controller 操作全部使用账号登录换取的 controller token。
 
 ## 使用
 
@@ -36,11 +36,14 @@
 |---|---|
 | `adventure_login` | 用 `name`（账号昵称）和 `password` 登录。仅首次注册新账号时再传 `joinCode`（当前世界的 join code，由世界管理器显示）；已有账号省略 `joinCode`。成功后插件保存返回的 resume token（不保存密码）、绑定本对话并启动心跳。返回角色状态（含局部地图、图例、可见实体/生物摘要）。**没有 `adventure_join`，注册是唯一创建角色的方式。** |
 | `adventure_logout` | 立即隐藏当前账号角色、释放 controller、撤销 resume token，并删除本地凭据。角色状态保留在存档中；再次 `adventure_login` 可回来。 |
-| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离、局部地图和最近公共聊天上下文（`state.chat` 最新若干条，正序）；地图含树/碎石/木桩/树莓丛/兔/鸟/狐等标记、legend 和优先级，并附带可见实体/生物的计数、每种最近项与按距离排序的详情。若服务端提供 `solar`，还显示角色经度对应的本地太阳时、昼夜阶段和日照百分比。 |
+| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离、局部地图和最近公共聊天上下文（`state.chat` 最新若干条，正序）；地图含树/碎石/木桩/树莓丛/兔/鸟/狐等标记、legend 和优先级，并附带可见实体/生物的计数、每种最近项与按距离排序的详情。若服务端提供 `solar`，还显示角色经度对应的本地太阳时、昼夜阶段和日照百分比。若提供 `body`，附一行 `Body:`：公开需求（hydration、nutrition、temperature、energy（精力/疲劳）、morale）、病症名与阶段（例如 `流感 (flu, symptomatic)`）、症状、`resting` 以及睡眠状态（`sleeping (sleep quality 0.73)` 或 `awake`）。隐藏的 health、sleepDebt、reserve 不显示。 |
 | `adventure_move` | 移动自己的角色。`dx`、`dy` 为 -1/0/1，`steps` 为 1–30；遇到地形或任何其他角色提前停下。返回状态同样含地图 legend 与可见实体/生物摘要。 |
 | `adventure_say` | 让自己的角色在窗口里显示一条对话气泡；消息也进入附近公共聊天，并向听得到的其他角色产生 `actor_said`（自己的发言不会给自己产生事件）。最多 160 个字符。 |
-| `adventure_interact` | 采集身边一个目标：与人类按 E 相同，从当前格开始按固定顺序检查相邻 8 格，采到第一个可用的花簇或树莓丛。返回采集结果（`item`/`count`/`source`）和物品栏摘要。 |
-| `adventure_inventory` | 查看自己的 9 格物品栏和 27 格背包；传入 `from`、`fromSlot`、`to`、`toSlot`（槽位从 1 开始，hotbar 1–9、backpack 1–27）可移动整堆：同物品合并到堆叠上限，不同物品交换，剩余留在来源。不带参数时只查看。 |
+| `adventure_interact` | 采集身边一个目标或喝水：与人类按 E 相同，从当前格开始按固定顺序检查当前格和相邻 8 格：优先花簇/树莓丛，再是树上枯枝，最后在河/溪/大河旁喝淡水。返回采集/饮水结果和物品栏摘要。 |
+| `adventure_use_item` | 使用一只手里的物品：`hand` 为 `left`/`right`，`slot` 为 1–3（该手内从 1 开始）。3 个枯枝（twig）在相邻空格生成点燃的营火并消耗 3 个枯枝；树莓（raspberry）恢复营养和水分；花簇（flower_cluster）恢复士气。使用物品会结束 `resting` 并唤醒睡眠中的角色。返回结果、刷新后的物品栏和 `Body:` 行。 |
+| `adventure_rest` | 在点燃的营火旁开始、停止或切换**火边短休**（人类客户端 R 键）：`resting=true` 需要 2 格内有营火，否则服务器返回 `campfire_required`；`resting=false` 停止；省略 `resting` 则读取当前状态后切换。rest 提升精力和士气恢复，**不是睡眠**。 |
+| `adventure_sleep` | 开始、停止或切换**睡眠**（人类客户端 Ctrl+R）：`sleeping=true` 入睡，`sleeping=false` 醒来，省略则读取当前状态后切换。任何角色都能在任何地点睡觉，**不需要营火**，与 `adventure_rest` 的火边短休不同；睡眠质量取决于环境，并在睡眠时显示在 `Body:` 行。移动、采集、使用物品、rest 都会自动唤醒。返回睡眠/醒来结果与更新后的 `Body:` 行。 |
+| `adventure_inventory` | 查看自己左右手各 3 格（`right_hand`、`left_hand`）与 27 格背包（`backpack`）；槽位从 1 开始（手 1–3、backpack 1–27）。传入 `from`、`fromSlot`、`to`、`toSlot` 可移动整堆：同物品合并到堆叠上限，不同物品交换，剩余留在来源。没有 9 格 hotbar。不带参数时只查看。 |
 | `adventure_events` | 查询当前绑定的**持久化语义事件日志**（最新优先）；`limit` 1–100 默认 20，`beforeId`/`afterId` 翻页，`type`、`minLevel`/`maxLevel`（0–4）、`includeDuplicates`（默认 true）。low/silent/ignored/cooldown/重复事件都列出，带 eventId、类型、等级/来源、revision、时间、摘要/坐标、duplicateOf/override 标记和脚本结果/错误。传 `eventId` + `setLevel` 只覆写该条日志记录的等级/来源（不重放脚本、不再次通知）；只传 `eventId` 读取单条。 |
 | `adventure_event_policy` | 读取或修改**当前绑定角色**的注意力/事件策略：`attentionRules`（有序、整体替换、空数组清除，含默认人类对话规则）、`retentionMaxEvents`（50–5000，默认 500），以及当前 per-type `wakeAt`、`rules`（`default`/`notify`/`ignore`/`say`/`follow`）和 `reset`。默认策略让人类 `actor_said` 通知、其他 AI 对话只记录。每个角色独立保存。 |
 
@@ -48,10 +51,11 @@
 
 ### 本地地图与可见实体/生物
 
-`adventure_get_state`、`adventure_login` 和 `adventure_move` 返回的 state 都带局部地图；当前 v5 服务端的 state 顶层 `entities` / `creatures` 数组会画在地图上并在可见对象区列出（没有对象时显示 `none visible`）。state 顶层 `chat`（最多 50 条公共消息，正序）显示其中最新 8 条作为最近聊天上下文。
+`adventure_get_state`、`adventure_login` 和 `adventure_move` 返回的 state 都带局部地图；当前 API v6 服务端的 state 顶层 `entities` / `creatures` 数组会画在地图上并在可见对象区列出（没有对象时显示 `none visible`）。state 顶层 `chat`（最多 50 条公共消息，正序）显示其中最新 8 条作为最近聊天上下文。
 
 - 当服务端的 state 顶层有有效的 `solar` 对象时，`formatState`（`adventure_get_state`、`adventure_login`、`adventure_move` 的文本）会在角色行后附一行，例如 `Local solar time: 12:34 (day), daylight 93%.`。该行只读显示 `localClock`、`period`（`night` / `twilight` / `day`）和 `daylight`（0–1 显示为百分比）；它表示角色经度（东西位置）对应的本地太阳时和日照，随经度变化，不是全局世界昼夜开关。旧服务端缺少 `solar`，或对象/字段类型、范围无效时，该行直接省略，其余输出不变，也不会抛错。
 - 当服务端的 state 顶层有有效的 `structures` 列表时，`formatState` 会在可见实体/生物摘要后附一行，例如 `Structure blocks in view: wall 4, pillar 3, floor 12, rubble 5. Nearest: wall at (3, 2), distance 2.`。它读取 `kind`（`wall` / `pillar` / `floor` / `rubble`）、整数 `x`/`y` 与 `variant`；只统计合法条目，按固定 kind 顺序；`wall` 与 `pillar` 阻挡移动，`floor` 与 `rubble` 可通行；最近项按切比雪夫距离计算（绑定角色在附近时）。`structures` 缺失、不是数组、为空或条目全部无效时省略该行，输出与旧版一致。这些是独立废墟，没有任务/任务点/NPC/物品语义；地图 glyph 不改动。
+- 当服务端提供 `state.body` 时，`Body:` 行显示 hydration、nutrition、temperature、energy（精力/疲劳；没有 attention 属性）和 morale 五项公开需求，conditions（名称与阶段，例如 `流感 (flu, symptomatic)`）、symptoms、`resting`（仅 true 时）以及睡眠状态：`sleeping (sleep quality 0.73)`（quality 为 0–1，仅睡眠时显示；缺失/非法值时只显示 `sleeping`）或 `awake`。旧服务端没有 `sleeping` 字段时该行与原来完全一致。隐藏的 health、sleepDebt、reserve 从不出现在文本中。API v6 state 顶层提供 `sleeping` 与 `sleepQuality`；`sleep` 命令可在任意地点入睡/醒来，`move`/`interact`/`use_item`/`rest` 会自动唤醒。
 - 图例：`A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, R=rock, S=stump, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature`。
 - 一格多对象时只画一个 glyph，优先级：`A > H > C > T > R > S > B > b > f > r > v > E > ?`。所有重叠对象仍会出现在详情列表里。
 - 地图上方的 `Visible entities & creatures` 段包含：按 kind 计数、每种 kind 的最近一项（坐标、`dx`/`dy`、切比雪夫距离、可用的 id），以及按距离从近到远排序的逐对象详情。树莓丛标为 `raspberry_bush (mature)` 或 `(immature)`，未成熟时带 `regrowAt`；`rock`/`stump` 是普通结构实体，不显示 mature/regrowAt 字段；未知/未来 kind 分别降级为 `E` / `?` 并保留原 kind 名称。实体 kind 大小写不敏感匹配已知类型，计数/详情使用规范的小写 kind 名称。
@@ -177,12 +181,12 @@
 
 打包/冻结版本默认把数据放在 `Documents\YamAdventure\saves\`。插件在源码会话不存在时会回退该目录（以及 OneDrive 下的 Documents 候选）；可用 `YAM_ADVENTURE_DATA_DIR` 或 `YAM_ADVENTURE_SESSION_FILE` 指定自定义位置；事件日志目录可用 `YAM_ADVENTURE_EVENT_LOG_DIR` 单独覆盖；账号凭据文件可用 `YAM_ADVENTURE_ACCOUNT_FILE` 覆盖（默认 `adventure-plugin/data/account.json`）。
 
-### API v5（二进制 MessagePack）
+### API v6（二进制 MessagePack）
 
 - 所有游戏 HTTP 请求/响应**体**统一为 `Content-Type: application/x-msgpack` 的标准 MessagePack 二进制；请求同时发送 `Accept: application/x-msgpack`，用 `response.arrayBuffer()` 读出后解包。不是 JSON，也没有 JSON 回退。`saves/session.json` 仍按原样用 JSON 读取。
 - 零依赖编解码在 [`lib/wire.js`](lib/wire.js)：`packWire(value) -> Uint8Array`、`unpackWire(bytes) -> value`（同时导出 `WIRE_CONTENT_TYPE`、`MAX_WIRE_DEPTH=64`）。支持 null/bool、最短 int/uint 8/16/32/64、float64（也能解 float32）、UTF-8 fix/8/16/32 字符串、fix/16/32 数组和仅字符串 key 的 fix/16/32 map。拒绝非字符串/重复 map key、非有限 float（NaN/Infinity）、不支持的 JS 类型、截断/尾随/过深数据；解码 64 位整数超出 JS 安全整数范围会明确报错；整数编码要求 JS safe integer。
 - query strings、`Authorization`、`X-Adventure-World`、请求/响应业务字段形状都不变；错误体同样是 binary，仍为 `{ok:false,error:{code,message}}`（工具仍保留 error.code/message/status/currentWorldId 等映射）。空 POST body 仍可不发送 Content-Type（服务端视为 `{}`）；非空 body 一定打包。
-- 会话文件 `apiVersion` 必须是 **5**；API v4（无账号）和更旧的 v3 不再支持，插件会报告 unsupported API version。会话文件还提供 `startedAt`、`joinCode`（每次服务器启动随机；可固定，仅供首次注册）、`presenceGraceSeconds`（默认 30）等字段。所有端点（world、view、observe、账号、commands 等）统一走这个二进制 `_request` 路径。
+- 会话文件 `apiVersion` 必须是 **6**；API v5 及更旧版本不再支持，插件会报告 unsupported API version。会话文件还提供 `startedAt`、`joinCode`（每次服务器启动随机；可固定，仅供首次注册）、`presenceGraceSeconds`（默认 30）等字段。所有端点（world、view、observe、账号、commands 等）统一走这个二进制 `_request` 路径。
 
 游戏服务端提供：
 
@@ -194,8 +198,8 @@
 - `POST /api/accounts/resume` `{resumeToken}`：持久 token 自动恢复；不轮换 token，返回同一角色并接管旧 controller。
 - `POST /api/accounts/logout`（controller token）：立即隐藏角色、撤销 controller 和 resume token。
 - `POST /api/accounts/heartbeat`（controller token）：刷新在线状态；已隐藏的角色可由此恢复。
-- `POST /api/actors/<actorId>/commands`：controller token 执行 `move` / `say` / `interact` / `inventory` / `inventory_move`。
-- 账号成功响应包含 `ok`、`apiVersion: 5`、`token`、`controllerId`、`resumeToken`、`resumeRevision`、`actor`、`worldId`、`worldName`、`generator`、`seed`、`revision` 等。错误仍是 `{ok:false,error:{code,message}}`；账号错误码包括 `INVALID_JOIN_CODE`、`ACCOUNT_EXISTS`、`INVALID_CREDENTIALS`、`INVALID_RESUME_TOKEN`、`ACCOUNT_OFFLINE`、`ACCOUNT_REQUIRED`。
+- `POST /api/actors/<actorId>/commands`：controller token 执行 `move` / `say` / `interact` / `use_item` / `rest` / `sleep` / `inventory` / `inventory_move`。
+- 账号成功响应包含 `ok`、`apiVersion: 6`、`token`、`controllerId`、`resumeToken`、`resumeRevision`、`actor`、`worldId`、`worldName`、`generator`、`seed`、`revision` 等。错误仍是 `{ok:false,error:{code,message}}`；账号错误码包括 `INVALID_JOIN_CODE`、`ACCOUNT_EXISTS`、`INVALID_CREDENTIALS`、`INVALID_RESUME_TOKEN`、`ACCOUNT_OFFLINE`、`ACCOUNT_REQUIRED`。
 - `POST /api/controllers` 只保留给非账号角色/人类客户端；**账号角色不能用 host token 创建或认领**（服务器返回 `ACCOUNT_REQUIRED`）。插件已删除 `joinNew`/`claimActor` 和 `adventure_join`。
 
 `X-Adventure-World` 不匹配时，工具调用在读写前返回 `409 WORLD_MISMATCH`。插件只对当前 world 的绑定产生自动事件；切换世界后不会自动接管新世界。

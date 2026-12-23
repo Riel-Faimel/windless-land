@@ -205,6 +205,7 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
       symptoms: [],
     },
     resting: false,
+    sleeping: false,
     campfires: [],
     accounts: new Map(),
     actorSeq: 0,
@@ -291,6 +292,8 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
     next.actors = visibleActors()
     next.body = state.body
     next.resting = state.resting
+    next.sleeping = state.sleeping
+    next.sleepQuality = state.sleeping ? 0.72 : null
     next.campfires = state.campfires
     return next
   }
@@ -510,6 +513,10 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
         account.actor = { ...account.actor, ...patch }
         if (state.self.actorId === account.actor.actorId) state.self = account.actor
       }
+      // Server v1.1: physical actions wake a sleeping actor before they run.
+      if (['move', 'interact', 'use_item', 'rest'].includes(body.action)) {
+        state.sleeping = false
+      }
       if (body.action === 'move') {
         updateActor({
           x: account.actor.x + body.dx * (body.steps || 1),
@@ -645,6 +652,24 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
             action: 'rest',
             result,
             revision: 6,
+          },
+        }
+      }
+      if (body.action === 'sleep') {
+        if (typeof body.sleeping !== 'boolean') {
+          return error(400, 'INVALID_REQUEST', 'sleep.sleeping must be a boolean.')
+        }
+        state.sleeping = body.sleeping
+        if (state.sleeping) state.resting = false
+        const result = { sleeping: state.sleeping }
+        if (state.sleeping) result.sleepQuality = 0.72
+        return {
+          body: {
+            ok: true,
+            actorId: account.actor.actorId,
+            action: 'sleep',
+            result,
+            revision: 7,
           },
         }
       }
