@@ -69,7 +69,7 @@
 - `SolarSnapshot.sample(epoch, x)` 是 frozen dataclass；`sample_at(x)` 在同一 epoch 重采样任意其他列，`advance(seconds)` 前进时间，`daylight_at(snapshot, x)` 是给 UI 的任意列白昼辅助函数。`to_payload()` / `from_payload()` 处理可 JSON/MessagePack 的字符串键对象；`from_payload()` 对缺失、截断、类型错误或与 epoch/x 不一致的数据返回 `None`，不会破坏正常视野。
 - `World.view_snapshot` 与 `observation_snapshot` 在顶层加入 `solar`，用登记兴趣时同一个显式 `now`/默认 ecology 时钟和中心角色 x 生成。其键恰好是 `epoch`、`x`、`longitudeDegrees`、`longitudePeriodCells`、`dayLengthSeconds`、`phase`、`localHour`、`localClock`、`sunElevation`、`daylight`、`period`。中心角色不存在时观察快照的 `solar` 为 `null`。`world_snapshot` 不加 `solar`；**不改变 `SAVE_FORMAT`（仍为 6）或 `API_VERSION`（仍为 5），也不向存档写入任何太阳时字段**。
 - 客户端 `RemoteWorld.solar` 解析为 `SolarSnapshot | None`，缺失或非法 `solar` 的 mock/旧状态视为 `None` 且不影响其他状态；`fetch_map()` 仍返回原始 state。`RemoteWorld.solar_at(x)` / `daylight_at(x)` 可在最近一次快照的同一 epoch 对任意 x 重采样。
-- 桌面 UI 不等待世界 revision 或网络变化：`MainWindow` 顶栏新增紧凑 `solar_label` 芯片（例如 `太阳时 12:34 · 昼`；`暮` 为晨昏，`夜` 为夜），提示说明经度、每宏观区域列 1 太阳时和 24 分钟一昼夜；专用 0.5 秒计时器推动标签与重绘，关闭窗口时停止。主画布在绘制完地形/景物/角色等最上层按每个可见世界 x 的白昼计算 28 段水平半透明夜色渐变（低饱和冷蓝灰、峰值 alpha 128，白昼为 0，晨昏平滑）；不是整张统一的全局开关。地图窗口在标记下方对地图矩形用同一规则着色，并在信息标签追加太阳时/时段；其计时器在关闭时停止。没有 `solar` 的假世界不显示芯片、不染色、不报错。整体保持荒原/遗迹的疏离色调：苍白干热白昼与冷蓝灰夜色，而不是饱和的温馨配色。
+- 桌面 UI 不等待世界 revision 或网络变化：`MainWindow` 顶栏新增紧凑 `solar_label` 芯片（例如 `太阳时 12:34 · 昼`；`暮` 为晨昏，`夜` 为夜），提示说明经度、每宏观区域列 1 太阳时和 24 分钟一昼夜；专用 0.5 秒计时器推动标签与重绘，关闭窗口时停止。主画布在绘制完地形/景物/角色等最上层按每个可见世界 x 的白昼计算 28 段水平半透明夜色渐变（低饱和冷蓝灰、峰值 alpha 128，白昼为 0，晨昏平滑）；不是整张统一的全局开关。地图窗口在标记下方对地图矩形用同一规则着色，并在信息标签追加太阳时/时段；其计时器在关闭时停止。没有 `solar` 的假世界不显示芯片、不染色、不报错。本次只在已有画面上叠加夜色和太阳时，不改变现有地形/美术风格，不做整体美术重做。
 
 ## 服务端 API v5
 
