@@ -10,7 +10,7 @@
 - **结构压花修复**：`World._clear_flowers_under_structures` 在每次区块填充时把结构格上的开花草地（variant 2）清为普通草地（variant 1）并移除对应 `_flower_regrowth` 计时；幂等、先于实体生成，存档/读档一致。结构不会改地形生成规则，仅清除覆盖格的花簇状态。
 - **太阳纬度与季节**：`LatitudeLayout.latitude_degrees_at(y)` 以种子布局的赤道/极地边界把 y 映到 [-90,90]（地图北面为正）；`solar.py` 加 `AXIAL_TILT_DEGREES=23.44`、`SOLAR_YEAR_DAYS=365.2422`（`SOLAR_YEAR_SECONDS = 1440*365.2422`），太阳高度 = 纬度/赤纬/时角几何公式；payload 增 `latitudeDegrees/seasonAngleDegrees/declinationDegrees/dayLengthHours/sunriseLocalHour/sunsetLocalHour`（极昼/极夜日出日落为 null）。经度时差不变，所有值派生不写存档；UI 提示/地图信息显示纬度与昼长。
 - **素材调研**：`docs/art/asset-candidates/REPORT.md` + `index.html` + 17 张官方预览图（untracked，调研用；不提交版权预览）。按像素/手绘/扁平/预渲染风格给 7 个主候选；推荐 A1 LPC（全包像素）、B1 CodeSpree + B3（现代厚涂）、C1 Kenney（CC0）。用户还没选最终画风。
-- **验证**：`test_solar`+`test_latitude` 27 tests OK；地形模块/metadata/assets 38 tests OK 后合并三地形又修种子并重跑 29 tests OK；UI Tile/Solar/Structure/LocalMap/Chat/Input 35 tests OK；结构压花 3 tests OK（调整过与新地形相关的测试种子/选址）；`test_riverbank` 更新为合并全部地形后的种子 `riverbank-merge-11`。远端 `origin/main` 停在 `9a8e5db`；本地 main 有多笔新提交，`git push` 因 `SEC_E_NO_CREDENTIALS` 失败，提权被拒，未绕过。
+- **验证**：`test_solar`+`test_latitude` 27 tests OK；地形模块/metadata/assets 38 tests OK 后合并三地形又修种子并重跑 29 tests OK；UI Tile/Solar/Structure/LocalMap/Chat/Input 35 tests OK；结构压花 3 tests OK（调整过与新地形相关的测试种子/选址）；`test_riverbank` 更新为合并全部地形后的种子 `riverbank-merge-11`。当前本地 main 已同步到 origin（docs/art 调研目录保持 untracked，不提交官方预览图）。
 
 ## 独立结构后置层（2026-12-23）
 
