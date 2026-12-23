@@ -7,6 +7,7 @@ ROOT = Path(SPECPATH).resolve().parent
 ENTRY = ROOT / "packaging" / "pyinstaller_entry.py"
 ICON = ROOT / "packaging" / "windows" / "adventure.ico"
 VERSION = ROOT / "packaging" / "windows" / "version-info.txt"
+ASSETS = ROOT / "adventure" / "assets"
 
 hiddenimports = [
     "adventure",
@@ -18,6 +19,7 @@ hiddenimports = [
     "adventure.remote_worker",
     "adventure.launcher",
     "adventure.ui",
+    "adventure.sprites",
     "adventure.api",
     "adventure.accounts",
     "adventure.paths",
@@ -42,7 +44,7 @@ a = Analysis(
     [str(ENTRY)],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[],
+    datas=[(str(ASSETS), "adventure/assets")],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

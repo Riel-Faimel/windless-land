@@ -29,6 +29,7 @@ from adventure.client_session import ClientSession
 from adventure.ecology import ECOLOGY_VERSION
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.solar import CELLS_PER_SOLAR_HOUR, SOLAR_DAY_SECONDS, SolarSnapshot
+from adventure.sprites import SpriteAssetError, get_sprite_bank
 from adventure.structures.palette import (
     FLOOR_VARIANTS,
     PILLAR_VARIANTS,
@@ -441,19 +442,9 @@ class TilePaintingTests(_QtTestCase):
         )
 
     def test_unknown_style_still_raises(self) -> None:
-        image = QImage(CELL_SIZE, CELL_SIZE, QImage.Format.Format_ARGB32)
-        painter = QPainter(image)
-        try:
-            with self.assertRaises(ValueError):
-                self.canvas._paint_tile(
-                    painter,
-                    "lava",
-                    0,
-                    "#000000",
-                    "#111111",
-                )
-        finally:
-            painter.end()
+        with self.assertRaises(SpriteAssetError) as caught:
+            get_sprite_bank(cell_pixels=CELL_SIZE).terrain_image("lava", 0)
+        self.assertIn("lava", str(caught.exception))
 
     def test_canvas_paints_with_new_styles(self) -> None:
         self.assertFalse(self.canvas.grab().isNull())

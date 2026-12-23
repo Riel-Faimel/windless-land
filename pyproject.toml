@@ -12,3 +12,6 @@ requires-python = ">=3.11"
 where = ["."]
 include = ["adventure*"]
 exclude = ["adventure.tests*", "adventure.terrain.tests*"]
+
+[tool.setuptools.package-data]
+adventure = ["assets/README.md", "assets/terrain/*.png", "assets/structures/*.png"]

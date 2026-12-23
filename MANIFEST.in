@@ -2,3 +2,4 @@ include README.md
 include pyproject.toml
 include setup.py
 recursive-include adventure/native *.cpp
+recursive-include adventure/assets *.png *.md
