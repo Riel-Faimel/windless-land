@@ -96,6 +96,79 @@ export function describeSolar(solar) {
   return `Local solar time: ${localClock} (${period}), daylight ${Math.round(daylight * 100)}%.`
 }
 
+const BODY_NEED_LIMITS = Object.freeze({
+  hydration: [0, 100],
+  nutrition: [0, 100],
+  bodyTemperatureC: [-100, 100],
+  energy: [0, 100],
+  morale: [0, 100],
+})
+
+function cleanBodyText(value, maxLength = 40) {
+  if (typeof value !== 'string') return ''
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned === '') return ''
+  const chars = [...cleaned]
+  return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join('')}…` : cleaned
+}
+
+function formatBodyNumber(value) {
+  const rounded = Math.round(value * 100) / 100
+  return Object.is(rounded, -0) ? '0' : String(rounded)
+}
+
+/**
+ * One compact line for the public body snapshot (needs, conditions, symptoms
+ * and the top-level resting flag). Only whitelisted public fields are read;
+ * missing or malformed needs omit the whole line so legacy output is unchanged.
+ */
+export function describeBody(body, resting = false) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
+  const needs = body.needs
+  if (!needs || typeof needs !== 'object' || Array.isArray(needs)) return null
+  for (const [key, [minimum, maximum]] of Object.entries(BODY_NEED_LIMITS)) {
+    const value = needs[key]
+    if (typeof value !== 'number' || !Number.isFinite(value)
+      || value < minimum || value > maximum) {
+      return null
+    }
+  }
+  const parts = [
+    `hydration ${formatBodyNumber(needs.hydration)}/100`,
+    `nutrition ${formatBodyNumber(needs.nutrition)}/100`,
+    `temperature ${formatBodyNumber(needs.bodyTemperatureC)}°C`,
+    `energy ${formatBodyNumber(needs.energy)}/100`,
+    `morale ${formatBodyNumber(needs.morale)}/100`,
+  ]
+  const conditions = []
+  if (Array.isArray(body.conditions)) {
+    for (const raw of body.conditions.slice(0, 4)) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+      const name = cleanBodyText(raw.name) || cleanBodyText(raw.key)
+      if (name === '') continue
+      const key = cleanBodyText(raw.key, 24)
+      const phase = cleanBodyText(raw.phase, 24)
+      const detail = [key !== '' && key !== name ? key : '', phase].filter(Boolean).join(', ')
+      conditions.push(detail === '' ? name : `${name} (${detail})`)
+    }
+  }
+  const symptoms = []
+  if (Array.isArray(body.symptoms)) {
+    for (const raw of body.symptoms.slice(0, 12)) {
+      const label = cleanBodyText(raw, 24)
+      if (label !== '' && !symptoms.includes(label)) symptoms.push(label)
+    }
+  }
+  let line = `Body: ${parts.join(', ')}; `
+    + `conditions: ${conditions.length > 0 ? conditions.join(', ') : 'none'}; `
+    + `symptoms: ${symptoms.length > 0 ? symptoms.join(', ') : 'none'}`
+  if (resting === true) line += '; resting'
+  return `${line}.`
+}
+
 const STRUCTURE_KINDS = Object.freeze(['wall', 'pillar', 'floor', 'rubble'])
 
 /**
@@ -512,6 +585,8 @@ export function formatState(state) {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     const solar = describeSolar(state.solar)
     if (solar) lines.push(solar)
+    const body = describeBody(state.body, state.resting)
+    if (body) lines.push(body)
     lines.push(...describeOthers(state))
     lines.push(...describeRecentChat(state.chat))
     lines.push(...describeVisibleObjects(state, self))
@@ -554,9 +629,10 @@ export function formatMoveResult(result, dx, dy) {
 const ITEM_NAMES = Object.freeze({
   flower_cluster: '花簇',
   raspberry: '树莓',
+  twig: '枯枝',
 })
 
-export const INVENTORY_SLOTS = Object.freeze({ hotbar: 9, backpack: 27 })
+export const INVENTORY_SLOTS = Object.freeze({ right_hand: 3, left_hand: 3, backpack: 27 })
 
 function itemDisplayName(item) {
   const name = typeof item === 'string' ? ITEM_NAMES[item] : undefined
@@ -569,12 +645,16 @@ function stackSummary(stack) {
 }
 
 /**
- * Render the actor's inventory payload (9-slot hotbar + 27-slot backpack).
+ * Render the actor's inventory payload (two 3-slot hands + 27-slot backpack).
  * Only occupied slots are listed, using 1-based slot numbers.
  */
 export function formatInventory(inventory) {
-  const lines = ['Inventory (hotbar 9 slots, backpack 27 slots):']
-  for (const [container, label] of [['hotbar', 'Hotbar'], ['backpack', 'Backpack']]) {
+  const lines = ['Inventory (right hand 3 slots, left hand 3 slots, backpack 27 slots):']
+  for (const [container, label] of [
+    ['right_hand', 'Right hand'],
+    ['left_hand', 'Left hand'],
+    ['backpack', 'Backpack'],
+  ]) {
     const slots = Array.isArray(inventory?.[container]) ? inventory[container] : []
     const parts = []
     for (let index = 0; index < slots.length; index += 1) {
@@ -596,18 +676,89 @@ function harvestSourcePhrase(source) {
   if (source.kind === 'entity' && source.type === 'raspberry_bush') {
     return `a raspberry bush${position}`
   }
+  if (source.kind === 'tree' || (source.kind === 'entity' && source.type === 'tree')) {
+    return `a tree${position}`
+  }
   if (source.kind === 'entity') return `a harvestable entity${position}`
   return `the ground${position}`
 }
 
 export function formatInteractResult(result) {
   const collected = result && typeof result === 'object' ? result.collected : null
-  if (!collected || typeof collected !== 'object' || typeof collected.item !== 'string') {
-    if (result?.reason === 'inventory_full') {
-      return 'Nothing was collected: your inventory is full.'
-    }
-    return 'Nothing was collected: no harvestable flower or berry bush is in reach.'
+  if (collected && typeof collected === 'object' && typeof collected.item === 'string') {
+    const count = Number.isInteger(collected.count) ? collected.count : 1
+    return `Collected ${count} ${itemDisplayName(collected.item)} from ${harvestSourcePhrase(collected.source)}.`
   }
-  const count = Number.isInteger(collected.count) ? collected.count : 1
-  return `Collected ${count} ${itemDisplayName(collected.item)} from ${harvestSourcePhrase(collected.source)}.`
+  const drink = result && typeof result === 'object' ? result.drink : null
+  if (drink && typeof drink === 'object' && !Array.isArray(drink)) {
+    const source = drink.source && typeof drink.source === 'object' ? drink.source : null
+    const terrain = source && typeof source.terrain === 'string'
+      ? source.terrain.replace(/_/g, ' ').trim()
+      : ''
+    const position = source && Number.isInteger(source.x) && Number.isInteger(source.y)
+      ? ` at (${source.x}, ${source.y})`
+      : ''
+    const place = terrain !== '' ? ` from a ${terrain}${position}` : position
+    const hydration = typeof drink.hydration === 'number' && Number.isFinite(drink.hydration)
+      ? `: hydration ${drink.hydration >= 0 ? '+' : ''}${formatBodyNumber(drink.hydration)}`
+      : ''
+    return `Drank fresh water${place}${hydration}.`
+  }
+  if (result?.reason === 'inventory_full') {
+    return 'Nothing was collected: your inventory is full.'
+  }
+  return 'Nothing was collected: no flower, berry bush, tree twig or fresh water is in reach.'
+}
+
+const USE_ITEM_FAILURES = Object.freeze({
+  empty_slot: 'Nothing was used: that hand slot is empty.',
+  not_enough_twigs: 'Nothing was used: building a campfire needs 3 枯枝 (twig) across your inventory.',
+  no_campfire_site: 'Nothing was used: no valid adjacent cell is free for a campfire.',
+})
+
+export function formatUseItemResult(result) {
+  const outcome = result && typeof result === 'object' && !Array.isArray(result) ? result : null
+  if (outcome?.used === true) {
+    const item = typeof outcome.item === 'string' ? outcome.item : 'item'
+    if (item === 'twig') {
+      const campfire = outcome.campfire && typeof outcome.campfire === 'object'
+        ? outcome.campfire
+        : null
+      const position = campfire && Number.isInteger(campfire.x) && Number.isInteger(campfire.y)
+        ? ` at (${campfire.x}, ${campfire.y})`
+        : ''
+      const consumed = Number.isInteger(outcome.consumed) ? outcome.consumed : 3
+      return `Built a campfire${position} using ${consumed} ${itemDisplayName('twig')}.`
+    }
+    const consumed = Number.isInteger(outcome.consumed) ? outcome.consumed : 1
+    const effects = outcome.effects && typeof outcome.effects === 'object'
+      && !Array.isArray(outcome.effects)
+      ? outcome.effects
+      : {}
+    const effectParts = Object.entries(effects)
+      .filter(([, value]) => typeof value === 'number' && Number.isFinite(value))
+      .map(([key, value]) => `${key} ${value >= 0 ? '+' : ''}${formatBodyNumber(value)}`)
+    const effectText = effectParts.length > 0 ? `: ${effectParts.join(', ')}` : ''
+    return `Used ${consumed} ${itemDisplayName(item)}${effectText}.`
+  }
+  if (outcome?.reason === 'not_usable') {
+    return `Nothing was used: ${typeof outcome.item === 'string' ? itemDisplayName(outcome.item) : 'that item'} cannot be used.`
+  }
+  return USE_ITEM_FAILURES[outcome?.reason] || 'Nothing was used.'
+}
+
+export function formatRestResult(result, requested) {
+  const outcome = result && typeof result === 'object' && !Array.isArray(result) ? result : null
+  if (outcome?.resting === true) {
+    const id = typeof outcome.campfireId === 'string' && outcome.campfireId !== ''
+      ? ` (${outcome.campfireId})`
+      : ''
+    return `Resting: you are now resting by a lit campfire${id}.`
+  }
+  if (outcome?.reason === 'campfire_required') {
+    return 'Could not start resting: no lit campfire is within 2 tiles.'
+  }
+  if (requested === false) return 'Resting: you stopped resting.'
+  if (outcome?.resting === false) return 'Resting: you are not resting.'
+  return 'Resting: the rest state did not change.'
 }

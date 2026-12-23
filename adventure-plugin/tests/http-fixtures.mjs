@@ -123,7 +123,7 @@ export async function makeCase() {
 
 export async function writeSession(sessionFile, {
   port,
-  apiVersion = 5,
+  apiVersion = 6,
   startedAt = STARTED_AT,
   token = HOST_TOKEN,
   worldId = WORLD_ID,
@@ -150,12 +150,16 @@ export function canonicalInventory(source = {}) {
   const copy = (slots, size) => (Array.isArray(slots)
     ? Array.from({ length: size }, (_, index) => (slots[index] ? { ...slots[index] } : null))
     : Array.from({ length: size }, () => null))
-  return { hotbar: copy(source.hotbar, 9), backpack: copy(source.backpack, 27) }
+  return {
+    right_hand: copy(source.right_hand, 3),
+    left_hand: copy(source.left_hand, 3),
+    backpack: copy(source.backpack, 27),
+  }
 }
 
 function addMockItem(inventory, item, count = 1) {
   const next = canonicalInventory(inventory)
-  for (const key of ['hotbar', 'backpack']) {
+  for (const key of ['right_hand', 'left_hand', 'backpack']) {
     const index = next[key].findIndex((stack) => stack === null)
     if (index !== -1) {
       next[key][index] = { item, count }
@@ -186,7 +190,7 @@ function moveMockStack(inventory, { from, fromIndex, to, toIndex }) {
 }
 
 /**
- * In-memory API v5 world with per-world accounts, a single AI character per
+ * In-memory API v6 world with per-world accounts, a single AI character per
  * account, rotating resume tokens, controllers and presence expiry. Account
  * characters are never available through host-token `/api/controllers`.
  */
@@ -195,6 +199,13 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
     worldId: WORLD_ID,
     joinCode: JOIN_CODE,
     inventory: canonicalInventory(),
+    body: {
+      needs: { hydration: 80, nutrition: 75, bodyTemperatureC: 36.5, energy: 70, morale: 85 },
+      conditions: [],
+      symptoms: [],
+    },
+    resting: false,
+    campfires: [],
     accounts: new Map(),
     actorSeq: 0,
     controllerSeq: 0,
@@ -221,7 +232,7 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
   function accountResponse(account, { created = false } = {}) {
     return {
       ok: true,
-      apiVersion: 5,
+      apiVersion: 6,
       token: account.controllerToken,
       controllerId: account.controllerId,
       resumeToken: account.resumeToken,
@@ -278,6 +289,9 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
   function stateFor(account) {
     const next = sampleState(account.actor, state.inventory)
     next.actors = visibleActors()
+    next.body = state.body
+    next.resting = state.resting
+    next.campfires = state.campfires
     return next
   }
 
@@ -531,6 +545,106 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
             },
             revision: 4,
             inventory: state.inventory,
+          },
+        }
+      }
+      if (body.action === 'use_item') {
+        const container = body.hand === 'left'
+          ? 'left_hand'
+          : body.hand === 'right' ? 'right_hand' : null
+        const slot = body.slot
+        if (!container || !Number.isInteger(slot) || slot < 0 || slot > 2) {
+          return error(400, 'INVALID_REQUEST', 'use_item.hand or use_item.slot is invalid.')
+        }
+        const stack = state.inventory[container][slot]
+        let result
+        if (!stack) {
+          result = { used: false, reason: 'empty_slot' }
+        } else if (stack.item === 'twig') {
+          const containers = ['right_hand', 'left_hand', 'backpack']
+          const total = containers.reduce(
+            (sum, key) => sum + state.inventory[key].reduce(
+              (containerSum, entry) => containerSum + (entry?.item === 'twig' ? entry.count : 0),
+              0,
+            ),
+            0,
+          )
+          if (total < 3) {
+            result = { used: false, item: 'twig', reason: 'not_enough_twigs' }
+          } else {
+            let remaining = 3
+            for (const key of [container, ...containers.filter((name) => name !== container)]) {
+              const slots = state.inventory[key]
+              for (let index = 0; index < slots.length && remaining > 0; index += 1) {
+                const entry = slots[index]
+                if (!entry || entry.item !== 'twig') continue
+                const taken = Math.min(entry.count, remaining)
+                remaining -= taken
+                entry.count -= taken
+                if (entry.count === 0) slots[index] = null
+              }
+            }
+            result = {
+              used: true,
+              item: 'twig',
+              consumed: 3,
+              campfire: {
+                id: 'campfire:1',
+                x: account.actor.x + 1,
+                y: account.actor.y,
+                expiresAt: 9999,
+              },
+            }
+          }
+        } else if (stack.item === 'raspberry' || stack.item === 'flower_cluster') {
+          const item = stack.item
+          stack.count -= 1
+          if (stack.count <= 0) state.inventory[container][slot] = null
+          result = {
+            used: true,
+            item,
+            consumed: 1,
+            effects: item === 'raspberry'
+              ? { nutrition: 8, hydration: 4 }
+              : { morale: 5 },
+          }
+        } else {
+          result = { used: false, item: stack.item, reason: 'not_usable' }
+        }
+        return {
+          body: {
+            ok: true,
+            actorId: account.actor.actorId,
+            action: 'use_item',
+            result,
+            revision: 6,
+            inventory: state.inventory,
+          },
+        }
+      }
+      if (body.action === 'rest') {
+        if (typeof body.resting !== 'boolean') {
+          return error(400, 'INVALID_REQUEST', 'rest.resting must be a boolean.')
+        }
+        let result
+        if (body.resting) {
+          if (state.campfires.length === 0) {
+            result = { resting: false, reason: 'campfire_required' }
+          } else {
+            state.resting = true
+            result = { resting: true, campfireId: state.campfires[0].id }
+          }
+        } else {
+          state.resting = false
+          result = { resting: false }
+        }
+        return {
+          body: {
+            ok: true,
+            actorId: account.actor.actorId,
+            action: 'rest',
+            result,
+            revision: 6,
           },
         }
       }

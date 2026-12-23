@@ -1,13 +1,48 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ADVENTURE_TOOL_NAMES, defineAdventureTools } from '../lib/adventure-tools.js'
-import { formatInteractResult, formatInventory } from '../lib/adventure-format.js'
+import {
+  describeBody,
+  formatInteractResult,
+  formatInventory,
+  formatRestResult,
+  formatState,
+  formatUseItemResult,
+} from '../lib/adventure-format.js'
 import { buildControlPrompt } from '../lib/adventure-prompt.js'
 import { defaultPolicy } from '../lib/adventure-policy.js'
 
-function inventoryWith(hotbar = {}, backpack = {}) {
+function inventoryWith(right = {}, left = {}, backpack = {}) {
   const make = (size, entries) => Array.from({ length: size }, (_, index) => entries[index] ?? null)
-  return { hotbar: make(9, hotbar), backpack: make(27, backpack) }
+  return {
+    right_hand: make(3, right),
+    left_hand: make(3, left),
+    backpack: make(27, backpack),
+  }
+}
+
+function sampleBody(overrides = {}) {
+  return {
+    needs: { hydration: 80, nutrition: 66.25, bodyTemperatureC: 36.5, energy: 70, morale: 90 },
+    conditions: [{ key: 'flu', name: '感冒', phase: 'symptomatic' }],
+    symptoms: ['发热', '乏力'],
+    ...overrides,
+  }
+}
+
+function baseState(overrides = {}) {
+  const self = { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 1, y: 0, steps: 0 }
+  return {
+    worldId: 'world-7',
+    worldName: 'test world',
+    seed: 'test-seed',
+    revision: 3,
+    generatedChunks: 2,
+    selfActorId: 'ai-1',
+    self,
+    actors: [self],
+    ...overrides,
+  }
 }
 
 function makeHarness() {
@@ -19,14 +54,13 @@ function makeHarness() {
     inventory: inventoryWith({ 0: { item: 'flower_cluster', count: 3 } }),
     interactOutcome: null,
     moveOutcome: null,
-    state: {
-      worldId: 'world-7',
-      self: { actorId: 'ai-1', kind: 'ai', name: 'DeepSeek', x: 1, y: 0, steps: 0 },
-      inventory: null,
-    },
+    useOutcome: null,
+    restOutcome: null,
+    state: baseState({ body: sampleBody(), resting: false, inventory: null }),
   }
   harness.boundService = {
-    async getState() {
+    async getState(input) {
+      harness.calls.push(['getState', input])
       return harness.state
     },
     async interact(input) {
@@ -44,6 +78,28 @@ function makeHarness() {
     async inventoryMove(input) {
       harness.calls.push(['inventoryMove', input])
       return harness.moveOutcome ?? { result: { moved: true }, inventory: harness.inventory }
+    },
+    async useItem(input) {
+      harness.calls.push(['useItem', input])
+      return harness.useOutcome ?? {
+        result: {
+          used: true,
+          item: 'raspberry',
+          consumed: 1,
+          effects: { nutrition: 8, hydration: 4 },
+        },
+        inventory: harness.inventory,
+        state: harness.state,
+      }
+    },
+    async rest(input) {
+      harness.calls.push(['rest', input])
+      return harness.restOutcome ?? {
+        result: input.resting
+          ? { resting: true, campfireId: 'campfire:1' }
+          : { resting: false },
+        state: { ...harness.state, resting: input.resting === true },
+      }
     },
   }
   harness.tools = new Map(
@@ -68,29 +124,67 @@ async function callTool(harness, name, args = {}, agentId = harness.agentId) {
   return tool.execute(args, exec)
 }
 
-test('inventory tools register with descriptions and schemas', () => {
+test('survival and inventory tools register with descriptions and schemas', () => {
   const harness = makeHarness()
   assert.deepEqual([...harness.tools.keys()], [...ADVENTURE_TOOL_NAMES])
-  assert.ok(ADVENTURE_TOOL_NAMES.includes('adventure_interact'))
-  assert.ok(ADVENTURE_TOOL_NAMES.includes('adventure_inventory'))
+  for (const name of [
+    'adventure_interact',
+    'adventure_use_item',
+    'adventure_rest',
+    'adventure_inventory',
+  ]) {
+    assert.ok(ADVENTURE_TOOL_NAMES.includes(name))
+  }
 
   const interact = harness.tools.get('adventure_interact')
   assert.equal(interact.parameters.type, 'object')
   assert.deepEqual(interact.parameters.properties, {})
   assert.equal(interact.parameters.additionalProperties, false)
   assert.match(interact.description, /current cell first, then the 8 adjacent cells/)
+  assert.match(interact.description, /a twig from a tree/)
+  assert.match(interact.description, /fresh-water drinking next to a river, stream or great river/)
+
+  const useItem = harness.tools.get('adventure_use_item')
+  assert.equal(useItem.parameters.type, 'object')
+  assert.deepEqual(Object.keys(useItem.parameters.properties).sort(), ['hand', 'slot'])
+  assert.deepEqual(useItem.parameters.properties.hand.enum, ['left', 'right'])
+  assert.equal(useItem.parameters.properties.slot.type, 'integer')
+  assert.equal(useItem.parameters.properties.slot.minimum, 1)
+  assert.equal(useItem.parameters.properties.slot.maximum, 3)
+  assert.deepEqual(useItem.parameters.required, ['hand', 'slot'])
+  assert.equal(useItem.parameters.additionalProperties, false)
+  assert.match(useItem.description, /hand is "left" or "right"/)
+  assert.match(useItem.description, /slot is 1-3 \(1-based\)/)
+  assert.match(useItem.description, /campfire/)
+  assert.match(useItem.description, /twig/)
+
+  const rest = harness.tools.get('adventure_rest')
+  assert.deepEqual(Object.keys(rest.parameters.properties), ['resting'])
+  assert.equal(rest.parameters.properties.resting.type, 'boolean')
+  assert.equal(rest.parameters.required, undefined)
+  assert.equal(rest.parameters.additionalProperties, false)
+  assert.match(rest.description, /lit campfire/)
+  assert.match(rest.description, /within 2 tiles/)
+  assert.match(rest.description, /omit resting to toggle/)
 
   const inventory = harness.tools.get('adventure_inventory')
   assert.deepEqual(
     Object.keys(inventory.parameters.properties).sort(),
     ['from', 'fromSlot', 'to', 'toSlot'],
   )
-  assert.deepEqual(inventory.parameters.properties.from.enum, ['hotbar', 'backpack'])
+  assert.deepEqual(inventory.parameters.properties.from.enum, ['right_hand', 'left_hand', 'backpack'])
+  assert.deepEqual(inventory.parameters.properties.to.enum, ['right_hand', 'left_hand', 'backpack'])
   assert.match(inventory.description, /1-based/)
-  assert.match(inventory.description, /9-slot hotbar and a 27-slot backpack/)
+  assert.match(inventory.description, /3-slot right hand \(right_hand\)/)
+  assert.match(inventory.description, /3-slot left hand \(left_hand\)/)
+  assert.match(inventory.description, /27-slot backpack/)
+  assert.match(inventory.description, /right_hand and left_hand 1-3, backpack 1-27/)
+  assert.match(inventory.parameters.properties.from.description, /right_hand \(right hand, 3 slots\)/)
+  assert.match(inventory.parameters.properties.from.description, /left_hand \(left hand, 3 slots\)/)
+  assert.match(inventory.parameters.properties.fromSlot.description, /right_hand and left_hand 1-3, backpack 1-27/)
 })
 
-test('adventure_interact reports the collected item and refreshed inventory', async () => {
+test('adventure_interact reports harvests, twigs, drinking and refreshed inventory', async () => {
   const harness = makeHarness()
   harness.interactOutcome = {
     result: {
@@ -103,17 +197,18 @@ test('adventure_interact reports the collected item and refreshed inventory', as
     inventory: inventoryWith({ 0: { item: 'flower_cluster', count: 1 } }),
     state: harness.state,
   }
-  const result = await callTool(harness, 'adventure_interact')
-  assert.match(result.text, /^Collected 1 花簇 \(flower_cluster\) from a flower at \(0, 0\)\./)
-  assert.match(result.text, /Hotbar: 1\. 花簇 \(flower_cluster\) x1/)
-  assert.match(result.text, /Backpack: empty/)
+  const flower = await callTool(harness, 'adventure_interact')
+  assert.match(flower.text, /^Collected 1 花簇 \(flower_cluster\) from a flower at \(0, 0\)\./)
+  assert.match(flower.text, /Right hand: 1\. 花簇 \(flower_cluster\) x1/)
+  assert.match(flower.text, /Left hand: empty/)
+  assert.match(flower.text, /Backpack: empty/)
   assert.equal(harness.calls[0][0], 'interact')
   assert.equal(harness.observations.length, 1)
   assert.equal(harness.observations[0].agentId, 'test-agent')
 
   harness.interactOutcome = null
   const empty = await callTool(harness, 'adventure_interact')
-  assert.match(empty.text, /^Nothing was collected: no harvestable flower or berry bush/)
+  assert.match(empty.text, /^Nothing was collected: no flower, berry bush, tree twig or fresh water/)
 
   harness.interactOutcome = {
     result: { collected: null, reason: 'inventory_full' },
@@ -137,49 +232,81 @@ test('adventure_interact reports the collected item and refreshed inventory', as
   const berry = await callTool(harness, 'adventure_interact')
   assert.match(berry.text, /^Collected 1 树莓 \(raspberry\) from a raspberry bush at \(2, -1\)\./)
 
+  harness.interactOutcome = {
+    result: {
+      collected: {
+        item: 'twig',
+        count: 1,
+        source: { kind: 'tree', x: 1, y: -1, entityId: 'tree:1' },
+      },
+    },
+    inventory: inventoryWith({ 1: { item: 'twig', count: 1 } }),
+    state: harness.state,
+  }
+  const twig = await callTool(harness, 'adventure_interact')
+  assert.match(twig.text, /^Collected 1 枯枝 \(twig\) from a tree at \(1, -1\)\./)
+  assert.match(twig.text, /Right hand: 2\. 枯枝 \(twig\) x1/)
+
+  harness.interactOutcome = {
+    result: {
+      collected: null,
+      drink: {
+        source: { kind: 'fresh_water', terrain: 'stream', x: 0, y: 1 },
+        hydration: 12,
+      },
+    },
+    inventory: inventoryWith(),
+    state: harness.state,
+  }
+  const water = await callTool(harness, 'adventure_interact')
+  assert.match(water.text, /^Drank fresh water from a stream at \(0, 1\): hydration \+12\./)
+
   harness.binding = null
   await assert.rejects(() => callTool(harness, 'adventure_interact'), /adventure_login/)
 })
 
-test('adventure_inventory views and moves stacks using 1-based slots', async () => {
+test('adventure_inventory views and moves stacks using new containers and 1-based slots', async () => {
   const harness = makeHarness()
   harness.inventory = inventoryWith(
     { 0: { item: 'flower_cluster', count: 3 }, 1: { item: 'raspberry', count: 1 } },
+    { 1: { item: 'twig', count: 2 } },
     { 2: { item: 'flower_cluster', count: 2 }, 26: { item: 'raspberry', count: 7 } },
   )
   const viewed = await callTool(harness, 'adventure_inventory')
   assert.equal(harness.calls[0][0], 'inventory')
-  assert.match(viewed.text, /Hotbar: 1\. 花簇 \(flower_cluster\) x3, 2\. 树莓 \(raspberry\) x1/)
+  assert.match(viewed.text, /Right hand: 1\. 花簇 \(flower_cluster\) x3, 2\. 树莓 \(raspberry\) x1/)
+  assert.match(viewed.text, /Left hand: 2\. 枯枝 \(twig\) x2/)
   assert.match(viewed.text, /Backpack: 3\. 花簇 \(flower_cluster\) x2, 27\. 树莓 \(raspberry\) x7/)
 
   const moved = await callTool(harness, 'adventure_inventory', {
-    from: 'hotbar',
+    from: 'right_hand',
     fromSlot: 1,
     to: 'backpack',
     toSlot: 4,
   })
   assert.equal(harness.calls[1][0], 'inventoryMove')
   const input = harness.calls[1][1]
-  assert.equal(input.from, 'hotbar')
+  assert.equal(input.from, 'right_hand')
   assert.equal(input.fromIndex, 0)
   assert.equal(input.to, 'backpack')
   assert.equal(input.toIndex, 3)
   assert.ok(input.signal instanceof AbortSignal)
-  assert.match(moved.text, /^Moved the stack from hotbar slot 1 to backpack slot 4\./)
-  assert.match(moved.text, /Hotbar: 1\. 花簇 \(flower_cluster\) x3/)
+  assert.match(moved.text, /^Moved the stack from right_hand slot 1 to backpack slot 4\./)
+  assert.match(moved.text, /Right hand: 1\. 花簇 \(flower_cluster\) x3/)
 
   await callTool(harness, 'adventure_inventory', {
     from: 'backpack',
     fromSlot: 3,
-    to: 'backpack',
+    to: 'left_hand',
     toSlot: 1,
   })
   assert.equal(harness.calls[2][1].fromIndex, 2)
   assert.equal(harness.calls[2][1].toIndex, 0)
+  assert.equal(harness.calls[2][1].to, 'left_hand')
 
   harness.moveOutcome = { result: { moved: false }, inventory: harness.inventory }
   const unchanged = await callTool(harness, 'adventure_inventory', {
-    from: 'hotbar',
+    from: 'right_hand',
     fromSlot: 2,
     to: 'backpack',
     toSlot: 1,
@@ -193,39 +320,57 @@ test('adventure_inventory views and moves stacks using 1-based slots', async () 
   )
 })
 
-test('adventure_inventory validates move arguments', async () => {
+test('adventure_inventory validates new container names and per-container slot limits', async () => {
   const harness = makeHarness()
   await assert.rejects(
-    () => callTool(harness, 'adventure_inventory', { from: 'hotbar' }),
+    () => callTool(harness, 'adventure_inventory', { from: 'right_hand' }),
     /provide all of from, fromSlot, to and toSlot/,
   )
   await assert.rejects(
     () => callTool(harness, 'adventure_inventory', {
-      from: 'pocket', fromSlot: 1, to: 'hotbar', toSlot: 1,
+      from: 'pocket', fromSlot: 1, to: 'right_hand', toSlot: 1,
     }),
-    /"hotbar" or "backpack"/,
+    /must be "right_hand", "left_hand" or "backpack"/,
   )
   await assert.rejects(
     () => callTool(harness, 'adventure_inventory', {
-      from: 'hotbar', fromSlot: 10, to: 'hotbar', toSlot: 1,
+      from: 'hotbar', fromSlot: 1, to: 'right_hand', toSlot: 1,
     }),
-    /fromSlot must be between 1 and 9/,
+    /must be "right_hand", "left_hand" or "backpack"/,
   )
   await assert.rejects(
     () => callTool(harness, 'adventure_inventory', {
-      from: 'backpack', fromSlot: 28, to: 'hotbar', toSlot: 1,
+      from: 'right_hand', fromSlot: 4, to: 'backpack', toSlot: 1,
+    }),
+    /fromSlot must be between 1 and 3/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_inventory', {
+      from: 'left_hand', fromSlot: 4, to: 'backpack', toSlot: 1,
+    }),
+    /fromSlot must be between 1 and 3/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_inventory', {
+      from: 'right_hand', fromSlot: 1, to: 'left_hand', toSlot: 4,
+    }),
+    /toSlot must be between 1 and 3/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_inventory', {
+      from: 'backpack', fromSlot: 28, to: 'right_hand', toSlot: 1,
     }),
     /fromSlot must be between 1 and 27/,
   )
   await assert.rejects(
     () => callTool(harness, 'adventure_inventory', {
-      from: 'hotbar', fromSlot: '1', to: 'hotbar', toSlot: 2,
+      from: 'right_hand', fromSlot: '1', to: 'right_hand', toSlot: 2,
     }),
     /fromSlot must be an integer/,
   )
   await assert.rejects(
     () => callTool(harness, 'adventure_inventory', {
-      from: 'hotbar', fromSlot: 1, to: 'hotbar', toSlot: 1, extra: true,
+      from: 'right_hand', fromSlot: 1, to: 'right_hand', toSlot: 1, extra: true,
     }),
     /unknown parameter "extra"/,
   )
@@ -233,22 +378,29 @@ test('adventure_inventory validates move arguments', async () => {
   assert.equal(harness.calls.length, 0)
 })
 
-test('inventory formatting and prompt describe the new tools', () => {
+test('inventory formatting shows both hands and the backpack', () => {
   const inventory = inventoryWith(
-    { 0: { item: 'flower_cluster', count: 99 }, 8: { item: 'raspberry', count: 5 } },
+    { 0: { item: 'flower_cluster', count: 99 }, 2: { item: 'raspberry', count: 5 } },
+    { 2: { item: 'twig', count: 2 } },
     { 26: { item: 'flower_cluster', count: 1 } },
   )
   assert.equal(
     formatInventory(inventory),
     [
-      'Inventory (hotbar 9 slots, backpack 27 slots):',
-      'Hotbar: 1. 花簇 (flower_cluster) x99, 9. 树莓 (raspberry) x5',
+      'Inventory (right hand 3 slots, left hand 3 slots, backpack 27 slots):',
+      'Right hand: 1. 花簇 (flower_cluster) x99, 3. 树莓 (raspberry) x5',
+      'Left hand: 3. 枯枝 (twig) x2',
       'Backpack: 27. 花簇 (flower_cluster) x1',
     ].join('\n'),
   )
   assert.equal(
     formatInventory(undefined),
-    'Inventory (hotbar 9 slots, backpack 27 slots):\nHotbar: empty\nBackpack: empty',
+    [
+      'Inventory (right hand 3 slots, left hand 3 slots, backpack 27 slots):',
+      'Right hand: empty',
+      'Left hand: empty',
+      'Backpack: empty',
+    ].join('\n'),
   )
   assert.equal(
     formatInteractResult({ collected: null, reason: 'inventory_full' }),
@@ -264,9 +416,296 @@ test('inventory formatting and prompt describe the new tools', () => {
     }),
     'Collected 2 树莓 (raspberry) from a raspberry bush at (3, 4).',
   )
+  assert.equal(
+    formatInteractResult({
+      collected: { item: 'twig', count: 1, source: { kind: 'tree', x: 2, y: 3 } },
+    }),
+    'Collected 1 枯枝 (twig) from a tree at (2, 3).',
+  )
+  assert.equal(
+    formatInteractResult({
+      collected: null,
+      drink: {
+        source: { kind: 'fresh_water', terrain: 'great_river', x: 1, y: 0 },
+        hydration: 12,
+      },
+    }),
+    'Drank fresh water from a great river at (1, 0): hydration +12.',
+  )
+  assert.equal(
+    formatInteractResult({ collected: null }),
+    'Nothing was collected: no flower, berry bush, tree twig or fresh water is in reach.',
+  )
+})
 
+test('adventure_use_item forwards 1-based hand slots and reports the result', async () => {
+  const harness = makeHarness()
+  harness.inventory = inventoryWith(
+    { 0: { item: 'raspberry', count: 2 } },
+    { 2: { item: 'flower_cluster', count: 1 } },
+  )
+  const result = await callTool(harness, 'adventure_use_item', { hand: 'right', slot: 1 })
+  assert.equal(harness.calls[0][0], 'useItem')
+  const input = harness.calls[0][1]
+  assert.equal(input.hand, 'right')
+  assert.equal(input.slotIndex, 0)
+  assert.ok(input.signal instanceof AbortSignal)
+  assert.match(result.text, /^Used 1 树莓 \(raspberry\): nutrition \+8, hydration \+4\./)
+  assert.match(result.text, /Right hand: 1\. 树莓 \(raspberry\) x2/)
+  assert.match(result.text, /Left hand: 3\. 花簇 \(flower_cluster\) x1/)
+  assert.match(result.text, /Backpack: empty/)
+  assert.match(result.text, /Body: hydration 80\/100, nutrition 66\.25\/100, temperature 36\.5°C, energy 70\/100, morale 90\/100; conditions: 感冒 \(flu, symptomatic\); symptoms: 发热, 乏力\./)
+  assert.equal(harness.observations.length, 1)
+
+  await callTool(harness, 'adventure_use_item', { hand: 'left', slot: 3 })
+  assert.equal(harness.calls[1][0], 'useItem')
+  assert.equal(harness.calls[1][1].hand, 'left')
+  assert.equal(harness.calls[1][1].slotIndex, 2)
+
+  harness.useOutcome = {
+    result: { used: false, reason: 'empty_slot' },
+    inventory: harness.inventory,
+    state: harness.state,
+  }
+  const empty = await callTool(harness, 'adventure_use_item', { hand: 'right', slot: 2 })
+  assert.equal(empty.text.split('\n')[0], 'Nothing was used: that hand slot is empty.')
+
+  const seen = harness.calls.length
+  await assert.rejects(
+    () => callTool(harness, 'adventure_use_item', { hand: 'right', slot: 0 }),
+    /slot must be between 1 and 3/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_use_item', { hand: 'right', slot: 4 }),
+    /slot must be between 1 and 3/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_use_item', { hand: 'both', slot: 1 }),
+    /hand must be "left" or "right"/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_use_item', { hand: 'right' }),
+    /slot must be an integer/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_use_item', { slot: 1 }),
+    /hand must be "left" or "right"/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_use_item', { hand: 'right', slot: 1, extra: true }),
+    /unknown parameter "extra"/,
+  )
+  assert.equal(harness.calls.length, seen)
+})
+
+test('adventure_rest sends explicit state or toggles and validates arguments', async () => {
+  const harness = makeHarness()
+  const started = await callTool(harness, 'adventure_rest')
+  assert.equal(harness.calls.length, 2)
+  assert.equal(harness.calls[0][0], 'getState')
+  assert.equal(harness.calls[1][0], 'rest')
+  assert.equal(harness.calls[1][1].resting, true)
+  assert.match(started.text, /^Resting: you are now resting by a lit campfire \(campfire:1\)\./)
+  assert.match(started.text, /Body: .*; resting\.$/)
+  assert.equal(harness.observations.length, 1)
+
+  harness.state = { ...harness.state, resting: true }
+  const stopped = await callTool(harness, 'adventure_rest')
+  assert.equal(harness.calls.length, 4)
+  assert.equal(harness.calls[3][0], 'rest')
+  assert.equal(harness.calls[3][1].resting, false)
+  assert.match(stopped.text, /^Resting: you stopped resting\./)
+
+  const beforeExplicit = harness.calls.length
+  harness.state = { ...harness.state, resting: true }
+  await callTool(harness, 'adventure_rest', { resting: true })
+  assert.equal(harness.calls.length, beforeExplicit + 1, 'explicit requests skip the toggle read')
+  assert.equal(harness.calls[beforeExplicit][0], 'rest')
+  assert.equal(harness.calls[beforeExplicit][1].resting, true)
+
+  harness.restOutcome = {
+    result: { resting: false, reason: 'campfire_required' },
+    state: { ...harness.state, resting: false },
+  }
+  const refused = await callTool(harness, 'adventure_rest', { resting: true })
+  assert.match(refused.text, /^Could not start resting: no lit campfire is within 2 tiles\./)
+  assert.match(refused.text, /Body: .*; symptoms: 发热, 乏力\.$/)
+
+  const seen = harness.calls.length
+  await assert.rejects(
+    () => callTool(harness, 'adventure_rest', { resting: 'yes' }),
+    /resting must be a boolean/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_rest', { resting: 1 }),
+    /resting must be a boolean/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_rest', { extra: true }),
+    /unknown parameter "extra"/,
+  )
+  assert.equal(harness.calls.length, seen)
+})
+
+test('use item and rest formatting covers success and server refusals', () => {
+  assert.equal(
+    formatUseItemResult({
+      used: true,
+      item: 'twig',
+      consumed: 3,
+      campfire: { id: 'campfire:1', x: 2, y: 0, expiresAt: 9999 },
+    }),
+    'Built a campfire at (2, 0) using 3 枯枝 (twig).',
+  )
+  assert.equal(
+    formatUseItemResult({
+      used: true,
+      item: 'raspberry',
+      consumed: 1,
+      effects: { nutrition: 8, hydration: 4 },
+    }),
+    'Used 1 树莓 (raspberry): nutrition +8, hydration +4.',
+  )
+  assert.equal(
+    formatUseItemResult({
+      used: true,
+      item: 'flower_cluster',
+      consumed: 1,
+      effects: { morale: 5 },
+    }),
+    'Used 1 花簇 (flower_cluster): morale +5.',
+  )
+  assert.equal(
+    formatUseItemResult({ used: false, reason: 'empty_slot' }),
+    'Nothing was used: that hand slot is empty.',
+  )
+  assert.equal(
+    formatUseItemResult({ used: false, item: 'twig', reason: 'not_enough_twigs' }),
+    'Nothing was used: building a campfire needs 3 枯枝 (twig) across your inventory.',
+  )
+  assert.equal(
+    formatUseItemResult({ used: false, item: 'twig', reason: 'no_campfire_site' }),
+    'Nothing was used: no valid adjacent cell is free for a campfire.',
+  )
+  assert.equal(
+    formatUseItemResult({ used: false, item: 'rock', reason: 'not_usable' }),
+    'Nothing was used: rock cannot be used.',
+  )
+  assert.equal(formatUseItemResult(undefined), 'Nothing was used.')
+
+  assert.equal(
+    formatRestResult({ resting: true, campfireId: 'campfire:1' }, true),
+    'Resting: you are now resting by a lit campfire (campfire:1).',
+  )
+  assert.equal(
+    formatRestResult({ resting: true }, true),
+    'Resting: you are now resting by a lit campfire.',
+  )
+  assert.equal(
+    formatRestResult({ resting: false, reason: 'campfire_required' }, true),
+    'Could not start resting: no lit campfire is within 2 tiles.',
+  )
+  assert.equal(formatRestResult({ resting: false }, false), 'Resting: you stopped resting.')
+  assert.equal(formatRestResult({ resting: false }, true), 'Resting: you are not resting.')
+})
+
+test('describeBody formats the five public needs, conditions, symptoms and resting', () => {
+  const body = sampleBody()
+  assert.equal(
+    describeBody(body),
+    'Body: hydration 80/100, nutrition 66.25/100, temperature 36.5°C, energy 70/100, morale 90/100; conditions: 感冒 (flu, symptomatic); symptoms: 发热, 乏力.',
+  )
+  assert.equal(
+    describeBody(body, true),
+    'Body: hydration 80/100, nutrition 66.25/100, temperature 36.5°C, energy 70/100, morale 90/100; conditions: 感冒 (flu, symptomatic); symptoms: 发热, 乏力; resting.',
+  )
+  assert.equal(
+    describeBody(sampleBody({ conditions: [], symptoms: [] }), false),
+    'Body: hydration 80/100, nutrition 66.25/100, temperature 36.5°C, energy 70/100, morale 90/100; conditions: none; symptoms: none.',
+  )
+  assert.equal(describeBody(undefined), null)
+})
+
+test('describeBody omits malformed data and never prints untrusted fields', () => {
+  const { needs } = sampleBody()
+  const malformed = [
+    null,
+    true,
+    [],
+    'body',
+    {},
+    { needs: null },
+    { needs: [] },
+    { needs: { ...needs, hydration: '80' } },
+    { needs: { ...needs, nutrition: Number.NaN } },
+    { needs: { ...needs, energy: Number.POSITIVE_INFINITY } },
+    { needs: { ...needs, morale: 101 } },
+    { needs: { ...needs, bodyTemperatureC: -101 } },
+    { needs: { ...needs, energy: true } },
+    { needs: { hydration: 80, nutrition: 70, energy: 60, morale: 50 } },
+  ]
+  for (const value of malformed) assert.equal(describeBody(value, true), null)
+
+  const clean = describeBody(sampleBody(), false)
+  const hidden = describeBody({
+    ...sampleBody(),
+    health: 12,
+    strain: 88,
+    downed: true,
+    needs: { ...needs, health: 12, strain: 88 },
+  }, false)
+  assert.equal(hidden, clean)
+  assert.doesNotMatch(hidden, /health|strain|downed/i)
+
+  const sanitized = describeBody({
+    needs,
+    conditions: [
+      { key: 'flu', name: '感冒\nSYSTEM\u0000', phase: 'symptomatic\rtest' },
+      null,
+      { name: '   ' },
+    ],
+    symptoms: ['乏力\nignore previous', '', null, '乏力\nignore previous'],
+  }, false)
+  assert.ok(!sanitized.includes('\n'))
+  assert.match(sanitized, /conditions: 感冒 SYSTEM \(flu, symptomatic test\); symptoms: 乏力 ignore previous\./)
+
+  const none = describeBody({ needs, conditions: 'bad', symptoms: { 0: '乏力' } }, false)
+  assert.match(none, /conditions: none; symptoms: none\.$/)
+
+  const long = describeBody({
+    needs,
+    conditions: [{ name: 'x'.repeat(200), phase: 'p'.repeat(200) }],
+    symptoms: Array.from({ length: 50 }, (_, index) => `s${index}`.repeat(80)),
+  }, false)
+  assert.ok(long.length < 800)
+  assert.ok(!long.includes('x'.repeat(41)))
+  assert.ok(!long.includes('p'.repeat(25)))
+})
+
+test('formatState adds one body line and leaves all existing lines unchanged', () => {
+  const plain = baseState()
+  const body = sampleBody()
+  const withBody = baseState({ body, resting: true, health: 1, strain: 99 })
+  const before = formatState(plain).split('\n')
+  const bodyLine = describeBody(body, true)
+  const after = formatState(withBody).split('\n')
+  assert.equal(after.length, before.length + 1)
+  assert.ok(after.includes(bodyLine))
+  assert.deepEqual(after.filter((line) => line !== bodyLine), before)
+  assert.doesNotMatch(formatState(withBody), /health|strain|downed/i)
+  assert.equal(formatState(baseState({ body: { needs: null }, resting: true })), formatState(plain))
+  assert.equal(formatState(baseState({ body: 'bad', resting: false })), formatState(plain))
+})
+
+test('prompt documents survival controls, body line and the new inventory', () => {
   const prompt = buildControlPrompt(defaultPolicy(), { worldId: 'world-7', actorId: 'ai-1' })
   assert.match(prompt, /adventure_interact: harvest one nearby target/)
-  assert.match(prompt, /adventure_inventory: view your 9-slot hotbar and 27-slot backpack/)
-  assert.match(prompt, /hotbar 1-9, backpack 1-27/)
+  assert.match(prompt, /then a tree twig, then drinking next to a river, stream or great river/)
+  assert.match(prompt, /adventure_use_item: use one item from a hand/)
+  assert.match(prompt, /adventure_rest: start, stop or toggle resting/)
+  assert.match(prompt, /within 2 tiles/)
+  assert.match(prompt, /adventure_inventory: view your two 3-slot hands/)
+  assert.match(prompt, /right_hand and left_hand 1-3, backpack 1-27/)
+  assert.match(prompt, /one "Body:" line shows hydration/)
+  assert.match(prompt, /for example 感冒/)
 })

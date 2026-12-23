@@ -59,6 +59,17 @@ test('control prompt explains the local solar time line and its longitude depend
   assert.match(prompt, /not one global world day\/night flag/)
 })
 
+test('control prompt describes the survival controls and the public body line', () => {
+  const prompt = buildControlPrompt(defaultPolicy(), { worldId: 'world-7', actorId: 'ai-1' })
+  assert.match(prompt, /adventure_interact:.*twig from a tree.*fresh water/)
+  assert.match(prompt, /adventure_use_item: use one item from a hand/)
+  assert.match(prompt, /adventure_rest: start, stop or toggle resting/)
+  assert.match(prompt, /adventure_inventory: view your two 3-slot hands \(right_hand and left_hand\)/)
+  assert.match(prompt, /one "Body:" line shows hydration, nutrition, temperature, energy and morale/)
+  assert.match(prompt, /condition names with phases \(for example 感冒\)/)
+  assert.match(prompt, /resting when true/)
+})
+
 test('bound control prompt shows account, character and takeover status', () => {
   const prompt = buildControlPrompt(
     defaultPolicy(),
