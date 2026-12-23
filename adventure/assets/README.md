@@ -87,7 +87,7 @@ Kenney-derived base; it is always layered over Kenney art.
 | `wall_2` | bricks `(6,2)` mirrored + cracks `(25,19)` | chipped top-right silhouette, crack, moss |
 | `pillar_0` | capital `(20,20)` rows 0–8 + shaft `(20,19)` + plinth from `(21,20)` rows 12–15 | slate regrade, rounded top, unified outline, small moss |
 | `pillar_1` | capital `(20,20)` rows 0–8 + cracked shaft `(21,20)` + plinth `(21,20)` | moss on cap/plinth |
-| `floor_0`–`floor_3` | stone slabs `(24,18)`, `(24,19)`, `25,19)`, `(26,19)` | darker floor ramp, rounded frame, cracks kept, moss on 2/3 |
+| `floor_0`–`floor_3` | stone slabs `(24,18)`, `(24,19)`, `(25,19)`, `(26,19)` | darker floor ramp, rounded frame, cracks kept, moss on 2/3 |
 | `rubble_0` | — | three hand-drawn rounded stones + specks |
 | `rubble_1` | broken chip `(22,19)` | two hand-drawn stones + speck |
 | `rubble_2` | broken chip `(22,20)` | hand-drawn medium/tiny stones + moss |
@@ -96,6 +96,15 @@ Kenney-derived base; it is always layered over Kenney art.
 The sheet's stone pieces were used as a **stone kit**, not a ready-made ruined
 foundation: the block frames, brick fills, cracks, pillar composition and
 rubble arrangements are assembled by the generator.
+
+**Daylight calibration.** `STYLE_GRADE_SHIFT` in the generator applies one
+uniform RGB offset per terrain style so the mean luminance of its four variants
+stays on the previous art's *daylight* level (measured from the old placeholder
+PNGs / `TerrainAppearance` palettes): snow ≈ 213, stream ≈ 100, river ≈ 86,
+wetland ≈ 90, grass ≈ 84, great_river ≈ 78, ocean ≈ 64, tundra ≈ 114,
+riverbank ≈ 125. The dark night look is produced only by the existing solar
+tint layer over these base tiles; do not regrade the sprites from a night
+screenshot. The four variants are also bumped +2 RGB per index (as before).
 
 ## Rebuilding the art
 

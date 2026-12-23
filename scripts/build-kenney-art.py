@@ -113,17 +113,16 @@ def recolor_ranked(tile: np.ndarray, ramp: list[str] | list[Colour]) -> np.ndarr
     ]
     lums = unique_luminances(tile)
     out = tile.copy()
-    opaque = out[..., 3] > 0
-    rgb = out[opaque][:, :3].astype(np.int32)
-    lum = (299 * rgb[:, 0] + 587 * rgb[:, 1] + 114 * rgb[:, 2]) / 1000.0
-    for row in range(len(opaque.nonzero()[0])):
-        index = min(range(len(lums)), key=lambda i: abs(lums[i] - lum[row]))
+    ys, xs = (out[..., 3] > 0).nonzero()
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        r, g, b = (int(v) for v in out[y, x, :3])
+        lum = (299 * r + 587 * g + 114 * b) / 1000.0
+        index = min(range(len(lums)), key=lambda i: abs(lums[i] - lum))
         t = index / max(1, len(lums) - 1)
         pos = t * (len(colours) - 1)
         lo = int(np.floor(pos))
         hi = min(len(colours) - 1, lo + 1)
         colour = blend(colours[lo], colours[hi], pos - lo)
-        x, y = opaque.nonzero()[0][row], opaque.nonzero()[1][row]
         out[y, x, :3] = colour
     return out
 
@@ -160,12 +159,6 @@ def recolor_greys(tile: np.ndarray, mapping: dict[int, Colour]) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- pixel helpers
-
-
-def blank(canvas: np.ndarray | None = None) -> np.ndarray:
-    if canvas is not None:
-        return np.zeros((TILE, TILE, 4), dtype=np.uint8)
-    return np.zeros((TILE, TILE, 4), dtype=np.uint8)
 
 
 def paint(canvas: np.ndarray, x: int, y: int, colour: Colour | RGBA) -> None:
@@ -219,12 +212,6 @@ def stamp_pattern(
         for i, char in enumerate(row):
             if char in colours:
                 paint(canvas, x + i, y + j, colours[char])
-
-
-def tile_blank() -> np.ndarray:
-    canvas = np.zeros((TILE, TILE, 4), dtype=np.uint8)
-    canvas[..., 3] = 255
-    return canvas
 
 
 def bbox_crop(tile: np.ndarray) -> np.ndarray:
@@ -386,7 +373,7 @@ STONE_MEDIUM = [
 ]
 
 
-def stone_colours(theme: dict[str, str]) -> dict[str, Colour]:
+def stone_colours(theme: dict[str, str | Colour]) -> dict[str, Colour]:
     return {
         key: (hex_rgb(value) if isinstance(value, str) else value)
         for key, value in theme.items()
