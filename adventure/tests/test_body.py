@@ -683,6 +683,9 @@ class BodyStateTests(unittest.TestCase):
         full_cost = full_before - store.require("full").energy
         weak_cost = weak_before - store.require("weak").energy
         self.assertGreater(weak_cost, full_cost)
+        before = store.require("full").energy
+        store.apply_move_effort("full", 10)
+        self.assertAlmostEqual(before - store.require("full").energy, 0.2)
 
     def test_low_health_limits_energy_recovery(self) -> None:
         store = BodyStore()

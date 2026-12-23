@@ -228,8 +228,10 @@ FLU_STRAIN_PER_DAY = {
 }
 
 # --- movement -----------------------------------------------------------------
-#: A healthy actor spends this much energy per moved grid cell.
-MOVE_ENERGY_COST = 0.15
+#: A healthy actor spends this much energy per moved grid cell.  Walking is a
+#: light fatigue cost: 10 cells cost 0.2 energy at full health; the low-health
+#: effort multiplier below can still raise that up to 3x.
+MOVE_ENERGY_COST = 0.02
 MOVE_HYDRATION_COST = 0.04
 MOVE_NUTRITION_COST = 0.02
 #: Effort multiplier = 1 + EFFORT_COST_HEALTH_FACTOR * (1 - health/100).

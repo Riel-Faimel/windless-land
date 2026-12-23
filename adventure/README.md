@@ -127,6 +127,7 @@
 - `view_snapshot` / `observation_snapshot` 顶层 `body` 只有中心角色：`{needs:{hydration,nutrition,bodyTemperatureC,energy,morale}, conditions:[{key,name,phase}], symptoms:[string]}`，另有顶层 `sleeping` 和 `sleepQuality`。`health`、`strain`、`reserve`、`sleepDebt`、`susceptibility`、`fluChecks` 只在服务端 `World.body_status` 和存档中。
 - `World.tick(now)` 推进可见角色；未登录、被隐藏或没有活动 controller 的角色完全暂停，上线/显示后从原值继续、不追补离线时间。`World.apply_body_effect(actor_id, hydration=..., nutrition=..., morale=..., energy=..., temperature_delta=...)` 是物品和其他系统改变身体的公共入口（delta、自动 clamp、仅变化时保存）。
 - 低 `health` 时同一移动命令的有效步数下降（最低仍为 1）、每步耗精力增加、恢复变慢；`health` 归零进入 `downed`，普通命令被拒绝并显示可读症状。暂不提供复活；`sleeping` 在 downed 时自动清除。
+- **移动精力成本**：每个实际移动的格子消耗 `0.02 × (1 + 2×(1−health/100))` 精力（满健康 10 格约 0.2；低健康最多 3 倍），同时每格扣 0.04 水分、0.02 饱食。此成本不是热量换算，是游戏化的疲劳值。
 
 ## 物品栏、双手、采集与篝火
 
