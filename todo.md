@@ -1,7 +1,15 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9 已实现并完成验收/收尾；C++20 native 加速已合入**。当前 `main` 为 `485fc30`（本状态更新随后提交），远端已同步；没有必须继续的未完成阶段。
-> 2026-12-23：用户启动的 `python -m adventure` + server + client 进程当时仍在运行；不要擅自杀掉。用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。
+> 状态：**P0–P9、C++20 native 加速和账号多人均已完成并合入 main**。旧格式兼容代码与旧存档已清除；账号/远程加入见下方“账号多人”一节。用户明确不要任务/目标/成长循环，也不要内置 NPC。
+> 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
+
+## 账号多人已完成（2026-12-23）
+
+- **服务端**：API v5、`SAVE_FORMAT=6` 的二进制 `world.msgpack`；昵称+密码账号（PBKDF2-HMAC-SHA256，resumeToken 只存 hash），每账号每世界一个角色；注册需要 join code，登录/恢复不需要；`logout` 立即隐藏并撤销 controller/resumeToken，无心跳约 30 秒后隐藏但保留状态；心跳可恢复；隐藏角色不进入公开快照/聊天/阻挡/碰撞；`--host 0.0.0.0` 与 `--presence-grace-seconds`；服务端启动时生成 joinCode 并写入 session JSON。
+- **桌面 UI**：管理界面“加入远程世界”对话框（地址、join code 仅注册需要、昵称、密码、登录、注册并进入、恢复上次）；运行时显示 LAN IPv4:port、joinCode 和防火墙提示；本地世界启动命令固定 `--host 0.0.0.0`；账号窗口有“退出角色”（立即 logout），普通关闭只释放 controller；本地 host-token 角色不显示退出角色。远程 UI 只保存地址/昵称/resumeToken（不保存密码）。
+- **DSH 插件**：`adventure_login` / `adventure_logout`；`adventure_join` 和 host-token 创建/认领角色已删除；插件只保存 resumeToken 和必要元数据；新 DSH 对话自动恢复同一账号角色并接管 controller；旧对话不自动反抢，新对话退出后旧对话的一次显式工具调用可恢复；10 秒心跳（上限 10 秒，可随 grace 缩短）；watcher/agent dispose/插件卸载时停止心跳；只有 subagent-tree root（顶层对话）可使用/自动恢复账号，子智能体被拒绝且不会接管；同世界重启一次性自动恢复，换世界需重新登录；`INVALID_RESUME_TOKEN` 清本地凭据；已加 heartbeat 被新对话接管的竞态回归测试。
+- **旧数据清理**：Python 旧存档/旧 ecology/旧角色迁移/旧地形迁移工具、插件旧策略迁移和 host 认领入口均已删除；主工作区旧 JSON 世界和 `saves/adventure.format3.bak` 已删除，旧存档不做迁移。
+- **验证**：账号服务器 `test_accounts` 10 tests OK；客户端账号传输 7 + 进程测试 1 OK；launcher 远程登录/退出/网络信息 8 tests OK；账号角色 UI 3 tests OK；插件全量 **144 tests pass**（含账号/心跳/子智能体/接管竞态）；PyInstaller onedir `dist\YamAdventure.exe` 重新构建，冻结 server API v5 冒烟通过注册→logout→登录，native 已加载。
 
 ## 已完成并合入 main
 
@@ -36,14 +44,14 @@
 - 并行 runner 在 `--jobs 12` 下曾出现 2 个 CPU 争用时序 flake（hydrology 时间断言、client view timeout），两个单模块串行均过；如用户正在玩游戏，尽量用 `--jobs 4` 或只跑相关模块；不建议反复全量。
 - P8 离线是 **lazy catch-up**：只在再次进入活跃兴趣或作为迁移候选/宿主被探测时按 `updatedAt` gap 做一次有界粗推进；从未再探测的区域不全局后台推进。粗模型不等于活跃精确模拟；>offline_agent_budget=128 的 agents 确定性截断。
 - P7 鸟 `populations["bird"]` 已改为**存活个体数**（旧 P2 的“对”语义已迁移）；群上限 6，少于 6 可自然波动；P8 迁移只针对 macro 狐，不迁移兔子/鸟。
-- API v4 不兼容旧 v3 进程；更新后需重启游戏 server/client。session/存档仍 JSON；全部游戏 HTTP 请求/响应体为 `application/x-msgpack`、无 JSON fallback。`CHAT_RADIUS=7`（15×15），交互观察仍 5×5。
+- 当前是 API v5，不兼容旧 v4/v3 进程；更新后需重启游戏 server/client。会话发现文件仍是 JSON，世界存档为二进制 `world.msgpack`；全部游戏 HTTP 请求/响应体为 `application/x-msgpack`、无 JSON fallback。`CHAT_RADIUS=7`（15×15），交互观察仍 5×5。
 - 源码目录用户游戏仍在运行时不要杀；不要在没有明确必要时再次执行全量测试。GHC/Haskell 不引入（用户已问，决定纯 Python）。
 
 ## 关键设计决定（接手不要改错）
 
-- 纯 Python；`SAVE_FORMAT=5`；`ECOLOGY_VERSION=5`（v1–v4 兼容）；`API_VERSION=4`；策略库 v4。
+- 纯 Python + 可选 C++ native 加速；`SAVE_FORMAT=6`（二进制 `world.msgpack`，不兼容旧存档）；`ECOLOGY_VERSION=5`（不读取旧 v1–v4）；`API_VERSION=5`；策略库仅当前 v4（不迁移旧版）。账号存于世界存档 `accounts` v1，密码只存 verifier，resumeToken 只存 hash。
 - 1 cell=1 m²；local 256×256、macro 1024×1024；目标 local 4–10 兔、1–3 对鸟（P7 后按存活个体数记录）、macro 0–1 狐；资源不足可 0。P6 校准：兔 min_age=8/interval=10；狐 `metabolic_scale=2.5/23`、hunger_fraction=.3、feeding_interval_days=.75；基因变异 .02/.04 未上调。
-- 注意力：所有事件先写持久日志、低等级不能丢；`actor_said` 自身不触发自己；附近 human 默认 L2、其他 AI 默认 L1 只记录；策略 v4 迁移。
+- 注意力：所有事件先写持久日志、低等级不能丢；`actor_said` 自身不触发自己；附近 human 默认 L2、其他 AI 默认 L1 只记录；策略只接受当前 v4，旧版本拒绝而不是迁移。
 - 聊天：15×15 公开；持久 200、快照 50；Enter 打开/发送，发送后保持，Esc/失焦关闭；默认完全隐藏，关闭时新消息不会自动弹出。
 - 传输：`adventure/wire.py` 与 `adventure-plugin/lib/wire.js` 为零依赖标准 MessagePack 子集；`Content-Type/Accept: application/x-msgpack`；错误也为 binary。
 - 打包：必须同时分发 `dist\YamAdventure.exe` 和 `dist\_internal\`；不要回到 onefile（此环境 bootstrap temp 失败）。
@@ -81,7 +89,7 @@ YAM_NATIVE=0 python -c "from adventure.native import status; print(status())"
 
 ## 工作区 / 分支
 
-- `E:\projects\ds_work\yam`：main（clean；P0–P9 全部合入，本状态文档提交后继续同步）。
+- `E:\projects\ds_work\yam`：main（P0–P9、native、账号多人均已合入；本状态文档提交后继续同步）。
 - 已合入分支：`yam-wt-entities` 的 `feature/ecology-p5/p6/p7/p8/perf`；`_scratch/wt-ecology` 的 `feature/chat-backend`、`binary-wire`、`test-runner`、`ecology-p9`、`packaging-fix`；`yam-wt-ui-map` 的 `feature/chat-enter-dialog`、`binary-client-ui`、`ecology-debug-ui`；`yam-wt-inventory` 的 `dialogue-attention`、`binary-wire-plugin`。
 - Native 工作：`_scratch/wt-native`，`feature/native-ecology` 已合入（`414278c`）；主工作区已重建 `adventure/native/_native.cp313-win_amd64.pyd` 与 onedir `dist`，exe smoke 已确认 native 加载。
 - 详细验收证据：`adventure/ecology/P9_VERIFICATION.md`、`P9_PERF_OPTIMIZATION.md`、`adventure/ecology/README.md`。
