@@ -64,7 +64,7 @@ class GameApiTests(unittest.TestCase):
         payload = json.loads(self.session_file.read_text(encoding="utf-8"))
         self.assertEqual(payload["app"], "yam-adventure")
         self.assertEqual(payload["apiVersion"], API_VERSION)
-        self.assertEqual(API_VERSION, 5)
+        self.assertEqual(API_VERSION, 6)
         self.assertIn("actor.commands", payload["capabilities"])
         self.assertIn("controllers", payload["capabilities"])
         self.assertIn("control.shutdown", payload["capabilities"])

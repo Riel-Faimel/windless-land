@@ -458,18 +458,18 @@ class AccountHiddenWorldTests(unittest.TestCase):
         self.assertTrue(world.is_actor_visible("alice"))
 
 
-class SaveFormatSevenTests(unittest.TestCase):
+class SaveFormatTests(unittest.TestCase):
     def test_binary_save_requires_all_current_keys_and_rejects_legacy_json(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "world.msgpack"
             world = World.create("performance", path)
             payload = read_save_payload(path)
             self.assertEqual(payload["format"], SAVE_FORMAT)
-            self.assertEqual(payload["format"], 7)
+            self.assertEqual(payload["format"], 8)
             required = {
                 "format", "worldId", "worldName", "generator", "seed",
                 "chunkSize", "actors", "chat", "entities", "structures", "ecology",
-                "chunks", "inventories", "flower_regrowth", "accounts",
+                "chunks", "inventories", "bodies", "flower_regrowth", "accounts",
                 "createdAt", "updatedAt",
             }
             self.assertTrue(required <= set(payload))
