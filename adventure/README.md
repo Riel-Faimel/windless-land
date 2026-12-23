@@ -21,7 +21,7 @@
 - **本地角色领取**：`POST /api/controllers` 仍可用显式 `actorId`/`reuse` 领取无账号的人类角色或本地创建的 AI 角色。账号角色不能通过 host token 显式抢占或 `reuse` 领取，必须走下面的账号 API。
 - **账号**：`POST /api/accounts/register`（`joinCode`、昵称、密码、`kind`）首次注册；已有账号用 `POST /api/accounts/login`（昵称、密码），无需 join code。每账号每世界恰好一个角色，昵称大小写不敏感唯一；密码为随机盐 PBKDF2-HMAC-SHA256 verifier，不存明文。`POST /api/accounts/resume` 用持久 `resumeToken` 自动接管；`resume` 不轮换 token，password login/register 发新 token 并撤销旧 token，`logout` 撤销 token 和 controller 并隐藏角色。
 - **在线状态**：账号成功后角色可见；任何 controller 正常请求在在线期间刷新心跳；显式 `POST /api/accounts/heartbeat` 可在已隐藏后恢复。默认 30 秒无心跳自动隐藏（可配置）；隐藏角色从公开快照、碰撞/生成和聊天听众过滤，停止接受普通命令。超时只隐藏、不撤销 controller；重启后所有账号角色初始隐藏，直到 login/resume/heartbeat。新 login/resume 总是撤销旧 controller。
-- **世界隔离**：会话、AI 状态和事件都包含 `worldId` 和 `worldName`。`X-Adventure-World` 不匹配时，服务端在读写前返回 `409 WORLD_MISMATCH`。AI 绑定保存为 `{worldId, actorId}`：同一世界重启自动续接，切换世界必须重新 `adventure_join`。
+- **世界隔离**：会话、AI 状态和事件都包含 `worldId` 和 `worldName`。`X-Adventure-World` 不匹配时，服务端在读写前返回 `409 WORLD_MISMATCH`。AI 账号凭据和绑定按世界记录：同一世界重启自动续接，切换世界必须重新 `adventure_login`（旧世界凭据不会被用来在新世界创建或恢复角色）。
 - **多 AI**：插件为每个绑定的智能体保存独立绑定、watcher 和事件策略。每个智能体领取自己的 AI 角色；多个 AI 可以同时在同一个世界活动。
 - **多人类**：本机可以打开多个客户端窗口；每个客户端领取一个空闲的人类角色，没有时新建一个。
 
@@ -144,19 +144,22 @@ python -m adventure.client
 ## 让 AI 加入
 
 1. 启动世界。
-2. 在 DSH 对话里说“加入游戏”或“来我旁边”。
-3. AI 调用 `adventure_join`；插件向当前世界领取一个新的 AI 角色并绑定 `{agentId → worldId, actorId}`。**每个智能体都有自己的 AI 角色**；多个 DSH 智能体可以同时加入同一个世界。
-4. 之后 AI 可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_interact`、`adventure_inventory`、`adventure_event_policy`。
-5. 关闭并重新启动同一个世界时，绑定和角色 ID 不变，AI 不需要再次 join。启动另一个世界时，旧绑定会被拒绝；需要重新 `adventure_join`，这会为智能体创建新世界里的 AI 角色。
+2. 在 DSH 对话里让 AI 用账号昵称和密码登录；第一次注册新账号时还需要管理器显示的 join code。
+3. AI 调用 `adventure_login`。带 `joinCode` 时注册账号并创建该账号在本世界唯一的 AI 角色；已有账号省略 `joinCode`。插件只保存返回的 `resumeToken`，不保存密码，并绑定本对话的 `{agentId → worldId, actorId}`。
+4. 之后 AI 可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_interact`、`adventure_inventory`、`adventure_events`、`adventure_event_policy`。显式退出用 `adventure_logout`：角色立即隐藏，controller 和 resume token 被撤销，本地凭据删除，存档中的角色状态保留。
+5. 关闭并重新启动同一个世界时，保存的账号凭据和角色 ID 不变，新 DSH 对话会自动恢复同一角色并接管 controller。旧对话不会在失败后自动抢回 controller；需要显式 `adventure_login`。启动另一个世界时，旧世界的凭据会被拒绝，不会自动创建新角色；需要在新世界重新 `adventure_login`。
+6. 只有 subagent tree 的顶层对话能使用账号；委派子智能体不会自动恢复或接管。关闭对话或停止插件会停止心跳，角色在约 30 秒宽限期后隐藏，状态仍保留。
 
 | 工具 | 作用 |
 |---|---|
-| `adventure_join` | 创建或重新领取当前世界里的 AI 角色；同一世界保留已有角色，换世界创建新角色。可选 `name` 和 `nearActorId`。 |
+| `adventure_login` | 用 `name` + `password` 登录；首次注册时再传 `joinCode`。每个账号在每个世界只有一个角色，不存在直接创建角色的 `adventure_join`。 |
+| `adventure_logout` | 立即隐藏当前账号角色，撤销 controller 和 resume token，并删除插件保存的凭据。 |
 | `adventure_get_state` | 读取自己的角色、所有其他角色和局部地图。 |
 | `adventure_move` | 移动自己的角色；可重复步数，遇到地形或任何其他角色提前停止。 |
 | `adventure_say` | 让自己的角色在窗口中说话。 |
 | `adventure_interact` | 采集身边一个目标（花簇或树莓丛），返回采集结果和物品栏摘要；与人类按 E 使用同一服务端命令。 |
 | `adventure_inventory` | 查看 9 格物品栏和 27 格背包；传入 `from`/`fromSlot`/`to`/`toSlot`（槽位从 1 开始）可移动整堆、合并或交换。 |
+| `adventure_events` | 查询持久语义事件日志（含低等级/重复记录）并覆写单条等级。 |
 | `adventure_event_policy` | 读取或修改**当前角色**的事件规则。 |
 
 自动事件在角色周围 5×5 内生成，类型统一为 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；事件带其他角色的名称、`actorId` 和类型。固定 `follow` 动作会追赶触发事件的角色，地形事件则追赶最近的其他角色。事件规则按 `{worldId, actorId}` 保存，不同 AI 的策略互不覆盖。
@@ -197,4 +200,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 - 一个 controller 只控制一个角色；一个角色同时只属于一个 controller。controller 是运行时的；host token 不能领取账号角色。
 - 多个客户端同时运行时，关闭所有客户端会停止服务端；如果只想保留服务端，请直接运行 `python -m adventure.server`。
 - 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集与再生。固定 `follow` 是一个事件处理动作。
-- 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版世界存档和 `empty-v1` generator 不在运行时兼容；`terrain-v1` 迁移工具已删除。插件事件策略的 v2/v3 迁移不属于本任务范围。
+- 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版世界存档和 `empty-v1` generator 不在运行时兼容；`terrain-v1` 迁移工具已删除。旧版插件事件策略（v2/v3）也不再迁移，读取时按无效处理并使用当前 v4 默认策略。

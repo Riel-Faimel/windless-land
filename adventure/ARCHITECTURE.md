@@ -137,12 +137,12 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 ## 插件侧
 
-- `AdventureHttpService` 实现共享服务：世界/控制器 claim、host 读取、controller 命令和 token 刷新。`bindAdventureService(service, {worldId, actorId})` 把服务收窄到一个角色。
+- `AdventureHttpService` 实现共享服务：账号注册/登录/恢复、controller 授权、host 读取、actor 命令和心跳。`registerAccount`/`loginAccount`/`resumeAccount` 返回服务器 controller，旧 host-token 创建/认领入口已删除。`bindAdventureService(service, {worldId, actorId}, {controllerOwner})` 把服务收窄到一个角色和一个 DSH 顶层对话。
 - 绑定文件 v3 是 `{version, bindings: { agentId: { worldId, actorId } }}`，支持多个 AI 智能体。读取时要求 version 3 和 map 结构；其他结构按无效文件处理。
-- 插件为每个绑定创建独立 watcher、dispatcher、bound service 和策略；事件策略库当前为 **v4**，以 `worldId/actorId` 为键保存。读取 v2/v3 时自动迁移（v3 补 `actor_said` 并在已有 `attentionRules` 末尾追加默认人类对话规则；v2 另补 `retentionMaxEvents=500`，只把未修改的旧默认 `terrain_changed` L2 降为 L1），下一次写入为 v4；外部解析脚本需接受 v4。每个绑定的 JSONL 事件日志与 `.meta.json` 存在插件数据目录，不写入游戏存档。
-- 工具通过 `getBinding` 要求绑定，通过 `getServiceFor` 获取 actor-bound 适配器；`adventure_join` 负责创建或 reclaim 自己的 actor。注册到 DSH 的是八个 `adventure_*` 工具；除了 `adventure_interact`（采集）和 `adventure_inventory`（查看/移动物品，槽位从 1 开始），还有 `adventure_events`（持久化日志查询/单条覆写）。
-- 每智能体的系统提示词会显示当前绑定、完整注意力/事件策略，并提醒所有语义事件先入日志、低等级走脚本/记录、高等级通知、L4 是 `[special]`，用定时器/调度或主动 `adventure_events` 查询稍后复查，不要把所有事件调高或依赖逐次地形唤醒；未绑定的智能体不会收到提示词或自动事件。
-- 绑定文件、策略库、事件日志、watcher 和 controller token 都不写入游戏存档；host token 和 controller token 只在本地。
+- 插件为每个有 controller 的根对话创建 watcher、dispatcher、bound service、心跳和策略；顶层对话之间不共享 controller 授权。新对话自动 resume 同一账号角色后，旧对话的 watcher/心跳停止并收到接管提示，避免自动反抢。事件策略库当前为 **v4**，以 `worldId/actorId` 为键保存，旧版本会被拒绝而不是迁移。每个绑定的 JSONL 事件日志与 `.meta.json` 存在插件数据目录，不写入游戏存档。
+- 账号凭据文件 `data/account.json`（version 1）只保存 resumeToken 和必要的 world/actor 元数据，不保存密码或 controller token。工具通过 `getBinding`/`prepareAgent` 要求账号绑定，通过 `getServiceFor` 获取 actor-bound 适配器。注册到 DSH 的是九个 `adventure_*` 工具：`adventure_login`、`adventure_logout`、`adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_interact`、`adventure_inventory`、`adventure_events`、`adventure_event_policy`；不存在 `adventure_join`。只有 subagent tree 的 root 对话可以自动恢复或使用账号。
+- 每个根对话的系统提示词会显示当前账号/绑定、完整注意力/事件策略，并提醒所有语义事件先入日志、低等级走脚本/记录、高等级通知、L4 是 `[special]`；未登录的根对话收到的是 `adventure_login` 指引，委派子智能体只收到“账号属于主对话”的提示，未绑定角色不会产生自动事件。
+- 绑定文件、策略库、事件日志、watcher 和 controller token 都不写入游戏存档；host token 来自本地会话文件，controller 授权只保存在插件内存中。resumeToken 只在插件本地凭据文件中保存（密码只在登录请求中使用，不落盘）。
 
 ## 文件位置
 
