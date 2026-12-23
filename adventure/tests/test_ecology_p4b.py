@@ -422,7 +422,9 @@ class P4bScaleAndWebTests(_P4bTestCase):
         self.assertNotIn("grass", ocean_state.food_web.species)
 
         land_state = world.ecology.region_state(land_key, now=1000.0)
-        self.assertEqual(land_state.habitat.terrains, ("grass", "wetland"))
+        self.assertEqual(
+            land_state.habitat.terrains, ("grass", "tundra", "wetland")
+        )
         self.assertNotIn("kelp", land_state.food_web.species)
         self.assertNotIn("seal", land_state.food_web.species)
         self.assertIn("grass", land_state.food_web.species)
