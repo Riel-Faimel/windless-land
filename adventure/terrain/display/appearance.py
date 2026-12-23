@@ -103,6 +103,16 @@ _OCEAN = TerrainAppearance(
     ),
 )
 
+_TUNDRA = TerrainAppearance(
+    "tundra",
+    (
+        ("#6b7c72", "#556a62"),
+        ("#748379", "#5c6f66"),
+        ("#7c897d", "#627269"),
+        ("#697c7b", "#536866"),
+    ),
+)
+
 _APPEARANCE_BY_GENERATOR = {
     "terrain-v2": {
         0: _GRASS,
@@ -111,6 +121,7 @@ _APPEARANCE_BY_GENERATOR = {
         3: _STREAM,
         4: _GREAT_RIVER,
         5: _OCEAN,
+        6: _TUNDRA,
     },
 }
 

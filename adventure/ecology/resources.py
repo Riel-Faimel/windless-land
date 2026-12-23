@@ -22,11 +22,12 @@ explicitly approximate values:
 * ``wind_x`` / ``wind_y``: neutral ``0.0`` placeholders (not sampled).
 
 Terrain presence is likewise approximated from the land estimate: any land
-means ``grass``/``wetland`` are offered, any non-full land offers ``ocean``.
-Hydrology-only terrains (river/stream/great_river) are not inferred.  A
-custom species that depends on those exact fields/terrains is therefore only
-filtered approximately until a later stage adds a cheap hydrological habitat
-sample.
+means ``grass``/``wetland`` are offered, cold land also offers ``tundra``
+(temperature is sampled at the region centre), and any non-full land offers
+``ocean``.  Hydrology-only terrains (river/stream/great_river) are not
+inferred.  A custom species that depends on those exact fields/terrains is
+therefore only filtered approximately until a later stage adds a cheap
+hydrological habitat sample.
 """
 
 from __future__ import annotations
@@ -136,14 +137,16 @@ class RegionLandEstimator:
         See the module docstring for the exact approximations and limits.
         """
         land = max(0.0, min(1.0, float(estimate.land_fraction)))
-        terrains: list[str] = []
-        if land > 0.0:
-            terrains.extend(("grass", "wetland"))
-        if land < 1.0:
-            terrains.append("ocean")
         center_x = region.origin[0] + region.size / 2.0
         center_y = region.origin[1] + region.size / 2.0
         temperature = self._climate.temperature(center_x, center_y)
+        terrains: list[str] = []
+        if land > 0.0:
+            terrains.extend(("grass", "wetland"))
+            if temperature <= 0.35:
+                terrains.append("tundra")
+        if land < 1.0:
+            terrains.append("ocean")
         fields = {
             "elevation": float(estimate.mean_elevation),
             "slope": float(estimate.mean_slope),

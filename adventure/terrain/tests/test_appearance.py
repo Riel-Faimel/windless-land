@@ -19,11 +19,12 @@ EXPECTED_TERRAINS = {
     3: ("stream", 1.8),
     4: ("great_river", 1.0),
     5: ("ocean", 1.0),
+    6: ("tundra", 1.0),
 }
 
 
 class TerrainAppearanceMetadataTests(unittest.TestCase):
-    def test_all_six_terrains_have_four_variants_and_matching_styles(self) -> None:
+    def test_all_terrains_have_four_variants_and_matching_styles(self) -> None:
         appearances = get_generator_appearance(GENERATOR_ID)
         modules = {module.spec.id: module for module in get_generator(GENERATOR_ID).modules}
         self.assertEqual(set(appearances), set(EXPECTED_TERRAINS))
@@ -52,7 +53,7 @@ class TerrainAppearanceMetadataTests(unittest.TestCase):
                     appearances[terrain_id].walk_animation_scale,
                     1.0,
                 )
-        for terrain_id in (0, 1, 4, 5):
+        for terrain_id in (0, 1, 4, 5, 6):
             with self.subTest(terrain_id=terrain_id):
                 self.assertEqual(appearances[terrain_id].walk_animation_scale, 1.0)
 

@@ -47,6 +47,7 @@ from .modules import (
     OceanTerrain,
     RiverTerrain,
     StreamTerrain,
+    TundraTerrain,
     WetlandTerrain,
 )
 from .modules.spec import (
@@ -92,6 +93,7 @@ __all__ = [
     "TerrainRegistry",
     "TerrainSpec",
     "TRANSITION_FRACTION",
+    "TundraTerrain",
     "VARIANTS_PER_TERRAIN",
     "WetlandTerrain",
     "chunk_key",
