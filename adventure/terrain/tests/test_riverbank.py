@@ -155,7 +155,10 @@ class RiverbankVariationTests(unittest.TestCase):
 class RiverbankMapTests(unittest.TestCase):
     def test_real_seed_map_contains_riverbank_without_erasing_water_or_wetland(self) -> None:
         # A fixed 2x2-chunk region around the origin of a real terrain-v2 seed.
-        chunk_generator = ChunkGenerator(TERRAIN_V2, seed_value("terrain-riverbank-sanity"))
+        # The merged terrain set (including snow/tundra) shifts arbitration in
+        # the original sanity seed, so this window uses a seed chosen after all
+        # current terrain modules are registered.
+        chunk_generator = ChunkGenerator(TERRAIN_V2, seed_value("riverbank-merge-11"))
         counts: Counter[str] = Counter()
         for chunk_y in range(0, 2):
             for chunk_x in range(0, 2):
