@@ -33,7 +33,7 @@ World (manager)
 ├── ActorManager ── owns ── Actor (human / ai)
 │    └── composes ── terrain probe (ChunkManager + blocking structures + blocking entities)
 ├── InventoryStore ── owns ── Inventory (right_hand 3 + left_hand 3 + backpack 27, per actorId)
-├── BodyStore ── owns ── per-actor needs, hidden health/strain, flu conditions (offline paused)
+├── BodyStore ── owns ── per-actor needs, hidden health/strain/reserve/sleep debt, flu conditions, sleep (offline paused)
 └── Campfire / twig-cooldown / resting world state (item-use slice)
 
 ControllerManager ── runtime actor claims + tokens
@@ -162,8 +162,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`inventory.py`](inventory.py) | 物品定义（花簇/树莓/枯枝）、堆叠上限、`Inventory`/`InventoryStore`（右手 3 + 左手 3 + 背包 27）、校验与序列化 |
 | [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
 | [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、九种地形模块、逐格选择/仲裁、外观元数据、预览工具 |
-| [`world.py`](world.py) | `World`、format 8 二进制存档、通用命令、双手/背包/采集/篝火/休息、身体与流感 tick、结构后层/实体/生物接入、共享 `tick`、view/observe 快照、账号/presence |
-| [`body.py`](body.py) | 五项可见数值、隐藏健康/strain、流感条件、移动/恢复行为修正、离线暂停 |
+| [`world.py`](world.py) | `World`、format 8 二进制存档、通用命令、双手/背包/采集/篝火/休息/睡眠、身体与流感 tick、结构后层/实体/生物接入、共享 `tick`、view/observe 快照、账号/presence |
+| [`body.py`](body.py) | 五项可见数值、隐藏健康/strain、饥饿的两层饱食/储备、睡眠质量/睡眠债、寒冷分级与取暖、口渴、流感（含无发热路径）、移动/恢复行为修正、离线暂停 |
 | [`structures/`](structures/) | 独立 post-terrain 结构层：块调色板、spec/Protocol/context、registry/manager、首个 `ruined_foundation` 模块与持久化校验 |
 | [`solar.py`](solar.py) | 无状态纬度/季节太阳时和年平均晴天太阳能量：`SolarSnapshot`、`annual_mean_clear_sky_insolation`、payload 校验、`daylight_at` |
 | [`entities.py`](entities.py) | `EntitySpec`/`EntityModule`/`EntityRegistry` 与默认 tree/raspberry_bush/rock/stump 模块、环境适宜度×森林覆盖的树密度与阔叶/针叶变体、惰性生成、阻挡查询、通用采集与再生 |
