@@ -42,7 +42,7 @@
 
 ## 结构后层与荒原残垣（structures）
 
-结构（ruin / structure block）是**独立于地形的后层**，不是地形模块，也不参与地形生成或仲裁。地形区块照原有流程生成完成后，`World._populate_chunk` 才调用 `StructureManager` 处理该区块；结构模块只读取最终地形 key、纯字段样本和占用格，返回结构块，不改写 terrain。代码在 [`adventure/structures/`](structures/)，独立协议与限制见 [`structures/README.md`](structures/README.md)。
+结构（ruin / structure block）是**独立于地形的后层**，不是地形模块，也不参与地形生成或仲裁。地形区块照原有流程生成完成后，`World._populate_chunk` 才调用 `StructureManager` 处理该区块；结构模块只读取最终地形 key、纯字段样本和占用格并返回结构块，不改写 terrain。结构物化后、实体生成前，`World` 会幂等清除结构格上的花草地变体（grass variant 2 → 既有无花 variant 1）并删除该格的 `_flower_regrowth` 待再生条目，避免花丛藏在结构块下仍可采集或再生；非结构格不受影响，存档格式不变。代码在 [`adventure/structures/`](structures/)，独立协议与限制见 [`structures/README.md`](structures/README.md)。
 
 - **独立协议**：`StructureBlockSpec`（key、name、variants、blocking）和默认调色板（`wall` 残墙、`pillar` 石柱、`floor` 石板、`rubble` 碎石；前两者阻挡、后两者可走）；`StructureSpec` 声明 key、name、`seed_label`、每区块 `chance` 和允许引用的 `block_kinds`；`StructureModule` Protocol 只要求 `.spec` 和 `generate(ctx) -> sequence[BlockPlacement]`，模块必须纯粹确定（用 `ctx.unit(...)` 的 `SeedTree` 派生值，不用全局 RNG，可返回空）。`StructureRegistry` 校验唯一模块/块 key、spec 类型、可调用 generate 和引用块是否存在；`StructureContext` 提供 chunk 坐标、16×16 地形 key、`world_x/world_y` 转换、`field_sample`、`unit`、chunk-local `occupied` 和 `place` helper。`StructureManager` 按注册顺序逐模块用 `SeedTree.unit(seed_label + "/chunk", cx, cy) < chance` 掷骰，校验边界/重复/已知块/变体/与 actor 及先前模块不重叠后再原子写入 `StructureBlock` 缓存。
 - **第一个模块 `ruined_foundation`（荒原残垣）**：9×7 残破石基，4 种朝向；一侧是始终完整的柱廊背墙（5 个石柱 + 4 段残墙，全部阻挡），其余墙段确定性 decay 成残墙/碎石/空缺，正面有 3 格门洞，核心 12 格石板和门洞通道始终可走，周围有稀疏碎石。只放在可走的草地/湿地（`grass`/`wetland`），不落在水或阻挡地形；actor 或先前结构占用的格直接留洞。频率常量 `RUINED_FOUNDATION_CHANCE = 0.06`（每区块约 6%；平均约 17 区块一处），可调；其他 decay/尺寸常量在模块顶部。本批只有这一种结构，没有 instances、地牢、任务、NPC 或美术重做。
@@ -228,5 +228,5 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 - 桌面界面已接入账号登录、注册、恢复和“退出角色”。登录/注册成功后只在本机保存服务器地址、昵称与 `resumeToken`（不保存密码），明确退出会清除已保存的 `resumeToken`。正常关闭客户端窗口只会停止心跳/释放 controller，角色在在线宽限期（默认 30 秒）后隐藏，不会吊销账号凭据；需要立即退出账号时请点击顶栏“退出角色”。本地 host-token 人类角色不显示该按钮。
 - 一个 controller 只控制一个角色；一个角色同时只属于一个 controller。controller 是运行时的；host token 不能领取账号角色。
 - 多个客户端同时运行时，关闭所有客户端会停止服务端；如果只想保留服务端，请直接运行 `python -m adventure.server`。
-- 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集与再生。固定 `follow` 是一个事件处理动作。结构目前是 chunk-local 的静态残垣（`ruined_foundation`），没有跨区块结构或运行时建造/拆除；桌面 UI 已能绘制现有残垣的静态结构块（当前贴图是临时占位图，最终美术尚未选定）。
+- 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集、再生与结构物化后的结构格花丛清理。固定 `follow` 是一个事件处理动作。结构目前是 chunk-local 的静态残垣（`ruined_foundation`），没有跨区块结构或运行时建造/拆除；桌面 UI 已能绘制现有残垣的静态结构块（当前贴图是临时占位图，最终美术尚未选定）。
 - 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版世界存档和 `empty-v1` generator 不在运行时兼容；`terrain-v1` 迁移工具已删除。旧版插件事件策略（v2/v3）也不再迁移，读取时按无效处理并使用当前 v4 默认策略。
