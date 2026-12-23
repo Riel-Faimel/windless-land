@@ -230,6 +230,118 @@ def _parse_structure_blocks(raw: object) -> tuple[SimpleNamespace, ...]:
     return tuple(blocks)
 
 
+_BODY_NEED_KEYS = (
+    "hydration",
+    "nutrition",
+    "bodyTemperatureC",
+    "energy",
+    "morale",
+)
+
+
+def _parse_body(raw: object) -> SimpleNamespace | None:
+    """Parse the optional public ``body`` payload, never raising.
+
+    The server deliberately exposes only needs, conditions and readable
+    symptoms (never the hidden health aggregate).  Older servers omit the
+    field and observation snapshots may carry ``None`` when there is no
+    center actor, so ``None`` is a normal value here.  Individual malformed
+    needs become ``None`` and malformed condition entries are skipped rather
+    than invalidating the whole view.
+    """
+    if not isinstance(raw, dict):
+        return None
+    raw_needs = raw.get("needs")
+    needs: dict[str, float | None] = {}
+    for key in _BODY_NEED_KEYS:
+        value = raw_needs.get(key) if isinstance(raw_needs, dict) else None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+        ):
+            needs[key] = None
+            continue
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            needs[key] = None
+            continue
+        needs[key] = number if math.isfinite(number) else None
+    conditions: list[SimpleNamespace] = []
+    raw_conditions = raw.get("conditions")
+    if isinstance(raw_conditions, (list, tuple)):
+        for item in raw_conditions:
+            if not isinstance(item, dict):
+                continue
+            key = item.get("key")
+            if not isinstance(key, str) or key == "":
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or name == "":
+                name = key
+            phase = item.get("phase")
+            conditions.append(
+                SimpleNamespace(
+                    key=key,
+                    name=name,
+                    phase=phase if isinstance(phase, str) else "",
+                )
+            )
+    symptoms: list[str] = []
+    raw_symptoms = raw.get("symptoms")
+    if isinstance(raw_symptoms, (list, tuple)):
+        for symptom in raw_symptoms:
+            if isinstance(symptom, str) and symptom.strip() != "":
+                symptoms.append(symptom)
+    return SimpleNamespace(
+        needs=needs,
+        conditions=tuple(conditions),
+        symptoms=tuple(symptoms),
+    )
+
+
+def _parse_campfires(raw: object) -> tuple[SimpleNamespace, ...]:
+    """Parse visible lit campfires best-effort, skipping malformed entries."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    campfires: list[SimpleNamespace] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        campfire_id = item.get("id")
+        if not isinstance(campfire_id, str) or campfire_id.strip() == "":
+            continue
+        x, y = item.get("x"), item.get("y")
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, int)
+            or not isinstance(y, int)
+        ):
+            continue
+        raw_expires = item.get("expiresAt")
+        expires_at: float | None = None
+        if (
+            not isinstance(raw_expires, bool)
+            and isinstance(raw_expires, (int, float))
+        ):
+            try:
+                number = float(raw_expires)
+            except (OverflowError, ValueError):
+                number = None
+            if number is not None and math.isfinite(number):
+                expires_at = number
+        campfires.append(
+            SimpleNamespace(
+                campfire_id=campfire_id,
+                x=x,
+                y=y,
+                expires_at=expires_at,
+            )
+        )
+    return tuple(campfires)
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectionInfo:
     """Immutable credentials used by the background client transport."""
@@ -441,6 +553,13 @@ class RemoteWorld:
         #: Read-only nearby public chat from the latest view/observe state.
         self.chat: tuple[ChatMessage, ...] = ()
         self.chat_count = 0
+        #: Public body needs/conditions/symptoms (None when unavailable).
+        self.body: SimpleNamespace | None = None
+        #: Visible lit campfires from the latest view/observation (id, x, y).
+        self.campfires: tuple[SimpleNamespace, ...] = ()
+        self.campfire_count = 0
+        #: Whether the server currently reports this actor as resting.
+        self.resting: bool = False
         #: Derived local solar sample from the latest view (None without solar).
         self.solar: SolarSnapshot | None = None
         self.x = 0
@@ -778,6 +897,10 @@ class RemoteWorld:
             # a missing or malformed payload leaves the rest of the view valid.
             self.structures = _parse_structure_blocks(state.get("structures"))
             self.structure_count = len(self.structures)
+            # Survival payloads are optional/display-only here.  Both view and
+            # observation snapshots carry the same top-level shapes; a missing
+            # or malformed value leaves a safe neutral default.
+            self._apply_survival_fields(state)
             # Solar is derived per request from the server clock and the
             # center actor's column. It is optional here (mocks/legacy states
             # may omit it) and never fails a view; invalid payloads become None.
@@ -809,6 +932,15 @@ class RemoteWorld:
                 raise ValueError("view dimensions do not match its tiles")
         except (KeyError, TypeError, ValueError) as error:
             raise RemoteWorldError(f"服务端返回了不完整的世界状态：{error}") from error
+
+    def _apply_survival_fields(self, state: Any) -> None:
+        """Apply the optional survival fields shared by view/observation."""
+        source = state if isinstance(state, dict) else {}
+        self.body = _parse_body(source.get("body"))
+        self.campfires = _parse_campfires(source.get("campfires"))
+        self.campfire_count = len(self.campfires)
+        raw_resting = source.get("resting")
+        self.resting = raw_resting if isinstance(raw_resting, bool) else False
 
     def _view_size(self, cols: int, rows: int) -> tuple[int, int]:
         if isinstance(cols, bool) or isinstance(rows, bool) or cols < 1 or rows < 1:

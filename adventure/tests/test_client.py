@@ -18,6 +18,8 @@ from adventure.client import (
     MAP_VIEW_MAX_WIDTH,
     RemoteWorld,
     RemoteWorldError,
+    _parse_body,
+    _parse_campfires,
     _request_wire,
     account_error_text,
     parse_server_address,
@@ -672,6 +674,203 @@ class RemoteWorldTests(unittest.TestCase):
         assert remote.solar is not None
         self.assertEqual(remote.solar.local_clock, "00:00")
         self.assertEqual(remote.solar.period, "night")
+
+    def test_view_parses_body_campfires_resting_and_hand_inventory_shape(self) -> None:
+        remote = RemoteWorld(self.session_file)
+        self.assertIsNone(remote.body)
+        self.assertEqual(remote.campfires, ())
+        self.assertFalse(remote.resting)
+        self.assertEqual(
+            set(remote.inventory), {"right_hand", "left_hand", "backpack"}
+        )
+        remote.join_as_human()
+        actor_id = remote.actor_id
+        assert actor_id is not None
+        remote.refresh_view(21, 11)
+        self.assertEqual(
+            [
+                len(remote.inventory[container])
+                for container in ("right_hand", "left_hand", "backpack")
+            ],
+            [3, 3, 27],
+        )
+        expected = self.world.body_snapshot(actor_id)
+        self.assertIsNotNone(remote.body)
+        assert remote.body is not None
+        self.assertEqual(remote.body.needs, expected["needs"])
+        self.assertEqual(remote.body.conditions, ())
+        self.assertEqual(remote.body.symptoms, ())
+        self.assertEqual(remote.campfires, ())
+        self.assertFalse(remote.resting)
+
+        self.world.apply_body_effect(actor_id, hydration=-90.0)
+        self.assertTrue(self.world.force_flu(actor_id))
+        remote.refresh_view(21, 11)
+        expected = self.world.body_snapshot(actor_id)
+        self.assertNotIn("health", expected)
+        self.assertEqual(remote.body.needs, expected["needs"])
+        self.assertEqual(remote.body.symptoms, tuple(expected["symptoms"]))
+        self.assertIn("口渴", remote.body.symptoms)
+        self.assertEqual(len(remote.body.conditions), 1)
+        condition = remote.body.conditions[0]
+        self.assertEqual(
+            (condition.key, condition.name, condition.phase),
+            ("flu", "感冒", "incubating"),
+        )
+
+        # Build a campfire through the real command, then rest next to it.
+        actor = self.world.require_actor(actor_id)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                self.world.set_tile_code(actor.x + dx, actor.y + dy, 0)
+        self.world.add_inventory_item(actor_id, "twig", 3)
+        response = remote.command(
+            {"action": "use_item", "hand": "right", "slot": 0}
+        )
+        self.assertTrue(response["result"]["used"], response["result"])
+        campfire = response["result"]["campfire"]
+        self.assertIsNone(response["inventory"]["right_hand"][0])
+        remote.refresh_view(21, 11)
+        self.assertEqual(remote.campfire_count, 1)
+        self.assertEqual(len(remote.campfires), 1)
+        parsed = remote.campfires[0]
+        self.assertEqual(parsed.campfire_id, campfire["id"])
+        self.assertEqual((parsed.x, parsed.y), (campfire["x"], campfire["y"]))
+        self.assertAlmostEqual(parsed.expires_at, campfire["expiresAt"])
+
+        response = remote.command({"action": "rest", "resting": True})
+        self.assertTrue(response["result"]["resting"], response["result"])
+        remote.refresh_view(21, 11)
+        self.assertTrue(remote.resting)
+        response = remote.command({"action": "rest", "resting": False})
+        self.assertFalse(response["result"]["resting"])
+        remote.refresh_view(21, 11)
+        self.assertFalse(remote.resting)
+
+        # Observation snapshots carry the same survival shapes.  The shared
+        # helper parses them without going through the view-specific path.
+        observation = self.world.observation_snapshot(actor_id, 2)
+        self.assertFalse(observation["resting"])
+        self.assertEqual(observation["campfires"][0]["id"], campfire["id"])
+        self.assertNotIn("health", observation["body"])
+        self.assertEqual(
+            _parse_body(observation["body"]).needs,
+            observation["body"]["needs"],
+        )
+        self.assertEqual(
+            _parse_campfires(observation["campfires"])[0].x,
+            campfire["x"],
+        )
+        remote.resting = True  # prove the observation assignment overrides it
+        remote._apply_survival_fields(observation)
+        self.assertFalse(remote.resting)
+        self.assertEqual(remote.campfires[0].campfire_id, campfire["id"])
+        self.assertEqual(remote.body.needs, observation["body"]["needs"])
+
+    def test_survival_parsers_degrade_safely_when_fields_are_missing_or_bad(self) -> None:
+        self.assertIsNone(_parse_body(None))
+        self.assertIsNone(_parse_body([1, 2]))
+        parsed = _parse_body({"needs": "bad", "conditions": "bad", "symptoms": 4})
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(
+            set(parsed.needs),
+            {"hydration", "nutrition", "bodyTemperatureC", "energy", "morale"},
+        )
+        self.assertTrue(all(value is None for value in parsed.needs.values()))
+        self.assertEqual(parsed.conditions, ())
+        self.assertEqual(parsed.symptoms, ())
+
+        parsed = _parse_body(
+            {
+                "needs": {
+                    "hydration": 5,
+                    "nutrition": True,
+                    "bodyTemperatureC": "hot",
+                    "energy": float("inf"),
+                    "morale": 3.5,
+                },
+                "conditions": [
+                    {"key": "flu", "name": "感冒", "phase": "symptomatic"},
+                    {"key": "", "name": "bad"},
+                    "bad",
+                    {"key": "x"},
+                ],
+                "symptoms": ["发热", "", 7, "咳嗽"],
+            }
+        )
+        self.assertEqual(
+            parsed.needs,
+            {
+                "hydration": 5.0,
+                "nutrition": None,
+                "bodyTemperatureC": None,
+                "energy": None,
+                "morale": 3.5,
+            },
+        )
+        self.assertEqual(
+            [(item.key, item.name, item.phase) for item in parsed.conditions],
+            [("flu", "感冒", "symptomatic"), ("x", "x", "")],
+        )
+        self.assertEqual(parsed.symptoms, ("发热", "咳嗽"))
+
+        self.assertEqual(_parse_campfires(None), ())
+        self.assertEqual(_parse_campfires({"id": "bad"}), ())
+        fires = _parse_campfires(
+            [
+                "bad",
+                {"id": "", "x": 1, "y": 2, "expiresAt": 3},
+                {"id": "no-number", "x": True, "y": 2, "expiresAt": 3},
+                {"id": "ok-1", "x": 4, "y": -2, "expiresAt": 123.5},
+                {"id": "ok-2", "x": 1, "y": 2, "expiresAt": "soon"},
+            ]
+        )
+        self.assertEqual(
+            [(fire.campfire_id, fire.x, fire.y) for fire in fires],
+            [("ok-1", 4, -2), ("ok-2", 1, 2)],
+        )
+        self.assertEqual(fires[0].expires_at, 123.5)
+        self.assertIsNone(fires[1].expires_at)
+
+        remote = RemoteWorld(self.session_file)
+        remote.join_as_human()
+        remote.refresh_view(21, 11)
+        state = copy.deepcopy(
+            self.world.view_snapshot(remote.actor_id, 21, 11)
+        )
+        bad = copy.deepcopy(state)
+        bad["body"] = {
+            "needs": {"hydration": "bad"},
+            "conditions": [{"key": 3}],
+            "symptoms": [None, "乏力"],
+        }
+        bad["campfires"] = [
+            {"id": "c1", "x": "no", "y": 0, "expiresAt": 1}
+        ]
+        bad["resting"] = "true"
+        remote._apply_state(bad)
+        self.assertIsNotNone(remote.body)
+        self.assertIsNone(remote.body.needs["hydration"])
+        self.assertEqual(remote.body.symptoms, ("乏力",))
+        self.assertEqual(remote.campfires, ())
+        self.assertFalse(remote.resting)
+        self.assertEqual(remote.actor_count, self.world.actor_count)
+
+        none_body = copy.deepcopy(state)
+        none_body["body"] = None
+        remote._apply_state(none_body)
+        self.assertIsNone(remote.body)
+
+        legacy = copy.deepcopy(state)
+        legacy.pop("body")
+        legacy.pop("campfires")
+        legacy.pop("resting")
+        remote._apply_state(legacy)
+        self.assertIsNone(remote.body)
+        self.assertEqual(remote.campfires, ())
+        self.assertFalse(remote.resting)
+        self.assertEqual(remote.actor_count, self.world.actor_count)
 
     def test_fetch_map_is_fresh_at_server_maximum_and_read_only(self) -> None:
         remote = RemoteWorld(self.session_file)

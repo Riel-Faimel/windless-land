@@ -1,4 +1,4 @@
-"""Desktop UI tests for the hotbar, backpack, harvesting and item clicks."""
+"""Desktop UI tests for the hand slots, backpack, harvesting and item clicks."""
 
 from __future__ import annotations
 
@@ -21,10 +21,20 @@ from PySide6.QtWidgets import QApplication
 from adventure.api import GameApiServer
 from adventure.client import RemoteWorld
 from adventure.client_session import ClientSession
-from adventure.inventory import FLOWER_ITEM_ID, RASPBERRY_ITEM_ID, empty_inventory
+from adventure.inventory import (
+    FLOWER_ITEM_ID,
+    RASPBERRY_ITEM_ID,
+    TWIG_ITEM_ID,
+    empty_inventory,
+)
 from adventure.remote_worker import RemoteConnection, RemoteWorker
-from adventure.ui import MainWindow, InventoryWidget, apply_dark_theme
-from adventure.world import World
+from adventure.ui import InventoryWidget, MainWindow, apply_dark_theme
+from adventure.world import (
+    CAMPFIRE_TWIG_COST,
+    FLOWER_MORALE,
+    RASPBERRY_NUTRITION,
+    World,
+)
 
 FLOWER_TILE = 2
 PICKED_FLOWER_TILE = 1
@@ -40,6 +50,11 @@ def _slot_image(widget: InventoryWidget, index: int) -> bytes:
     return bytes(slot.constBits())
 
 
+def _widget_image(widget: InventoryWidget) -> bytes:
+    image = widget.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    return bytes(image.constBits())
+
+
 class InventoryWidgetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -47,26 +62,57 @@ class InventoryWidgetTests(unittest.TestCase):
         cls.app.setQuitOnLastWindowClosed(False)
         apply_dark_theme(cls.app)
 
-    def test_slots_render_item_icons_counts_and_names(self) -> None:
-        widget = InventoryWidget("hotbar")
-        self.assertTrue(widget.slot_rect(0).right() < widget.slot_rect(1).left())
-        self.assertTrue(widget.slot_rect(8).right() < widget.width())
+    def test_hand_widgets_have_three_slots_keys_and_distinct_colors(self) -> None:
+        right = InventoryWidget("right_hand")
+        left = InventoryWidget("left_hand")
+        self.assertEqual((right._slot_count, left._slot_count), (3, 3))
+        self.assertEqual((right.hand_side, left.hand_side), ("right", "left"))
+        self.assertTrue(right.slot_rect(0).right() < right.slot_rect(1).left())
+        self.assertTrue(left.slot_rect(1).right() < left.slot_rect(2).left())
+        self.assertTrue(right.slot_rect(2).right() < right.width())
+        self.assertEqual(right.slot_rect(0).top(), right.slot_rect(2).top())
+        self.assertEqual(
+            right.slot_tooltip(0), "右手第 1 格，按 1 选择：空"
+        )
+        self.assertEqual(
+            left.slot_tooltip(0), "左手第 1 格，按 Ctrl+1 选择：空"
+        )
+        self.assertIn("数字键 1、2、3", right.accessibleName())
+        self.assertIn("Ctrl+1", left.accessibleName())
+        # The two hands are visually distinct even while empty.
+        self.assertNotEqual(_widget_image(right), _widget_image(left))
+        with self.assertRaises(ValueError):
+            InventoryWidget("hotbar")
 
+    def test_slots_render_item_icons_counts_and_names(self) -> None:
+        widget = InventoryWidget("right_hand")
         empty = widget.inventory
         self.assertEqual(empty, empty_inventory())
-        self.assertEqual(widget.slot_tooltip(0), "物品栏第 1 格：空")
+        self.assertEqual(widget.slot_tooltip(0), "右手第 1 格，按 1 选择：空")
 
-        widget.set_inventory({
-            "hotbar": [
-                {"item": FLOWER_ITEM_ID, "count": 3},
-                {"item": RASPBERRY_ITEM_ID, "count": 12},
-            ] + [None] * 7,
-            "backpack": [None] * 27,
-        })
-        self.assertEqual(widget.slot_tooltip(0), "花簇 ×3（物品栏第 1 格）")
-        self.assertEqual(widget.slot_tooltip(1), "树莓 ×12（物品栏第 2 格）")
+        inventory = empty_inventory()
+        inventory["right_hand"] = [
+            {"item": FLOWER_ITEM_ID, "count": 3},
+            {"item": RASPBERRY_ITEM_ID, "count": 12},
+            None,
+        ]
+        inventory["left_hand"][2] = {"item": TWIG_ITEM_ID, "count": 2}
+        widget.set_inventory(inventory)
+        self.assertEqual(
+            widget.slot_tooltip(0), "花簇 ×3（右手第 1 格，按 1 选择）"
+        )
+        self.assertEqual(
+            widget.slot_tooltip(1), "树莓 ×12（右手第 2 格，按 2 选择）"
+        )
         self.assertIsNotNone(widget.slot_at(widget.slot_rect(1).center()))
         self.assertIsNone(widget.slot_at(widget.rect().topLeft()))
+
+        left = InventoryWidget("left_hand")
+        left.set_inventory(inventory)
+        self.assertEqual(
+            left.slot_tooltip(2), "枯枝 ×2（左手第 3 格，按 Ctrl+3 选择）"
+        )
+        self.assertIn("Ctrl+1", left.accessibleName())
 
         flower = _slot_image(widget, 0)
         berry = _slot_image(widget, 1)
@@ -87,18 +133,27 @@ class InventoryWidgetTests(unittest.TestCase):
         backpack = InventoryWidget("backpack")
         self.assertEqual(backpack._slot_count, 27)
         self.assertEqual(backpack.slot_tooltip(26), "背包第 27 格：空")
-        self.assertEqual(
-            backpack.slot_tooltip(0),
-            "背包第 1 格：空",
-        )
+        self.assertEqual(backpack.slot_tooltip(0), "背包第 1 格：空")
 
     def test_clicks_emit_the_slot_without_taking_focus(self) -> None:
-        widget = InventoryWidget("hotbar")
+        right = InventoryWidget("right_hand")
+        left = InventoryWidget("left_hand")
         clicked: list[tuple[str, int]] = []
-        widget.slotClicked.connect(lambda container, index: clicked.append((container, index)))
-        self.assertEqual(widget.focusPolicy(), Qt.FocusPolicy.NoFocus)
-        QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=widget.slot_rect(4).center())
-        self.assertEqual(clicked, [("hotbar", 4)])
+        right.slotClicked.connect(
+            lambda container, index: clicked.append((container, index))
+        )
+        left.slotClicked.connect(
+            lambda container, index: clicked.append((container, index))
+        )
+        self.assertEqual(right.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertEqual(left.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        QTest.mouseClick(
+            right, Qt.MouseButton.LeftButton, pos=right.slot_rect(1).center()
+        )
+        QTest.mouseClick(
+            left, Qt.MouseButton.LeftButton, pos=left.slot_rect(2).center()
+        )
+        self.assertEqual(clicked, [("right_hand", 1), ("left_hand", 2)])
 
 
 class _ServerCase(unittest.TestCase):
@@ -142,7 +197,11 @@ class SyncInventoryUiTests(_ServerCase):
         return self.world.require_actor(self.actor_id)
 
     def _click(self, container: str, index: int) -> None:
-        widget = self.window.hotbar if container == "hotbar" else self.window.backpack
+        widget = {
+            "right_hand": self.window.right_hand,
+            "left_hand": self.window.left_hand,
+            "backpack": self.window.backpack,
+        }[container]
         QTest.mouseClick(
             widget,
             Qt.MouseButton.LeftButton,
@@ -154,12 +213,18 @@ class SyncInventoryUiTests(_ServerCase):
         self.window._poll_world()
         self.app.processEvents()
         self.assertEqual(self.window.world.inventory, expected)
-        self.assertEqual(self.window.hotbar.inventory, expected)
+        self.assertEqual(self.window.right_hand.inventory, expected)
+        self.assertEqual(self.window.left_hand.inventory, expected)
         self.assertEqual(self.window.backpack.inventory, expected)
 
-    def test_hotbar_is_always_visible_and_tab_or_i_toggles_the_backpack(self) -> None:
-        self.assertTrue(self.window.hotbar.isVisible())
-        self.assertTrue(self.window.hotbar.parentWidget().isVisible())
+    def test_hands_are_always_visible_and_tab_or_i_toggles_the_backpack(self) -> None:
+        self.assertTrue(self.window.right_hand.isVisible())
+        self.assertTrue(self.window.left_hand.isVisible())
+        self.assertTrue(self.window.right_hand.parentWidget().isVisible())
+        self.assertTrue(self.window.left_hand.parentWidget().isVisible())
+        self.assertEqual(self.window.right_hand_label.text(), "右手 · 1–3")
+        self.assertEqual(self.window.left_hand_label.text(), "左手 · Ctrl+1–3")
+        self.assertFalse(hasattr(self.window, "hotbar"))
         self.assertFalse(self.window._backpack_open)
         self.assertFalse(self.window.backpack_panel.isVisible())
         revision_before = self.world.revision
@@ -183,21 +248,82 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertEqual(self.world.revision, revision_before)
         self.assertFalse(self.canvas._held_move_keys)
 
-    def test_number_keys_select_a_hotbar_slot_locally(self) -> None:
+    def test_number_and_ctrl_number_keys_select_hand_slots_locally(self) -> None:
         revision_before = self.world.revision
-        for key, expected in (
-            (Qt.Key.Key_3, 2),
-            (Qt.Key.Key_9, 8),
-            (Qt.Key.Key_1, 0),
+        for key, modifiers, expected, hand, key_label in (
+            (
+                Qt.Key.Key_3,
+                Qt.KeyboardModifier.NoModifier,
+                {"right": 2, "left": 0},
+                "right",
+                "3",
+            ),
+            (
+                Qt.Key.Key_2,
+                Qt.KeyboardModifier.ControlModifier,
+                {"right": 2, "left": 1},
+                "left",
+                "Ctrl+2",
+            ),
+            (
+                Qt.Key.Key_1,
+                Qt.KeyboardModifier.NoModifier,
+                {"right": 0, "left": 1},
+                "right",
+                "1",
+            ),
+            (
+                Qt.Key.Key_3,
+                Qt.KeyboardModifier.ControlModifier,
+                {"right": 0, "left": 2},
+                "left",
+                "Ctrl+3",
+            ),
         ):
-            QTest.keyClick(self.canvas, key)
+            QTest.keyClick(self.canvas, key, modifiers)
             self.app.processEvents()
-            self.assertEqual(self.window.selected_hotbar_index, expected)
-            self.assertEqual(self.window.hotbar.selected_index, expected)
-            self.assertIn(f"第 {expected + 1} 格", self.window.hint_label.text())
+            self.assertEqual(self.window.selected_hand_slots, expected)
+            self.assertEqual(
+                self.window.right_hand.selected_index, expected["right"]
+            )
+            self.assertEqual(
+                self.window.left_hand.selected_index, expected["left"]
+            )
+            label = "右手" if hand == "right" else "左手"
+            self.assertIn(
+                f"{label}第 {expected[hand] + 1} 格", self.window.hint_label.text()
+            )
+            self.assertIn(key_label, self.window.hint_label.text())
         self.assertEqual(self.world.revision, revision_before)
 
-    def test_e_harvests_a_flower_and_updates_tile_and_hotbar(self) -> None:
+    def test_clicking_a_hand_slot_selects_its_active_slot_before_moving(self) -> None:
+        self.world.add_inventory_item(self.actor_id, FLOWER_ITEM_ID, 2)
+        self.remote.command(
+            {
+                "action": "inventory_move",
+                "from": "right_hand",
+                "fromIndex": 0,
+                "to": "left_hand",
+                "toIndex": 2,
+            }
+        )
+        self.window._poll_world()
+        self.app.processEvents()
+        self.assertEqual(self.window.selected_hand_slots, {"right": 0, "left": 0})
+
+        self._click("left_hand", 2)
+        self.assertEqual(self.window.selected_hand_slots["left"], 2)
+        self.assertEqual(self.window.left_hand.selected_index, 2)
+        self.assertEqual(self.window._inventory_source, ("left_hand", 2))
+        self.assertIn("左手第 3 格", self.window.hint_label.text())
+
+        # The second click cancels the move source but keeps the active slot.
+        self._click("left_hand", 2)
+        self.assertIsNone(self.window._inventory_source)
+        self.assertEqual(self.window.selected_hand_slots["left"], 2)
+        self.assertIn("已取消选择", self.window.hint_label.text())
+
+    def test_e_harvests_a_flower_into_the_right_hand(self) -> None:
         actor = self._server_actor()
         x, y = actor.x, actor.y
         self.world.set_tile_code(x, y, FLOWER_TILE)
@@ -206,12 +332,15 @@ class SyncInventoryUiTests(_ServerCase):
         self.app.processEvents()
 
         expected = empty_inventory()
-        expected["hotbar"][0] = {"item": FLOWER_ITEM_ID, "count": 1}
+        expected["right_hand"][0] = {"item": FLOWER_ITEM_ID, "count": 1}
         self.assertEqual(self.world.inventory_snapshot(self.actor_id), expected)
         self.assertEqual(self.world.tile_code(x, y), PICKED_FLOWER_TILE)
         self.assertEqual(self.remote.inventory, expected)
-        self.assertEqual(self.window.hotbar.inventory, expected)
-        self.assertEqual(self.window.hotbar.slot_tooltip(0), "花簇 ×1（物品栏第 1 格）")
+        self.assertEqual(self.window.right_hand.inventory, expected)
+        self.assertEqual(
+            self.window.right_hand.slot_tooltip(0),
+            "花簇 ×1（右手第 1 格，按 1 选择）",
+        )
         self.assertIn("花簇", self.window.hint_label.text())
         self.assertIn("采集", self.window.hint_label.text())
         self.assertEqual(self.remote.tile_code(x, y), PICKED_FLOWER_TILE)
@@ -225,47 +354,52 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertIn("附近没有可采集的目标", self.window.hint_label.text())
         self.assertEqual(self.world.inventory_snapshot(self.actor_id), empty_inventory())
 
-    def test_click_moves_merges_swaps_and_does_not_swallow_movement_keys(self) -> None:
-        # 150 flowers -> hotbar 0 (99) + hotbar 1 (51); 5 raspberries -> hotbar 2.
+    def test_click_moves_merges_swaps_between_hands_and_backpack(self) -> None:
+        # 150 flowers -> right_hand 0 (99) + right_hand 1 (51); 5 raspberries
+        # -> right_hand 2 (the first empty slot).
         self.world.add_inventory_item(self.actor_id, FLOWER_ITEM_ID, 150)
         self.world.add_inventory_item(self.actor_id, RASPBERRY_ITEM_ID, 5)
         inventory = self.world.inventory_snapshot(self.actor_id)
         self._sync_inventory(inventory)
-        self.assertEqual(self.window.hotbar.slot_tooltip(0), "花簇 ×99（物品栏第 1 格）")
+        self.assertEqual(
+            self.window.right_hand.slot_tooltip(0),
+            "花簇 ×99（右手第 1 格，按 1 选择）",
+        )
 
-        # Clicking an empty slot first only shows a hint.
-        self._click("hotbar", 8)
+        # Clicking an empty hand slot still selects it as the active hand slot.
+        self._click("left_hand", 0)
+        self.assertEqual(self.window.selected_hand_slots["left"], 0)
         self.assertIsNone(self.window._inventory_source)
         self.assertIn("空格子", self.window.hint_label.text())
 
         # Merge: a full source stack fills the partial target to 99 and keeps 51.
-        self._click("hotbar", 0)
-        self.assertEqual(self.window._inventory_source, ("hotbar", 0))
-        self.assertEqual(self.window.hotbar.source_index, 0)
-        self._click("hotbar", 1)
+        self._click("right_hand", 0)
+        self.assertEqual(self.window._inventory_source, ("right_hand", 0))
+        self.assertEqual(self.window.right_hand.source_index, 0)
+        self._click("right_hand", 1)
         self.assertIsNone(self.window._inventory_source)
         merged = self.world.inventory_snapshot(self.actor_id)
-        self.assertEqual(merged["hotbar"][0], {"item": FLOWER_ITEM_ID, "count": 51})
-        self.assertEqual(merged["hotbar"][1], {"item": FLOWER_ITEM_ID, "count": 99})
+        self.assertEqual(merged["right_hand"][0], {"item": FLOWER_ITEM_ID, "count": 51})
+        self.assertEqual(merged["right_hand"][1], {"item": FLOWER_ITEM_ID, "count": 99})
         self.assertIn("已移动物品", self.window.hint_label.text())
         self._sync_inventory(merged)
 
-        # Swap two different items within the hotbar.
-        self._click("hotbar", 2)
-        self._click("hotbar", 0)
+        # Swap two different items within the right hand.
+        self._click("right_hand", 2)
+        self._click("right_hand", 0)
         swapped = self.world.inventory_snapshot(self.actor_id)
-        self.assertEqual(swapped["hotbar"][0], {"item": RASPBERRY_ITEM_ID, "count": 5})
-        self.assertEqual(swapped["hotbar"][2], {"item": FLOWER_ITEM_ID, "count": 51})
+        self.assertEqual(swapped["right_hand"][0], {"item": RASPBERRY_ITEM_ID, "count": 5})
+        self.assertEqual(swapped["right_hand"][2], {"item": FLOWER_ITEM_ID, "count": 51})
         self._sync_inventory(swapped)
 
-        # Open the backpack; move a whole stack hotbar -> backpack.
+        # Open the backpack; move a whole stack right hand -> backpack.
         QTest.keyClick(self.canvas, Qt.Key.Key_Tab)
         self.app.processEvents()
         self.assertTrue(self.window._backpack_open)
-        self._click("hotbar", 1)
+        self._click("right_hand", 1)
         self._click("backpack", 0)
         moved = self.world.inventory_snapshot(self.actor_id)
-        self.assertIsNone(moved["hotbar"][1])
+        self.assertIsNone(moved["right_hand"][1])
         self.assertEqual(moved["backpack"][0], {"item": FLOWER_ITEM_ID, "count": 99})
         self._sync_inventory(moved)
 
@@ -284,6 +418,24 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertIsNone(self.window._inventory_source)
         self.assertEqual(self.world.inventory_snapshot(self.actor_id), shifted)
         self.assertIn("已取消选择", self.window.hint_label.text())
+
+        # Move across hands: right_hand 0 (berries) -> left_hand 1.
+        self._click("right_hand", 0)
+        self._click("left_hand", 1)
+        cross = self.world.inventory_snapshot(self.actor_id)
+        self.assertIsNone(cross["right_hand"][0])
+        self.assertEqual(cross["left_hand"][1], {"item": RASPBERRY_ITEM_ID, "count": 5})
+        self.assertEqual(self.window.selected_hand_slots["left"], 1)
+        self.assertIn("已移动物品", self.window.hint_label.text())
+        self._sync_inventory(cross)
+
+        # Move left hand -> backpack.
+        self._click("left_hand", 1)
+        self._click("backpack", 2)
+        cross_back = self.world.inventory_snapshot(self.actor_id)
+        self.assertIsNone(cross_back["left_hand"][1])
+        self.assertEqual(cross_back["backpack"][2], {"item": RASPBERRY_ITEM_ID, "count": 5})
+        self._sync_inventory(cross_back)
 
         # Existing movement and chunk-overlay keys still work with the backpack open.
         actor = self._server_actor()
@@ -313,6 +465,7 @@ class SyncInventoryUiTests(_ServerCase):
         first_x = self._server_actor().x
         # Inventory shortcuts pressed while moving must not cancel the hold.
         QTest.keyClick(self.canvas, Qt.Key.Key_3)
+        QTest.keyClick(self.canvas, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
         QTest.keyClick(self.canvas, Qt.Key.Key_I)
         QTest.keyClick(self.canvas, Qt.Key.Key_E)
         self.app.processEvents()
@@ -331,7 +484,99 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertEqual(self._server_actor().x, released_x)
         self.assertFalse(self.canvas._move_repeat_timer.isActive())
         self.assertTrue(self.window._backpack_open)
-        self.assertEqual(self.window.selected_hotbar_index, 2)
+        self.assertEqual(self.window.selected_hand_slots, {"right": 2, "left": 1})
+
+    def test_f_and_ctrl_f_use_the_selected_hand_slots_on_the_server(self) -> None:
+        self.world.apply_body_effect(self.actor_id, nutrition=-30.0, morale=-20.0)
+        self.world.add_inventory_item(self.actor_id, RASPBERRY_ITEM_ID, 1)
+        self.window._poll_world()
+        self.app.processEvents()
+        before = self.world.body_snapshot(self.actor_id)["needs"]["nutrition"]
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_F)
+        self.app.processEvents()
+        after = self.world.body_snapshot(self.actor_id)["needs"]["nutrition"]
+        self.assertAlmostEqual(
+            after, min(100.0, before + RASPBERRY_NUTRITION), places=2
+        )
+        self.assertIsNone(
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0]
+        )
+        self.assertEqual(self.remote.inventory, self.world.inventory_snapshot(self.actor_id))
+        self.assertIn("使用了 树莓", self.window.hint_label.text())
+
+        # Put one flower into left hand slot 2 (Ctrl+2 / Ctrl+F).
+        self.world.add_inventory_item(self.actor_id, FLOWER_ITEM_ID, 1)
+        self.remote.command(
+            {
+                "action": "inventory_move",
+                "from": "right_hand",
+                "fromIndex": 0,
+                "to": "left_hand",
+                "toIndex": 1,
+            }
+        )
+        self.window._poll_world()
+        self.app.processEvents()
+        before_morale = self.world.body_snapshot(self.actor_id)["needs"]["morale"]
+        QTest.keyClick(self.canvas, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(self.canvas, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        after_morale = self.world.body_snapshot(self.actor_id)["needs"]["morale"]
+        self.assertAlmostEqual(
+            after_morale, min(100.0, before_morale + FLOWER_MORALE), places=2
+        )
+        self.assertIsNone(
+            self.world.inventory_snapshot(self.actor_id)["left_hand"][1]
+        )
+        self.assertEqual(self.window.selected_hand_slots["left"], 1)
+        self.assertIn("使用了 花簇", self.window.hint_label.text())
+
+        # Using an empty hand slot is a harmless server-side rejection.
+        QTest.keyClick(self.canvas, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertIn("这个手槽是空的", self.window.hint_label.text())
+
+    def test_r_rests_only_near_a_campfire_and_reports_the_rejection(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertIn("无法休息", self.window.hint_label.text())
+        self.assertIn("篝火", self.window.hint_label.text())
+        self.assertFalse(self.world.view_snapshot(self.actor_id, 5, 5)["resting"])
+        self.assertFalse(self.remote.resting)
+
+        # Plain ground around the actor, then build a campfire with F on 3 twigs.
+        actor = self._server_actor()
+        for dx, dy in INTERACT_OFFSETS:
+            self.world.set_tile_code(actor.x + dx, actor.y + dy, 0)
+        self.world.add_inventory_item(
+            self.actor_id, TWIG_ITEM_ID, CAMPFIRE_TWIG_COST
+        )
+        self.window._poll_world()
+        self.app.processEvents()
+        QTest.keyClick(self.canvas, Qt.Key.Key_F)
+        self.app.processEvents()
+        self.assertIn("已点燃篝火", self.window.hint_label.text())
+        self.assertGreaterEqual(len(self.world.campfires), 1)
+        self.assertGreaterEqual(len(self.window.world.campfires), 1)
+        self.assertIsNone(
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0]
+        )
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertIn("开始", self.window.hint_label.text())
+        self.assertTrue(self.world.view_snapshot(self.actor_id, 5, 5)["resting"])
+        self.assertTrue(self.remote.resting)
+        self.assertFalse(self.window.body_panel.rest_label.isHidden())
+        self.assertEqual(self.window.body_panel.rest_label.text(), "休息中")
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertIn("已停止休息", self.window.hint_label.text())
+        self.assertFalse(self.world.view_snapshot(self.actor_id, 5, 5)["resting"])
+        self.assertFalse(self.remote.resting)
+        self.assertTrue(self.window.body_panel.rest_label.isHidden())
 
 
 class _GatedInventoryConnection:
@@ -416,7 +661,7 @@ class AsyncInventoryUiTests(_ServerCase):
 
         self.connection.release_commands.set()
         expected = empty_inventory()
-        expected["hotbar"][0] = {"item": FLOWER_ITEM_ID, "count": 1}
+        expected["right_hand"][0] = {"item": FLOWER_ITEM_ID, "count": 1}
         self.assertTrue(
             self._wait_until(
                 lambda: self.world.inventory_snapshot(self.actor_id) == expected
@@ -428,8 +673,8 @@ class AsyncInventoryUiTests(_ServerCase):
             "the command response did not update the client inventory",
         )
         self.assertTrue(
-            self._wait_until(lambda: self.window.hotbar.inventory == expected),
-            "the hotbar widget was not refreshed",
+            self._wait_until(lambda: self.window.right_hand.inventory == expected),
+            "the right hand widget was not refreshed",
         )
         self.assertTrue(
             self._wait_until(lambda: self.world.tile_code(actor.x, actor.y) == PICKED_FLOWER_TILE),
@@ -449,7 +694,7 @@ class AsyncInventoryUiTests(_ServerCase):
         self.world.add_inventory_item(self.actor_id, RASPBERRY_ITEM_ID, 5)
         self.assertTrue(
             self._wait_until(
-                lambda: self.window.world.inventory["hotbar"][1]
+                lambda: self.window.world.inventory["right_hand"][1]
                 == {"item": FLOWER_ITEM_ID, "count": 51}
             ),
             "the periodic view did not deliver the seeded inventory",
@@ -459,11 +704,11 @@ class AsyncInventoryUiTests(_ServerCase):
         self.assertTrue(self.window._backpack_open)
 
         self.connection.gate_commands = True
-        hotbar = self.window.hotbar
-        QTest.mouseClick(hotbar, Qt.MouseButton.LeftButton, pos=hotbar.slot_rect(0).center())
+        right_hand = self.window.right_hand
+        QTest.mouseClick(right_hand, Qt.MouseButton.LeftButton, pos=right_hand.slot_rect(0).center())
         self.app.processEvents()
-        self.assertEqual(self.window._inventory_source, ("hotbar", 0))
-        QTest.mouseClick(hotbar, Qt.MouseButton.LeftButton, pos=hotbar.slot_rect(1).center())
+        self.assertEqual(self.window._inventory_source, ("right_hand", 0))
+        QTest.mouseClick(right_hand, Qt.MouseButton.LeftButton, pos=right_hand.slot_rect(1).center())
         self.app.processEvents()
         self.assertTrue(
             self._wait_until(self.connection.command_started.is_set),
@@ -472,31 +717,84 @@ class AsyncInventoryUiTests(_ServerCase):
         QTest.qWait(150)
         # UI remained responsive; the server state is still the pre-move state.
         self.assertEqual(
-            self.world.inventory_snapshot(self.actor_id)["hotbar"][0],
+            self.world.inventory_snapshot(self.actor_id)["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 99},
         )
         self.assertEqual(self.session.pending_commands, 1)
 
         self.connection.release_commands.set()
-        expected = self.world.inventory_snapshot(self.actor_id)
         self.assertTrue(
             self._wait_until(
-                lambda: self.world.inventory_snapshot(self.actor_id)["hotbar"][1]
+                lambda: self.world.inventory_snapshot(self.actor_id)["right_hand"][1]
                 == {"item": FLOWER_ITEM_ID, "count": 99}
             ),
             "the merge never reached the server",
         )
         expected = self.world.inventory_snapshot(self.actor_id)
-        self.assertEqual(expected["hotbar"][0], {"item": FLOWER_ITEM_ID, "count": 51})
+        self.assertEqual(expected["right_hand"][0], {"item": FLOWER_ITEM_ID, "count": 51})
         self.assertTrue(
             self._wait_until(lambda: self.window.world.inventory == expected),
             "the inventory_move response did not update the client inventory",
         )
         self.assertTrue(
-            self._wait_until(lambda: self.window.hotbar.inventory == expected),
-            "the hotbar widget was not refreshed after the move",
+            self._wait_until(lambda: self.window.right_hand.inventory == expected),
+            "the right hand widget was not refreshed after the move",
         )
         self.assertTrue(self._wait_until(lambda: "已移动物品" in self.window.hint_label.text()))
+        self.assertEqual(self.session.pending_commands, 0)
+
+    def test_async_use_item_and_rest_are_non_blocking(self) -> None:
+        self.world.apply_body_effect(self.actor_id, nutrition=-30.0)
+        self.world.add_inventory_item(self.actor_id, RASPBERRY_ITEM_ID, 1)
+        self.assertTrue(
+            self._wait_until(
+                lambda: self.window.world.inventory["right_hand"][0]
+                == {"item": RASPBERRY_ITEM_ID, "count": 1}
+            ),
+            "the periodic view did not deliver the seeded berries",
+        )
+        self.connection.gate_commands = True
+        started = time.monotonic()
+        QTest.keyClick(self.canvas, Qt.Key.Key_F)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("正在使用", self.window.hint_label.text())
+        self.assertTrue(
+            self._wait_until(self.connection.command_started.is_set),
+            "the worker never started the use_item command",
+        )
+        QTest.qWait(100)
+        self.assertEqual(self.session.pending_commands, 1)
+        self.connection.release_commands.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: self.window.world.inventory["right_hand"][0] is None
+            ),
+            "the use_item response did not update the client inventory",
+        )
+        self.assertTrue(self._wait_until(lambda: "使用了" in self.window.hint_label.text()))
+        self.assertEqual(self.session.pending_commands, 0)
+
+        # R is rejected without a nearby campfire, and that feedback is visible.
+        self.connection.gate_commands = True
+        self.connection.command_started.clear()
+        self.connection.release_commands.clear()
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.assertIn("正在请求开始休息", self.window.hint_label.text())
+        self.assertTrue(
+            self._wait_until(self.connection.command_started.is_set),
+            "the worker never started the rest command",
+        )
+        QTest.qWait(100)
+        self.assertEqual(self.session.pending_commands, 1)
+        self.connection.release_commands.set()
+        self.assertTrue(
+            self._wait_until(lambda: "无法休息" in self.window.hint_label.text()),
+            "the rest rejection was not shown",
+        )
+        self.assertIn("篝火", self.window.hint_label.text())
+        self.assertFalse(
+            self.world.view_snapshot(self.actor_id, 5, 5)["resting"]
+        )
         self.assertEqual(self.session.pending_commands, 0)
 
 

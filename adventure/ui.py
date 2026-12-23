@@ -57,7 +57,7 @@ from .client_session import ClientSession
 from .inventory import (
     BACKPACK_SIZE,
     FLOWER_ITEM_ID,
-    HOTBAR_SIZE,
+    HAND_SIZE,
     RASPBERRY_ITEM_ID,
     empty_inventory,
     item_name,
@@ -97,8 +97,8 @@ _STRUCTURE_MAP_MARKERS = {
 }
 WINDOW_TITLE = "冒险世界"
 HINT_TEXT = (
-    "方向键 / WASD 移动   ·   E 采集   ·   Enter 聊天   ·   Tab / I 背包   ·   "
-    "1-9 选择物品栏   ·   M 地图   ·   C 区块边界   ·   F1 帮助"
+    "方向键 / WASD 移动 · E 采集 · F / Ctrl+F 使用 · 1-3 / Ctrl+1-3 选槽 · "
+    "R 休息 · H 身体 · Tab / I 背包 · Enter 聊天 · M 地图 · C 区块边界 · F1 帮助"
 )
 INVENTORY_SLOT_SIZE = 42
 INVENTORY_SLOT_GAP = 5
@@ -396,24 +396,38 @@ class LogoWidget(QWidget):
         painter.end()
 
 
-class InventoryWidget(QWidget):
-    """Painted hotbar/backpack slots.
+_INVENTORY_CONTAINER_LABELS = {
+    "right_hand": "右手",
+    "left_hand": "左手",
+    "backpack": "背包",
+}
+_HAND_SIDES_BY_CONTAINER = {"right_hand": "right", "left_hand": "left"}
+_HAND_CONTAINERS = {"right": "right_hand", "left": "left_hand"}
+_HAND_LABELS = {"right": "右手", "left": "左手"}
 
-    The widget never edits the inventory itself. It shows the authoritative
-    client-side copy and emits :attr:`slotClicked` when a slot is pressed; the
-    window turns two clicks into an ``inventory_move`` command. It takes no
-    keyboard focus, so clicking a slot never steals WASD/arrow movement.
+
+class InventoryWidget(QWidget):
+    """Painted hand/backpack slots.
+
+    ``right_hand`` / ``left_hand`` are the two server hand containers (three
+    slots each) and ``backpack`` keeps the original 9x3 grid.  The widget never
+    edits the inventory itself. It shows the authoritative client-side copy and
+    emits :attr:`slotClicked` when a slot is pressed; the window turns two
+    clicks into an ``inventory_move`` command. It takes no keyboard focus, so
+    clicking a slot never steals WASD/arrow movement.
     """
 
     slotClicked = Signal(str, int)
 
     def __init__(self, container: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        if container not in ("hotbar", "backpack"):
+        if container not in _INVENTORY_CONTAINER_LABELS:
             raise ValueError(f"unknown inventory container {container!r}")
         self.container = container
-        self._slot_count = HOTBAR_SIZE if container == "hotbar" else BACKPACK_SIZE
-        self._rows = 1 if container == "hotbar" else 3
+        self._is_hand = container in _HAND_SIDES_BY_CONTAINER
+        self._slot_count = HAND_SIZE if self._is_hand else BACKPACK_SIZE
+        self._rows = 1 if self._is_hand else 3
+        self._columns = HAND_SIZE if self._is_hand else INVENTORY_COLUMNS
         self._inventory: dict = empty_inventory()
         self.selected_index: int | None = None
         self.source_index: int | None = None
@@ -422,8 +436,8 @@ class InventoryWidget(QWidget):
         self.setMouseTracking(True)
         width = (
             INVENTORY_SLOT_MARGIN * 2
-            + INVENTORY_COLUMNS * INVENTORY_SLOT_SIZE
-            + (INVENTORY_COLUMNS - 1) * INVENTORY_SLOT_GAP
+            + self._columns * INVENTORY_SLOT_SIZE
+            + (self._columns - 1) * INVENTORY_SLOT_GAP
         )
         height = (
             INVENTORY_SLOT_MARGIN * 2
@@ -438,6 +452,7 @@ class InventoryWidget(QWidget):
         self._count_font.setPixelSize(9)
         self._number_font = QFont("Segoe UI", 7)
         self._number_font.setPixelSize(8)
+        self._update_accessibility()
 
     # -------------------------------------------------------------- state
 
@@ -446,15 +461,21 @@ class InventoryWidget(QWidget):
         normalized = normalize_inventory(self._inventory)
         return normalized if normalized is not None else empty_inventory()
 
+    @property
+    def hand_side(self) -> str | None:
+        return _HAND_SIDES_BY_CONTAINER.get(self.container)
+
     def set_inventory(self, inventory) -> None:
         normalized = normalize_inventory(inventory)
         self._inventory = normalized if normalized is not None else empty_inventory()
+        self._update_accessibility()
         self.update()
 
     def set_selected_index(self, index: int | None) -> None:
         if index is not None and not 0 <= index < self._slot_count:
             index = None
         self.selected_index = index
+        self._update_accessibility()
         self.update()
 
     def set_source_index(self, index: int | None) -> None:
@@ -464,7 +485,7 @@ class InventoryWidget(QWidget):
         self.update()
 
     def slot_rect(self, index: int) -> QRect:
-        row, col = divmod(int(index), INVENTORY_COLUMNS)
+        row, col = divmod(int(index), self._columns)
         x = INVENTORY_SLOT_MARGIN + col * (INVENTORY_SLOT_SIZE + INVENTORY_SLOT_GAP)
         y = INVENTORY_SLOT_MARGIN + row * (INVENTORY_SLOT_SIZE + INVENTORY_SLOT_GAP)
         return QRect(x, y, INVENTORY_SLOT_SIZE, INVENTORY_SLOT_SIZE)
@@ -482,14 +503,48 @@ class InventoryWidget(QWidget):
         stack = slots[index]
         return stack if isinstance(stack, dict) else None
 
+    def slot_key_hint(self, index: int) -> str:
+        """Return the keyboard shortcut that selects one slot, if any."""
+        side = self.hand_side
+        if side == "right":
+            return str(index + 1)
+        if side == "left":
+            return f"Ctrl+{index + 1}"
+        return ""
+
     def slot_tooltip(self, index: int) -> str:
-        label = "物品栏" if self.container == "hotbar" else "背包"
+        label = _INVENTORY_CONTAINER_LABELS[self.container]
+        key = self.slot_key_hint(index)
+        key_note = f"，按 {key} 选择" if key else ""
         stack = self._stack(index)
         if stack is None:
-            return f"{label}第 {index + 1} 格：空"
+            return f"{label}第 {index + 1} 格{key_note}：空"
         return (
             f"{item_name(stack.get('item'))} ×{stack.get('count', 0)}"
-            f"（{label}第 {index + 1} 格）"
+            f"（{label}第 {index + 1} 格{key_note}）"
+        )
+
+    def _update_accessibility(self) -> None:
+        label = _INVENTORY_CONTAINER_LABELS[self.container]
+        if self.container == "right_hand":
+            name = "右手物品栏（数字键 1、2、3 选择当前格）"
+        elif self.container == "left_hand":
+            name = "左手物品栏（Ctrl+1、Ctrl+2、Ctrl+3 选择当前格）"
+        else:
+            name = "背包（27 格，Tab 或 I 开关）"
+        if self.selected_index is not None:
+            stack = self._stack(self.selected_index)
+            content = (
+                "空"
+                if stack is None
+                else f"{item_name(stack.get('item'))} ×{stack.get('count', 0)}"
+            )
+            name += f"，当前第 {self.selected_index + 1} 格：{content}"
+        self.setAccessibleName(name)
+        self.setAccessibleDescription(
+            self.slot_tooltip(self.selected_index)
+            if self.selected_index is not None
+            else f"{label}共 {self._slot_count} 格"
         )
 
     # -------------------------------------------------------------- input
@@ -522,26 +577,45 @@ class InventoryWidget(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.container == "left_hand":
+            # Blue accents distinguish the off-hand from the green main hand.
+            base_background, base_border = QColor("#111824"), QColor("#2f4056")
+            hover_background, hover_border = QColor("#142030"), QColor("#3c5068")
+            selected_background, selected_border = QColor("#182438"), QColor("#6ea8e8")
+            number_color = QColor("#7189a8")
+            number = lambda index: f"C{index + 1}"
+        elif self.container == "right_hand":
+            base_background, base_border = QColor("#111c15"), QColor("#2f4b39")
+            hover_background, hover_border = QColor("#16241b"), QColor("#3c5444")
+            selected_background, selected_border = QColor("#182a20"), QColor("#63c491")
+            number_color = QColor("#6b957b")
+            number = lambda index: str(index + 1)
+        else:
+            base_background, base_border = QColor("#111c15"), QColor("#2a3b30")
+            hover_background, hover_border = QColor("#16241b"), QColor("#3c5444")
+            selected_background, selected_border = QColor("#182a20"), QColor("#63c491")
+            number_color = QColor("#5a6f60")
+            number = lambda index: str(index + 1)
         for index in range(self._slot_count):
             rect = self.slot_rect(index)
             stack = self._stack(index)
             if index == self.source_index:
                 background, border, width = QColor("#243328"), QColor("#f1c96a"), 2.0
             elif index == self.selected_index:
-                background, border, width = QColor("#182a20"), QColor("#63c491"), 2.0
+                background, border, width = selected_background, selected_border, 2.0
             elif index == self._hover_index:
-                background, border, width = QColor("#16241b"), QColor("#3c5444"), 1.0
+                background, border, width = hover_background, hover_border, 1.0
             else:
-                background, border, width = QColor("#111c15"), QColor("#2a3b30"), 1.0
+                background, border, width = base_background, base_border, 1.0
             painter.setPen(QPen(border, width))
             painter.setBrush(background)
             painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
             painter.setFont(self._number_font)
-            painter.setPen(QColor("#5a6f60"))
+            painter.setPen(number_color)
             painter.drawText(
                 rect.adjusted(5, 2, -4, -4),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                str(index + 1),
+                number(index),
             )
             if stack is None:
                 continue
@@ -618,6 +692,185 @@ class InventoryWidget(QWidget):
             painter.setPen(QPen(QColor("#9fb0a3"), 1.0))
             painter.setBrush(QColor("#2b3b31"))
             painter.drawEllipse(QPointF(center_x, top + 18), 6, 6)
+
+
+_BODY_NEED_FIELDS = (
+    ("hydration", "水分"),
+    ("nutrition", "饱食"),
+    ("bodyTemperatureC", "体温 °C"),
+    ("energy", "精力"),
+    ("morale", "精神"),
+)
+_BODY_PHASE_LABELS = {
+    "incubating": "潜伏期",
+    "symptomatic": "症状期",
+    "recovering": "恢复期",
+}
+
+
+def _body_field(body: object, name: str, default=None):
+    """Read one body field from a namespace or a plain mapping."""
+    if body is None:
+        return default
+    if isinstance(body, dict):
+        return body.get(name, default)
+    return getattr(body, name, default)
+
+
+def _finite_body_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+class BodyStatusPanel(QFrame):
+    """Compact top-left body overlay.
+
+    While collapsed it paints exactly one line: the current readable symptoms,
+    or the neutral ``状态尚可`` when there are none.  Expanding (H) adds the
+    five public needs and active conditions.  The hidden health aggregate is
+    never part of the public payload and is never drawn here.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("bodyPanel")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.expanded = False
+        self._resting = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(9, 5, 9, 6)
+        layout.setSpacing(2)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        self.title_label = QLabel("身体状态", self)
+        self.title_label.setObjectName("bodyTitle")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.title_label)
+        header.addStretch(1)
+        self.collapse_hint_label = QLabel("H 收起", self)
+        self.collapse_hint_label.setObjectName("bodyHint")
+        self.collapse_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.collapse_hint_label)
+        layout.addLayout(header)
+
+        strip = QHBoxLayout()
+        strip.setContentsMargins(0, 0, 0, 0)
+        strip.setSpacing(6)
+        self.symptom_label = QLabel("状态尚可", self)
+        self.symptom_label.setObjectName("bodySymptoms")
+        self.symptom_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.symptom_label.setWordWrap(False)
+        strip.addWidget(self.symptom_label)
+        strip.addStretch(1)
+        self.rest_label = QLabel("休息中", self)
+        self.rest_label.setObjectName("bodyRest")
+        self.rest_label.setTextFormat(Qt.TextFormat.PlainText)
+        strip.addWidget(self.rest_label)
+        layout.addLayout(strip)
+
+        self.details_widget = QWidget(self)
+        details_layout = QGridLayout(self.details_widget)
+        details_layout.setContentsMargins(0, 2, 0, 0)
+        details_layout.setHorizontalSpacing(5)
+        details_layout.setVerticalSpacing(1)
+        self._need_value_labels: dict[str, QLabel] = {}
+        self._need_name_labels: dict[str, QLabel] = {}
+        for position, (key, label) in enumerate(_BODY_NEED_FIELDS):
+            row, column = divmod(position, 2)
+            name_label = QLabel(label, self.details_widget)
+            name_label.setObjectName("bodyNeedName")
+            name_label.setTextFormat(Qt.TextFormat.PlainText)
+            value_label = QLabel("—", self.details_widget)
+            value_label.setObjectName("bodyNeedValue")
+            value_label.setTextFormat(Qt.TextFormat.PlainText)
+            value_label.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            value_label.setMinimumWidth(34)
+            details_layout.addWidget(name_label, row, column * 2)
+            details_layout.addWidget(value_label, row, column * 2 + 1)
+            self._need_name_labels[key] = name_label
+            self._need_value_labels[key] = value_label
+        self.condition_label = QLabel("疾病：无", self.details_widget)
+        self.condition_label.setObjectName("bodyCondition")
+        self.condition_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.condition_label.setWordWrap(True)
+        details_layout.addWidget(self.condition_label, 3, 0, 1, 4)
+        layout.addWidget(self.details_widget)
+
+        self.set_expanded(False)
+        self.set_body(None, False)
+
+    def set_body(self, body: object | None, resting: bool = False) -> None:
+        raw_needs = _body_field(body, "needs", None)
+        if not isinstance(raw_needs, dict):
+            raw_needs = {}
+        for key, label in _BODY_NEED_FIELDS:
+            number = _finite_body_number(raw_needs.get(key))
+            text = "—" if number is None else f"{number:.1f}"
+            value_label = self._need_value_labels[key]
+            value_label.setText(text)
+            value_label.setAccessibleName(f"{label} {text}")
+        raw_symptoms = _body_field(body, "symptoms", ())
+        symptoms: list[str] = []
+        if isinstance(raw_symptoms, (list, tuple)):
+            for symptom in raw_symptoms:
+                if (
+                    isinstance(symptom, str)
+                    and symptom.strip() != ""
+                    and symptom.strip() not in symptoms
+                ):
+                    symptoms.append(symptom.strip())
+        if symptoms:
+            symptom_text = "症状：" + "、".join(symptoms)
+            symptom_accessible = "身体症状：" + "、".join(symptoms)
+        else:
+            symptom_text = "状态尚可"
+            symptom_accessible = "身体症状：无"
+        self.symptom_label.setText(symptom_text)
+        self.symptom_label.setToolTip(symptom_text)
+        self.symptom_label.setAccessibleName(symptom_accessible)
+        raw_conditions = _body_field(body, "conditions", ())
+        conditions: list[str] = []
+        if isinstance(raw_conditions, (list, tuple)):
+            for condition in raw_conditions:
+                new_key = _body_field(condition, "key", "")
+                name = _body_field(condition, "name", "")
+                phase = _body_field(condition, "phase", "")
+                if not isinstance(name, str) or name == "":
+                    name = new_key if isinstance(new_key, str) else ""
+                if not isinstance(name, str) or name == "":
+                    continue
+                text = name
+                if isinstance(phase, str) and phase:
+                    text += " · " + _BODY_PHASE_LABELS.get(phase, phase)
+                conditions.append(text)
+        condition_text = "疾病：" + "；".join(conditions) if conditions else "疾病：无"
+        self.condition_label.setText(condition_text)
+        self.condition_label.setAccessibleName(condition_text)
+        self._resting = bool(resting)
+        self.rest_label.setVisible(self._resting)
+        self.adjustSize()
+
+    def set_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
+        self.expanded = expanded
+        self.title_label.setVisible(expanded)
+        self.collapse_hint_label.setVisible(expanded)
+        self.details_widget.setVisible(expanded)
+        self.adjustSize()
+
+    def is_expanded(self) -> bool:
+        return self.expanded
 
 
 _MAP_TERRAIN_LABELS = {
@@ -1804,7 +2057,10 @@ class GameCanvas(QWidget):
     #: Local inventory controls: the window owns the inventory UI state.
     interactRequested = Signal()
     inventoryPanelToggled = Signal()
-    hotbarSelectionChanged = Signal(int)
+    handSelectionChanged = Signal(str, int)
+    useItemRequested = Signal(str)
+    restToggleRequested = Signal()
+    bodyPanelToggled = Signal()
     mapRequested = Signal()
     chatRequested = Signal()
 
@@ -2101,6 +2357,21 @@ class GameCanvas(QWidget):
                 if not event.isAutoRepeat():
                     self.inventoryPanelToggled.emit()
                 return
+            if key == Qt.Key.Key_F:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.useItemRequested.emit("right")
+                return
+            if key == Qt.Key.Key_R:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.restToggleRequested.emit()
+                return
+            if key == Qt.Key.Key_H:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.bodyPanelToggled.emit()
+                return
             if key == Qt.Key.Key_M:
                 event.accept()
                 if not event.isAutoRepeat():
@@ -2112,10 +2383,27 @@ class GameCanvas(QWidget):
                     self.chatRequested.emit()
                 return
             key_value = int(key)
-            if int(Qt.Key.Key_1) <= key_value <= int(Qt.Key.Key_9):
+            if int(Qt.Key.Key_1) <= key_value < int(Qt.Key.Key_1) + HAND_SIZE:
                 event.accept()
                 if not event.isAutoRepeat():
-                    self.hotbarSelectionChanged.emit(key_value - int(Qt.Key.Key_1))
+                    self.handSelectionChanged.emit(
+                        "right", key_value - int(Qt.Key.Key_1)
+                    )
+                return
+        if modifiers == Qt.KeyboardModifier.ControlModifier:
+            # Ctrl is an exact match: extra Shift/Alt means a different chord.
+            if key == Qt.Key.Key_F:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.useItemRequested.emit("left")
+                return
+            key_value = int(key)
+            if int(Qt.Key.Key_1) <= key_value < int(Qt.Key.Key_1) + HAND_SIZE:
+                event.accept()
+                if not event.isAutoRepeat():
+                    self.handSelectionChanged.emit(
+                        "left", key_value - int(Qt.Key.Key_1)
+                    )
                 return
         if key == Qt.Key.Key_C and modifiers == Qt.KeyboardModifier.NoModifier:
             if not event.isAutoRepeat():
@@ -2792,6 +3080,118 @@ class GameCanvas(QWidget):
                 self._draw_rabbit(painter, center_x, center_y, creature, now, motion)
             else:
                 self._draw_fox(painter, center_x, center_y, creature, now, motion)
+
+    def _draw_campfires(
+        self,
+        painter: QPainter,
+        camera_x: float,
+        camera_y: float,
+        offset_x: int,
+        offset_y: int,
+        cols: int,
+        rows: int,
+    ) -> None:
+        """Draw the lit campfires from the latest view (state-only markers)."""
+        campfires = getattr(self.world, "campfires", ()) or ()
+        try:
+            fires = tuple(campfires)
+        except TypeError:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for campfire in fires:
+            try:
+                world_x = int(getattr(campfire, "x"))
+                world_y = int(getattr(campfire, "y"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if not (
+                camera_x - 1 <= world_x <= camera_x + cols + 1
+                and camera_y - 1 <= world_y <= camera_y + rows + 1
+            ):
+                continue
+            screen_x = offset_x + (world_x - camera_x) * CELL_SIZE
+            screen_y = offset_y + (world_y - camera_y) * CELL_SIZE
+            self._paint_campfire(
+                painter, QRectF(screen_x, screen_y, CELL_SIZE, CELL_SIZE)
+            )
+        painter.restore()
+
+    def _paint_campfire(self, painter: QPainter, cell: QRectF) -> None:
+        """Paint one readable code-drawn campfire inside a world cell."""
+        center = cell.center()
+        center_y = center.y() + CELL_SIZE * 0.06
+        painter.save()
+        # Warm glow so the site is readable on every terrain palette.
+        glow = QRadialGradient(QPointF(center.x(), center_y), CELL_SIZE * 0.62)
+        glow.setColorAt(0.0, QColor(255, 176, 74, 96))
+        glow.setColorAt(0.55, QColor(255, 120, 36, 30))
+        glow.setColorAt(1.0, QColor(255, 90, 20, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(glow))
+        painter.drawEllipse(
+            QPointF(center.x(), center_y), CELL_SIZE * 0.62, CELL_SIZE * 0.62
+        )
+        # Scorched ground and a ring of small stones.
+        painter.setBrush(QColor(30, 23, 17, 205))
+        painter.drawEllipse(
+            QPointF(center.x(), center_y), CELL_SIZE * 0.33, CELL_SIZE * 0.19
+        )
+        painter.setPen(QPen(QColor("#262820"), 1.0))
+        painter.setBrush(QColor("#92978c"))
+        for offset_x, offset_y, radius in (
+            (-8.0, 4.5, 2.8),
+            (-2.5, 6.5, 2.5),
+            (4.0, 6.2, 2.7),
+            (8.5, 3.5, 2.4),
+            (7.0, -1.5, 2.2),
+            (-7.5, -1.8, 2.3),
+        ):
+            painter.drawEllipse(
+                QPointF(center.x() + offset_x, center_y + offset_y),
+                radius,
+                radius * 0.8,
+            )
+        # Two crossed logs.
+        painter.setPen(
+            QPen(
+                QColor("#6b4427"),
+                3.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(
+            QPointF(center.x() - 6.5, center_y + 4.5),
+            QPointF(center.x() + 6.5, center_y - 1.0),
+        )
+        painter.drawLine(
+            QPointF(center.x() - 6.0, center_y - 0.5),
+            QPointF(center.x() + 6.5, center_y + 4.8),
+        )
+        # Three stacked flame tongues.
+        for width, height, lift, color in (
+            (11.5, 20.0, 8.0, QColor("#e65f20")),
+            (8.0, 14.8, 9.5, QColor("#ffad32")),
+            (4.2, 8.6, 10.5, QColor("#fff1b0")),
+        ):
+            top = center_y + lift - height
+            flame = QPainterPath()
+            flame.moveTo(center.x(), top)
+            flame.cubicTo(
+                QPointF(center.x() + width * 0.85, top + height * 0.45),
+                QPointF(center.x() + width * 0.68, center_y + lift - 1.0),
+                QPointF(center.x(), center_y + lift),
+            )
+            flame.cubicTo(
+                QPointF(center.x() - width * 0.68, center_y + lift - 1.0),
+                QPointF(center.x() - width * 0.80, top + height * 0.45),
+                QPointF(center.x(), top),
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawPath(flame)
+        painter.restore()
 
     def _draw_birds(
         self,
@@ -3744,6 +4144,11 @@ class GameCanvas(QWidget):
         self._draw_ground_creatures(
             painter, now, camera_x, camera_y, offset_x, offset_y, cols, rows
         )
+        # Campfires sit above the terrain/scenery/ground creatures and below
+        # every actor (the player and other actors are drawn next).
+        self._draw_campfires(
+            painter, camera_x, camera_y, offset_x, offset_y, cols, rows
+        )
 
         self_walk_phase = self_motion.walk_phase(now)
         others = [
@@ -4027,8 +4432,10 @@ class MainWindow(QMainWindow):
         self._solar_clock = _SolarUiClock()
         self._speech_signature_value = self._speech_signature()
         self._inventory_source: tuple[str, int] | None = None
-        self.selected_hotbar_index = 0
+        #: Locally selected slot for each hand ("right"/"left"), 0-based.
+        self.selected_hand_slots: dict[str, int] = {"right": 0, "left": 0}
         self._backpack_open = False
+        self._body_panel_open = False
         self.map_window: MapWindow | None = None
         self._chat_active = False
         self._chat_signature_value: object | None = None
@@ -4048,6 +4455,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.canvas, 1)
         self._build_inventory_widgets(central, root)
         self._build_chat_widgets()
+        self.body_panel = BodyStatusPanel(self.canvas)
         self.ecology_debug_panel = EcologyDebugPanel(
             self.canvas,
             fetch=getattr(self.world, "fetch_ecology_debug", None),
@@ -4055,10 +4463,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_bottombar(central))
         self.canvas.worldChanged.connect(self._refresh_hud)
         self.canvas.worldError.connect(self._on_world_error)
-        self.canvas.chunkBordersChanged.connect(self._sync_chunk_button)
         self.canvas.movementBlocked.connect(self._on_movement_blocked)
         self.canvas.mapRequested.connect(self._toggle_map)
         self.canvas.chatRequested.connect(self._focus_chat_input)
+        self.canvas.bodyPanelToggled.connect(self._toggle_body_panel)
         if session is not None:
             session.on_blocked = self._on_movement_blocked
             session.on_command_result = self._on_session_command_result
@@ -4177,10 +4585,22 @@ class MainWindow(QMainWindow):
             border: none;
             border-top: 1px solid #17231c;
         }
-        QFrame#hotbarBar {
+        QFrame#handBar {
             background-color: #0a110d;
             border: none;
             border-top: 1px solid #17231c;
+        }
+        QLabel#handLabelRight {
+            color: #8fcdad;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+            font-weight: 600;
+        }
+        QLabel#handLabelLeft {
+            color: #95b8e6;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+            font-weight: 600;
         }
         QFrame#backpackPanel {
             background-color: #0c1510;
@@ -4268,6 +4688,52 @@ class MainWindow(QMainWindow):
             font-family: 'Segoe UI', 'Microsoft YaHei UI';
             font-size: 8pt;
         }
+        QFrame#bodyPanel {
+            background-color: rgba(9, 17, 12, 218);
+            border: 1px solid #2c4435;
+            border-radius: 9px;
+        }
+        QLabel#bodyTitle {
+            color: #d8e5da;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+            font-weight: 600;
+        }
+        QLabel#bodyHint {
+            color: #819586;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 7.5pt;
+        }
+        QLabel#bodySymptoms {
+            color: #f0d797;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 9pt;
+            font-weight: 600;
+        }
+        QLabel#bodyRest {
+            color: #a9d7ff;
+            background-color: #1a2c3a;
+            border-radius: 7px;
+            padding: 1px 6px;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 7.5pt;
+        }
+        QLabel#bodyNeedName {
+            color: #8fa697;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8pt;
+        }
+        QLabel#bodyNeedValue {
+            color: #e5f0e7;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8.5pt;
+            font-weight: 600;
+        }
+        QLabel#bodyCondition {
+            color: #ffcf99;
+            font-family: 'Segoe UI', 'Microsoft YaHei UI';
+            font-size: 8pt;
+        }
         """
 
     def _build_topbar(self, parent: QWidget) -> QFrame:
@@ -4312,26 +4778,6 @@ class MainWindow(QMainWindow):
         self.solar_label.setVisible(False)
         layout.addWidget(self.solar_label)
 
-        self.map_button = QPushButton("地图 M", topbar)
-        self.map_button.setObjectName("button")
-        self.map_button.setAccessibleName("打开或关闭本地地图")
-        self.map_button.setToolTip("打开/关闭本地地图（M）；地图窗口内按 M 或 Esc 关闭")
-        self.map_button.setAutoDefault(False)
-        self.map_button.setDefault(False)
-        self.map_button.clicked.connect(self._toggle_map)
-        layout.addWidget(self.map_button)
-
-        self.chunk_button = QPushButton("区块边界", topbar)
-        self.chunk_button.setObjectName("button")
-        self.chunk_button.setCheckable(True)
-        self.chunk_button.setAccessibleName("显示区块边界")
-        self.chunk_button.setToolTip("显示/隐藏区块边界（C）")
-        self.chunk_button.setAutoDefault(False)
-        self.chunk_button.setDefault(False)
-        self.chunk_button.toggled.connect(self.canvas.set_show_chunk_borders)
-        self.chunk_button.clicked.connect(self.canvas.setFocus)
-        layout.addWidget(self.chunk_button)
-
         help_button = QPushButton("?")
         help_button.setObjectName("iconButton")
         help_button.setAccessibleName("操作说明")
@@ -4353,18 +4799,23 @@ class MainWindow(QMainWindow):
         return topbar
 
     def _build_inventory_widgets(self, parent: QWidget, root: QVBoxLayout) -> None:
-        """Create the persistent hotbar row and the floating backpack panel."""
+        """Create the two always-visible hand groups and the floating backpack."""
         bar = QFrame(parent)
-        bar.setObjectName("hotbarBar")
+        bar.setObjectName("handBar")
         bar.setFrameShape(QFrame.Shape.NoFrame)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(0, 5, 0, 5)
-        layout.setSpacing(0)
-        self.hotbar = InventoryWidget("hotbar", bar)
+        layout.setContentsMargins(0, 4, 0, 5)
+        layout.setSpacing(18)
         layout.addStretch(1)
-        layout.addWidget(self.hotbar)
+        layout.addWidget(self._build_hand_group(bar, "right"))
+        layout.addWidget(self._build_hand_group(bar, "left"))
         layout.addStretch(1)
         root.addWidget(bar)
+        self.hand_bar = bar
+        self.hand_widgets: dict[str, InventoryWidget] = {
+            "right": self.right_hand,
+            "left": self.left_hand,
+        }
 
         # The backpack floats over the lower part of the map, so opening it
         # neither resizes the canvas nor triggers extra view requests.
@@ -4375,7 +4826,7 @@ class MainWindow(QMainWindow):
         panel_layout.setContentsMargins(10, 8, 10, 10)
         panel_layout.setSpacing(4)
         title = QLabel(
-            "背包  ·  Tab / I 开关  ·  先点物品格，再点目标格：移动 / 合并 / 交换",
+            "背包  ·  Tab / I 开关  ·  先点来源格，再点目标格：移动 / 合并 / 交换（可与手槽互移）",
             self.backpack_panel,
         )
         title.setObjectName("inventoryTitle")
@@ -4392,11 +4843,42 @@ class MainWindow(QMainWindow):
         self.backpack_panel.hide()
         self.backpack_panel.adjustSize()
 
-        self.hotbar.slotClicked.connect(self._on_inventory_slot_clicked)
+        self.right_hand.slotClicked.connect(self._on_inventory_slot_clicked)
+        self.left_hand.slotClicked.connect(self._on_inventory_slot_clicked)
         self.backpack.slotClicked.connect(self._on_inventory_slot_clicked)
         self.canvas.interactRequested.connect(self._interact)
         self.canvas.inventoryPanelToggled.connect(self._toggle_backpack)
-        self.canvas.hotbarSelectionChanged.connect(self._select_hotbar_slot)
+        self.canvas.handSelectionChanged.connect(self._select_hand_slot)
+        self.canvas.useItemRequested.connect(self._use_hand)
+        self.canvas.restToggleRequested.connect(self._toggle_rest)
+
+    def _build_hand_group(self, parent: QWidget, hand: str) -> QWidget:
+        """Create one labelled 3-slot hand group and store its widgets."""
+        group = QWidget(parent)
+        group.setObjectName(f"{hand}HandGroup")
+        group_layout = QVBoxLayout(group)
+        group_layout.setContentsMargins(0, 0, 0, 0)
+        group_layout.setSpacing(2)
+        if hand == "right":
+            title = "右手 · 1–3"
+            accessible = "右手槽位：数字键 1、2、3 选择"
+            object_name = "handLabelRight"
+        else:
+            title = "左手 · Ctrl+1–3"
+            accessible = "左手槽位：Ctrl+1、Ctrl+2、Ctrl+3 选择"
+            object_name = "handLabelLeft"
+        label = QLabel(title, group)
+        label.setObjectName(object_name)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setAccessibleName(accessible)
+        group_layout.addWidget(label)
+        widget = InventoryWidget(_HAND_CONTAINERS[hand], group)
+        group_layout.addWidget(widget)
+        setattr(self, f"{hand}_hand", widget)
+        setattr(self, f"{hand}_hand_label", label)
+        setattr(self, f"{hand}_hand_group", group)
+        return group
 
     def _position_backpack_panel(self) -> None:
         panel = self.backpack_panel
@@ -4737,7 +5219,7 @@ class MainWindow(QMainWindow):
         # Window-level shortcuts keep the inventory keys working even while a
         # focusable button owns the focus. Tab in particular is otherwise eaten
         # by Qt's focus traversal before the canvas sees the key. Auto-repeat is
-        # disabled so holding E/1-9/Tab/I does not spam commands or toggles.
+        # disabled so holding E/F/R/H/1-3/Tab/I does not spam commands or toggles.
         self._inventory_actions: list[QAction] = []
 
         def add_inventory_action(shortcut: str, callback) -> None:
@@ -4751,11 +5233,23 @@ class MainWindow(QMainWindow):
         add_inventory_action("Tab", self._toggle_backpack)
         add_inventory_action("I", self._toggle_backpack)
         add_inventory_action("E", self._interact)
-        for index in range(HOTBAR_SIZE):
+        for index in range(HAND_SIZE):
             add_inventory_action(
                 str(index + 1),
-                lambda _checked=False, value=index: self._select_hotbar_slot(value),
+                lambda _checked=False, value=index: self._select_hand_slot(
+                    "right", value
+                ),
             )
+            add_inventory_action(
+                f"Ctrl+{index + 1}",
+                lambda _checked=False, value=index: self._select_hand_slot(
+                    "left", value
+                ),
+            )
+        add_inventory_action("F", lambda _checked=False: self._use_hand("right"))
+        add_inventory_action("Ctrl+F", lambda _checked=False: self._use_hand("left"))
+        add_inventory_action("R", lambda _checked=False: self._toggle_rest())
+        add_inventory_action("H", lambda _checked=False: self._toggle_body_panel())
 
     # -------------------------------------------------------------- state
 
@@ -4773,16 +5267,20 @@ class MainWindow(QMainWindow):
         return normalized if normalized is not None else empty_inventory()
 
     def _refresh_inventory_views(self) -> None:
-        if not hasattr(self, "hotbar"):
+        if not hasattr(self, "right_hand"):
             return
         inventory = self._world_inventory()
-        self.hotbar.set_inventory(inventory)
-        self.backpack.set_inventory(inventory)
-        self.hotbar.set_selected_index(self.selected_hotbar_index)
         source = self._inventory_source
-        self.hotbar.set_source_index(
-            source[1] if source is not None and source[0] == "hotbar" else None
-        )
+        for hand, widget in self.hand_widgets.items():
+            container = _HAND_CONTAINERS[hand]
+            widget.set_inventory(inventory)
+            widget.set_selected_index(self.selected_hand_slots.get(hand, 0))
+            widget.set_source_index(
+                source[1]
+                if source is not None and source[0] == container
+                else None
+            )
+        self.backpack.set_inventory(inventory)
         self.backpack.set_source_index(
             source[1] if source is not None and source[0] == "backpack" else None
         )
@@ -4794,7 +5292,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _container_label(container: str) -> str:
-        return "物品栏" if container == "hotbar" else "背包"
+        return _INVENTORY_CONTAINER_LABELS.get(container, container)
 
     def _show_command_result(self, action: str, payload: dict | None) -> None:
         result = payload.get("result") if isinstance(payload, dict) else None
@@ -4813,10 +5311,54 @@ class MainWindow(QMainWindow):
                         remaining = max(0, int(round(regrows_at - time.time())))
                         hint += f"，约 {remaining} 秒后再生"
                 self._show_hint(hint, color="#a9e6bf")
-            elif result.get("reason") == "inventory_full":
-                self._show_hint("物品栏已满，无法采集")
             else:
-                self._show_hint("附近没有可采集的目标")
+                drink = result.get("drink")
+                if isinstance(drink, dict):
+                    hydration = drink.get("hydration")
+                    if (
+                        isinstance(hydration, (int, float))
+                        and not isinstance(hydration, bool)
+                    ):
+                        self._show_hint(
+                            f"喝下清水，水分 +{hydration:g}", color="#a9e6bf"
+                        )
+                    else:
+                        self._show_hint("喝下清水", color="#a9e6bf")
+                elif result.get("reason") == "inventory_full":
+                    self._show_hint("物品栏已满，无法采集")
+                else:
+                    self._show_hint("附近没有可采集的目标")
+            return
+        if action == "use_item":
+            if result.get("used"):
+                if isinstance(result.get("campfire"), dict):
+                    self._show_hint("已点燃篝火，靠近后按 R 休息", color="#ffd68a")
+                else:
+                    item = result.get("item")
+                    label = (
+                        item_name(item)
+                        if isinstance(item, str) and item
+                        else "物品"
+                    )
+                    self._show_hint(f"使用了 {label}", color="#a9e6bf")
+            else:
+                reason = result.get("reason")
+                messages = {
+                    "empty_slot": "这个手槽是空的",
+                    "not_enough_twigs": "枯枝不足，无法点燃篝火（需要 3 根）",
+                    "no_campfire_site": "附近没有可点燃篝火的位置",
+                    "not_usable": "这个物品不能使用",
+                }
+                self._show_hint(messages.get(reason, "无法使用该物品"))
+            return
+        if action == "rest":
+            resting = result.get("resting")
+            if resting is True:
+                self._show_hint("开始在篝火旁休息", color="#a9e6bf")
+            elif result.get("reason") == "campfire_required":
+                self._show_hint("无法休息：需要靠近篝火（2 格内）")
+            elif resting is False:
+                self._show_hint("已停止休息", color="#a9e6bf")
             return
         if action == "inventory_move":
             if result.get("moved"):
@@ -4853,12 +5395,87 @@ class MainWindow(QMainWindow):
             self.canvas.setFocus()
             return
         self._show_command_result("interact", response)
+        self._refresh_after_command()
+        self.canvas.setFocus()
+
+    def _refresh_after_command(self) -> None:
         try:
             self.world.refresh_view(*self.canvas.view_size())
         except (WorldError, OSError) as error:
             self._on_world_error(str(error))
         self._refresh_hud()
         self.canvas.update()
+
+    def _game_input_blocked(self) -> bool:
+        """Whether chat or a dialog currently owns the keyboard."""
+        if getattr(self, "_chat_active", False):
+            return True
+        map_window = getattr(self, "map_window", None)
+        if map_window is not None and map_window.isVisible():
+            return True
+        modal = QApplication.activeModalWidget()
+        return modal is not None
+
+    def _use_hand(self, hand: str) -> None:
+        """Use the locally selected slot of one hand (F / Ctrl+F)."""
+        if hand not in _HAND_LABELS or self._game_input_blocked():
+            return
+        slot = self.selected_hand_slots.get(hand, 0)
+        if (
+            isinstance(slot, bool)
+            or not isinstance(slot, int)
+            or not 0 <= slot < HAND_SIZE
+        ):
+            slot = 0
+        label = _HAND_LABELS[hand]
+        command = {"action": "use_item", "hand": hand, "slot": slot}
+        if self.session is not None:
+            try:
+                self.session.queue_command(command)
+            except (RuntimeError, ValueError) as error:
+                self._show_hint(f"无法使用{label}物品：{error}")
+            else:
+                self._show_hint(
+                    f"正在使用{label}第 {slot + 1} 格…", color="#cfe3d5"
+                )
+            self.canvas.setFocus()
+            return
+        try:
+            response = self.world.command(command)
+        except (WorldError, OSError) as error:
+            self._show_hint(f"无法使用{label}物品：{error}")
+            self.canvas.setFocus()
+            return
+        self._show_command_result("use_item", response)
+        self._refresh_after_command()
+        self.canvas.setFocus()
+
+    def _toggle_rest(self) -> None:
+        """Ask the server to rest or stop resting; it decides whether allowed."""
+        if self._game_input_blocked():
+            return
+        target = not bool(getattr(self.world, "resting", False))
+        command = {"action": "rest", "resting": target}
+        if self.session is not None:
+            try:
+                self.session.queue_command(command)
+            except (RuntimeError, ValueError) as error:
+                self._show_hint(f"无法休息：{error}")
+            else:
+                self._show_hint(
+                    "正在请求开始休息…" if target else "正在请求停止休息…",
+                    color="#cfe3d5",
+                )
+            self.canvas.setFocus()
+            return
+        try:
+            response = self.world.command(command)
+        except (WorldError, OSError) as error:
+            self._show_hint(f"无法休息：{error}")
+            self.canvas.setFocus()
+            return
+        self._show_command_result("rest", response)
+        self._refresh_after_command()
         self.canvas.setFocus()
 
     def _request_inventory_move(
@@ -4898,6 +5515,12 @@ class MainWindow(QMainWindow):
         self.canvas.update()
 
     def _on_inventory_slot_clicked(self, container: str, index: int) -> None:
+        hand = _HAND_SIDES_BY_CONTAINER.get(container)
+        if hand is not None and 0 <= index < HAND_SIZE and not self._game_input_blocked():
+            # Clicking a hand slot makes it that hand's active F/Ctrl+F slot
+            # before the usual two-click move/merge/swap flow continues.
+            self.selected_hand_slots[hand] = index
+            self._refresh_inventory_views()
         inventory = self._world_inventory()
         slots = inventory.get(container) or []
         stack = slots[index] if 0 <= index < len(slots) else None
@@ -4925,18 +5548,23 @@ class MainWindow(QMainWindow):
         self._request_inventory_move(from_container, from_index, container, index)
         self.canvas.setFocus()
 
-    def _select_hotbar_slot(self, index: int) -> None:
-        if not 0 <= index < HOTBAR_SIZE:
+    def _select_hand_slot(self, hand: str, index: int) -> None:
+        if hand not in _HAND_LABELS or not 0 <= index < HAND_SIZE:
             return
-        self.selected_hotbar_index = index
+        if self._game_input_blocked():
+            return
+        self.selected_hand_slots[hand] = index
         self._refresh_inventory_views()
-        stack = self._world_inventory()["hotbar"][index]
+        stack = self._world_inventory()[_HAND_CONTAINERS[hand]][index]
         label = (
             "空"
             if stack is None
             else f"{item_name(stack.get('item'))} ×{stack.get('count', 0)}"
         )
-        self._show_hint(f"已选择物品栏第 {index + 1} 格：{label}")
+        key = str(index + 1) if hand == "right" else f"Ctrl+{index + 1}"
+        self._show_hint(
+            f"已选择{_HAND_LABELS[hand]}第 {index + 1} 格（{key}）：{label}"
+        )
         self.canvas.setFocus()
 
     def _toggle_backpack(self) -> None:
@@ -4983,6 +5611,7 @@ class MainWindow(QMainWindow):
         self._refresh_inventory_views()
         self._refresh_chat()
         self._refresh_solar()
+        self._refresh_body_panel()
 
     def _refresh_solar(self) -> None:
         """Refresh the top-bar local solar chip and canvas tint from its clock."""
@@ -5003,6 +5632,38 @@ class MainWindow(QMainWindow):
         self.solar_label.setToolTip(solar_chip_tooltip(solar))
         self.solar_label.setVisible(True)
         self.canvas.update()
+
+    def _refresh_body_panel(self) -> None:
+        panel = getattr(self, "body_panel", None)
+        if panel is None:
+            return
+        panel.set_body(
+            getattr(self.world, "body", None),
+            bool(getattr(self.world, "resting", False)),
+        )
+        panel.set_expanded(self._body_panel_open)
+        self._position_body_panel()
+
+    def _position_body_panel(self) -> None:
+        panel = getattr(self, "body_panel", None)
+        if panel is None:
+            return
+        panel.adjustSize()
+        panel.move(12, 12)
+        panel.raise_()
+
+    def _toggle_body_panel(self) -> None:
+        if self._game_input_blocked():
+            return
+        self._set_body_panel_open(not self._body_panel_open)
+        self.canvas.setFocus()
+
+    def _set_body_panel_open(self, open_: bool) -> None:
+        self._body_panel_open = bool(open_)
+        panel = getattr(self, "body_panel", None)
+        if panel is not None:
+            panel.set_expanded(self._body_panel_open)
+            self._position_body_panel()
 
     def _poll_world(self) -> None:
         try:
@@ -5080,11 +5741,6 @@ class MainWindow(QMainWindow):
             source="connection",
         )
 
-    def _sync_chunk_button(self, checked: bool) -> None:
-        self.chunk_button.blockSignals(True)
-        self.chunk_button.setChecked(checked)
-        self.chunk_button.blockSignals(False)
-
     # -------------------------------------------------------------- local map UI
 
     def _toggle_map(self) -> None:
@@ -5158,14 +5814,18 @@ class MainWindow(QMainWindow):
             "操作说明",
             "方向键或 WASD：移动一格；按住可连续移动，同时按住两个方向可斜向移动\n"
             "Enter：打开附近公开聊天对话框；输入文字后 Enter 发送（发送后保留输入框，可继续输入），Esc 关闭并返回游戏\n"
-            "  输入框有焦点时，字母、数字、E、M 等会正常输入文字，不会触发行走或物品栏等快捷键\n"
-            "E：采集身边一个目标（花簇，或合并后的树莓丛）；从当前格开始再检查相邻 8 格\n"
-            "Tab 或 I：打开/关闭 27 格背包；数字键 1-9：选择物品栏格\n"
-            "点击物品格：先点来源格再点目标格，整堆移动；同物品合并到堆叠上限，不同物品交换\n"
+            "  输入框有焦点时，字母、数字、E、F、R、H、M 等会正常输入文字，不会触发行走或物品栏等快捷键\n"
+            "E：采集身边一个目标（花簇、树莓或枯枝），附近有干净水域时可饮水；从当前格开始再检查相邻 8 格\n"
+            "Tab 或 I：打开/关闭 27 格背包\n"
+            "1 / 2 / 3：选择右手第 1-3 格；Ctrl+1 / Ctrl+2 / Ctrl+3：选择左手第 1-3 格\n"
+            "F：使用当前右手格；Ctrl+F：使用当前左手格（吃树莓/花簇，或用 3 根枯枝点燃篝火）\n"
+            "R：在篝火旁开始/停止休息；附近没有篝火时服务端会拒绝并在底部提示\n"
+            "H：展开/收起左上角身体状态（水分、饱食、体温 °C、精力、精神及感冒等状况；不显示隐藏生命）\n"
+            "点击物品格：先点来源格再点目标格，整堆移动（可在右手、左手、背包间互移）；同物品合并到堆叠上限，不同物品交换\n"
             f"M：打开/关闭本地地图（以玩家为中心显示 {MAP_VIEW_MAX_WIDTH}×{MAP_VIEW_MAX_HEIGHT} 格，"
             "地图窗口内按 M 或 Esc 关闭，并会自动刷新）\n"
             "F3：打开/关闭生态调试只读浮层（仅打开时约每秒刷新，关闭即停；不抢焦点）\n"
-            "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
+            "C：显示/隐藏区块边界与区块坐标（键盘快捷键）\n"
             "F1 或“?”：操作说明\n\n"
             "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"
             "远程账号：在世界管理界面点击“加入远程世界”，填写地址、昵称和密码登录；首次注册还需要加入码。\n"
@@ -5201,10 +5861,12 @@ class MainWindow(QMainWindow):
         self._position_backpack_panel()
         self._position_chat_panel()
         self._position_ecology_debug_panel()
+        self._position_body_panel()
         QTimer.singleShot(0, self.canvas.setFocus)
         QTimer.singleShot(0, self._position_backpack_panel)
         QTimer.singleShot(0, self._position_chat_panel)
         QTimer.singleShot(0, self._position_ecology_debug_panel)
+        QTimer.singleShot(0, self._position_body_panel)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
@@ -5213,6 +5875,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "chat_panel"):
             self._position_chat_panel()
         self._position_ecology_debug_panel()
+        self._position_body_panel()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if hasattr(self, "ecology_debug_panel"):

@@ -16,7 +16,7 @@ if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QImage, QKeyEvent, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from adventure.api import GameApiServer
 from adventure.client import (
@@ -27,6 +27,7 @@ from adventure.client import (
 )
 from adventure.client_session import ClientSession
 from adventure.ecology import ECOLOGY_VERSION
+from adventure.inventory import HAND_SIZE, empty_inventory
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.solar import (
     CELLS_PER_SOLAR_HOUR,
@@ -185,17 +186,12 @@ class WorldUiTests(unittest.TestCase):
         self.assertEqual(set(self.canvas._tile_pixmaps), expected_codes)
         self.assertTrue(all(not pixmap.isNull() for pixmap in self.canvas._tile_pixmaps.values()))
 
-    def test_chunk_boundary_button_and_c_key_toggle_overlay(self) -> None:
+    def test_c_key_toggles_overlay_without_topbar_buttons(self) -> None:
+        self.assertFalse(hasattr(self.window, "chunk_button"))
+        self.assertFalse(hasattr(self.window, "map_button"))
         self.assertFalse(self.canvas.show_chunk_borders)
-        self.window.chunk_button.click()
-        self.assertTrue(self.canvas.show_chunk_borders)
-        self.assertTrue(self.window.chunk_button.isChecked())
-        self.window.chunk_button.click()
-        self.assertFalse(self.canvas.show_chunk_borders)
-        self.assertFalse(self.window.chunk_button.isChecked())
         QTest.keyClick(self.canvas, Qt.Key.Key_C)
         self.assertTrue(self.canvas.show_chunk_borders)
-        self.assertTrue(self.window.chunk_button.isChecked())
         QTest.keyClick(self.canvas, Qt.Key.Key_C)
         self.assertFalse(self.canvas.show_chunk_borders)
 
@@ -293,6 +289,11 @@ class _FakeWorld:
         self.save_path = Path("world.json")
         self.chat = ()
         self.chat_count = 0
+        self.inventory = empty_inventory()
+        self.body = None
+        self.campfires = ()
+        self.campfire_count = 0
+        self.resting = False
         self.x = 0
         self.y = 0
         self.steps = 0
@@ -386,6 +387,18 @@ def _mean_rgb(image: QImage) -> tuple[float, float, float]:
 def _mean_luma(image: QImage) -> float:
     red, green, blue = _mean_rgb(image)
     return (red + green + blue) / 3.0
+
+
+def _warm_pixel_count(image: QImage) -> int:
+    """Count orange/yellow pixels (used to detect the code-drawn campfire)."""
+    count = 0
+    for y in range(image.height()):
+        for x in range(image.width()):
+            color = image.pixelColor(x, y)
+            red, green, blue = color.red(), color.green(), color.blue()
+            if red > 170 and red > green + 25 and red > blue + 50:
+                count += 1
+    return count
 
 
 def _rgb_bytes(image: QImage) -> bytes:
@@ -1016,6 +1029,454 @@ class InputHandlingTests(_QtTestCase):
         self.assertFalse(self.canvas._move_repeat_timer.isActive())
 
 
+def _survival_body(
+    *,
+    hydration: float = 72.0,
+    nutrition: float = 48.5,
+    temperature: float = 36.5,
+    energy: float = 83.0,
+    morale: float = 61.0,
+    conditions=(),
+    symptoms=(),
+):
+    return SimpleNamespace(
+        needs={
+            "hydration": hydration,
+            "nutrition": nutrition,
+            "bodyTemperatureC": temperature,
+            "energy": energy,
+            "morale": morale,
+        },
+        conditions=tuple(conditions),
+        symptoms=tuple(symptoms),
+    )
+
+
+class _SurvivalWorld(_FakeWorld):
+    """Fake world with public body/campfire/rest state and scripted commands."""
+
+    def __init__(
+        self,
+        actors,
+        *,
+        body=None,
+        campfires=(),
+        resting: bool = False,
+        allow_rest: bool = True,
+        inventory=None,
+        use_result=None,
+    ) -> None:
+        super().__init__(actors)
+        self.body = body
+        self.campfires = tuple(campfires)
+        self.campfire_count = len(self.campfires)
+        self.resting = resting
+        self.allow_rest = allow_rest
+        self.inventory = inventory if inventory is not None else empty_inventory()
+        self.use_result = use_result
+
+    def command(self, command: dict) -> dict:
+        action = command.get("action")
+        if action == "use_item":
+            self.commands.append(dict(command))
+            result = (
+                dict(self.use_result)
+                if isinstance(self.use_result, dict)
+                else {"used": True, "item": "flower_cluster"}
+            )
+            return {
+                "actorId": self.actor_id,
+                "action": "use_item",
+                "result": result,
+            }
+        if action == "rest":
+            self.commands.append(dict(command))
+            requested = command.get("resting") is True
+            if requested and not self.allow_rest:
+                return {
+                    "actorId": self.actor_id,
+                    "action": "rest",
+                    "result": {
+                        "resting": False,
+                        "reason": "campfire_required",
+                    },
+                }
+            self.resting = requested
+            return {
+                "actorId": self.actor_id,
+                "action": "rest",
+                "result": {"resting": requested},
+            }
+        return super().command(command)
+
+
+class SurvivalUiTests(_QtTestCase):
+    """Wave-3 client UI: hands, F/R/H, body strip and campfire drawing."""
+
+    def setUp(self) -> None:
+        self.actor = _actor("self", kind="human", name="我", x=0, y=0)
+        self.body = _survival_body(
+            conditions=(
+                SimpleNamespace(key="flu", name="感冒", phase="symptomatic"),
+            ),
+            symptoms=("发热", "咳嗽"),
+        )
+        self.world = _SurvivalWorld(
+            [self.actor], body=self.body, allow_rest=False
+        )
+        self.world.fetch_map = lambda: _map_state()
+        self.window = MainWindow(self.world)
+        self.window.show()
+        self.app.processEvents()
+        self.canvas = self.window.canvas
+        self.canvas.setFocus()
+        self.app.processEvents()
+
+    def tearDown(self) -> None:
+        if self.window.map_window is not None:
+            self.window.map_window.close()
+        self.window.close()
+        self.app.processEvents()
+
+    def _send_key(
+        self,
+        key: Qt.Key,
+        modifiers=Qt.KeyboardModifier.NoModifier,
+        *,
+        autorepeat: bool = False,
+    ) -> None:
+        QApplication.sendEvent(
+            self.canvas,
+            QKeyEvent(
+                QEvent.Type.KeyPress,
+                key,
+                modifiers,
+                "",
+                autorepeat,
+                1,
+            ),
+        )
+
+    def _commands(self, action: str) -> list[dict]:
+        return [
+            command
+            for command in self.world.commands
+            if command.get("action") == action
+        ]
+
+    def test_topbar_buttons_removed_while_m_and_c_shortcuts_work(self) -> None:
+        texts = {button.text() for button in self.window.findChildren(QPushButton)}
+        self.assertNotIn("地图 M", texts)
+        self.assertNotIn("区块边界", texts)
+        self.assertFalse(hasattr(self.window, "map_button"))
+        self.assertFalse(hasattr(self.window, "chunk_button"))
+
+        self.assertIsNone(self.window.map_window)
+        QTest.keyClick(self.canvas, Qt.Key.Key_M)
+        self.app.processEvents()
+        map_window = self.window.map_window
+        self.assertIsNotNone(map_window)
+        assert map_window is not None
+        self.assertTrue(map_window.isVisible())
+        map_window.close()
+        self.app.processEvents()
+        self.assertIsNone(self.window.map_window)
+
+        self.assertFalse(self.canvas.show_chunk_borders)
+        QTest.keyClick(self.canvas, Qt.Key.Key_C)
+        self.app.processEvents()
+        self.assertTrue(self.canvas.show_chunk_borders)
+        QTest.keyClick(self.canvas, Qt.Key.Key_C)
+        self.app.processEvents()
+        self.assertFalse(self.canvas.show_chunk_borders)
+        self.assertEqual(self.world.commands, [])
+
+    def test_number_and_ctrl_number_select_hand_slots_locally(self) -> None:
+        revision = self.world.revision
+        self.assertEqual(self.window.selected_hand_slots, {"right": 0, "left": 0})
+        self.assertEqual(self.window.right_hand.selected_index, 0)
+        self.assertEqual(self.window.left_hand.selected_index, 0)
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_2)
+        self.app.processEvents()
+        self.assertEqual(self.window.selected_hand_slots, {"right": 1, "left": 0})
+        self.assertEqual(self.window.right_hand.selected_index, 1)
+        self.assertEqual(self.window.left_hand.selected_index, 0)
+        self.assertIn("右手第 2 格", self.window.hint_label.text())
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_3, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertEqual(self.window.selected_hand_slots, {"right": 1, "left": 2})
+        self.assertEqual(self.window.left_hand.selected_index, 2)
+        self.assertEqual(self.window.right_hand.selected_index, 1)
+        self.assertIn("左手第 3 格", self.window.hint_label.text())
+        self.assertIn("Ctrl+3", self.window.hint_label.text())
+
+        # Keys beyond the three-slot hands and wrong modifier chords are inert.
+        QTest.keyClick(self.canvas, Qt.Key.Key_4)
+        QTest.keyClick(self.canvas, Qt.Key.Key_1, Qt.KeyboardModifier.ShiftModifier)
+        QTest.keyClick(self.canvas, Qt.Key.Key_2, Qt.KeyboardModifier.AltModifier)
+        self.app.processEvents()
+        self.assertEqual(self.window.selected_hand_slots, {"right": 1, "left": 2})
+        self.assertEqual(self.world.revision, revision)
+        self.assertEqual(self.world.commands, [])
+
+    def test_f_and_ctrl_f_use_the_selected_hand_slot(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_3)
+        QTest.keyClick(self.canvas, Qt.Key.Key_F)
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("use_item")[-1],
+            {"action": "use_item", "hand": "right", "slot": 2},
+        )
+        self.assertIn("使用了", self.window.hint_label.text())
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(self.canvas, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("use_item")[-1],
+            {"action": "use_item", "hand": "left", "slot": 1},
+        )
+        self.assertEqual(len(self._commands("use_item")), 2)
+
+        # Wrong modifier chords and OS auto-repeat must not use anything.
+        QTest.keyClick(self.canvas, Qt.Key.Key_F, Qt.KeyboardModifier.ShiftModifier)
+        QTest.keyClick(
+            self.canvas,
+            Qt.Key.Key_F,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        self._send_key(Qt.Key.Key_F, autorepeat=True)
+        self._send_key(
+            Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier, autorepeat=True
+        )
+        self.assertEqual(len(self._commands("use_item")), 2)
+
+    def test_r_toggles_rest_with_clear_rejection_feedback(self) -> None:
+        self.assertFalse(self.world.resting)
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("rest")[-1], {"action": "rest", "resting": True}
+        )
+        self.assertIn("无法休息", self.window.hint_label.text())
+        self.assertIn("篝火", self.window.hint_label.text())
+        self.assertFalse(self.world.resting)
+        self.assertTrue(self.window.body_panel.rest_label.isHidden())
+
+        self.world.allow_rest = True
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("rest")[-1], {"action": "rest", "resting": True}
+        )
+        self.assertTrue(self.world.resting)
+        self.assertIn("开始", self.window.hint_label.text())
+        self.assertFalse(self.window.body_panel.rest_label.isHidden())
+        self.assertEqual(self.window.body_panel.rest_label.text(), "休息中")
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertEqual(
+            self._commands("rest")[-1], {"action": "rest", "resting": False}
+        )
+        self.assertFalse(self.world.resting)
+        self.assertIn("已停止休息", self.window.hint_label.text())
+        self.assertTrue(self.window.body_panel.rest_label.isHidden())
+
+        count = len(self._commands("rest"))
+        QTest.keyClick(self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier)
+        self._send_key(Qt.Key.Key_R, autorepeat=True)
+        self.assertEqual(len(self._commands("rest")), count)
+
+    def test_h_toggles_details_and_symptom_strip_never_shows_hidden_health(
+        self,
+    ) -> None:
+        panel = self.window.body_panel
+        self.assertIs(panel.parentWidget(), self.canvas)
+        self.assertFalse(panel.is_expanded())
+        self.assertTrue(panel.details_widget.isHidden())
+        self.assertTrue(panel.title_label.isHidden())
+        self.assertEqual(panel.symptom_label.text(), "症状：发热、咳嗽")
+        self.assertTrue(panel.rest_label.isHidden())
+        self.assertEqual(
+            [
+                panel._need_name_labels[key].text()
+                for key in (
+                    "hydration",
+                    "nutrition",
+                    "bodyTemperatureC",
+                    "energy",
+                    "morale",
+                )
+            ],
+            ["水分", "饱食", "体温 °C", "精力", "精神"],
+        )
+        # Values exist but are hidden while the panel is collapsed.
+        self.assertEqual(panel._need_value_labels["hydration"].text(), "72.0")
+        self.assertFalse(panel._need_value_labels["hydration"].isVisible())
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_H)
+        self.app.processEvents()
+        self.assertTrue(panel.is_expanded())
+        self.assertTrue(panel.details_widget.isVisible())
+        self.assertTrue(panel.title_label.isVisible())
+        self.assertEqual(panel._need_value_labels["hydration"].text(), "72.0")
+        self.assertEqual(panel._need_value_labels["nutrition"].text(), "48.5")
+        self.assertEqual(panel._need_value_labels["bodyTemperatureC"].text(), "36.5")
+        self.assertEqual(panel._need_value_labels["energy"].text(), "83.0")
+        self.assertEqual(panel._need_value_labels["morale"].text(), "61.0")
+        self.assertEqual(panel.condition_label.text(), "疾病：感冒 · 症状期")
+        self.assertEqual(panel.symptom_label.text(), "症状：发热、咳嗽")
+        all_text = " ".join(label.text() for label in panel.findChildren(QLabel))
+        self.assertNotIn("健康", all_text)
+        self.assertNotIn("health", all_text.lower())
+        self.assertNotIn("生命", all_text)
+
+        # Esc keeps its existing meaning (chat/map) and does not close the body
+        # panel; H auto-repeat must not toggle it either.
+        QTest.keyClick(self.canvas, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertTrue(panel.is_expanded())
+        self._send_key(Qt.Key.Key_H, autorepeat=True)
+        self.assertTrue(panel.is_expanded())
+        QTest.keyClick(self.canvas, Qt.Key.Key_H)
+        self.app.processEvents()
+        self.assertFalse(panel.is_expanded())
+        self.assertTrue(panel.details_widget.isHidden())
+
+    def test_closed_panel_neutral_strip_and_missing_body_are_safe(self) -> None:
+        self.world.body = _survival_body(conditions=(), symptoms=())
+        self.window._refresh_hud()
+        self.app.processEvents()
+        self.assertEqual(self.window.body_panel.symptom_label.text(), "状态尚可")
+        self.assertTrue(self.window.body_panel.details_widget.isHidden())
+        self.assertTrue(self.window.body_panel.title_label.isHidden())
+
+        self.world.body = None
+        self.window._refresh_hud()
+        self.app.processEvents()
+        self.assertEqual(self.window.body_panel.symptom_label.text(), "状态尚可")
+        self.assertEqual(
+            self.window.body_panel._need_value_labels["hydration"].text(), "—"
+        )
+
+    def test_world_without_survival_attributes_defaults_safely(self) -> None:
+        actor = _actor("self", x=0, y=0)
+        world = _FakeWorld([actor])
+        del world.body
+        del world.campfires
+        del world.resting
+        window = MainWindow(world)
+        window.show()
+        self.app.processEvents()
+        self.assertEqual(window.body_panel.symptom_label.text(), "状态尚可")
+        self.assertFalse(window.body_panel.is_expanded())
+        QTest.keyClick(window.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        self.assertEqual(
+            world.commands[-1], {"action": "rest", "resting": True}
+        )
+        self.assertFalse(window.canvas.grab().isNull())
+        window.close()
+        self.app.processEvents()
+
+    def test_chat_focus_is_never_hijacked_by_survival_keys(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertTrue(self.window._chat_active)
+        chat = self.window.chat_input
+        self.assertIs(self.app.focusWidget(), chat)
+
+        QTest.keyClicks(chat, "frh123")
+        self.assertEqual(chat.text(), "frh123")
+        QTest.keyClick(chat, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(chat, Qt.Key.Key_1, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertEqual(self._commands("use_item"), [])
+        self.assertEqual(self._commands("rest"), [])
+        self.assertEqual(self.window.selected_hand_slots, {"right": 0, "left": 0})
+        self.assertFalse(self.window.body_panel.is_expanded())
+        self.assertTrue(self.window._chat_active)
+
+        QTest.keyClick(chat, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertFalse(self.window._chat_active)
+        QTest.keyClick(self.canvas, Qt.Key.Key_H)
+        self.app.processEvents()
+        self.assertTrue(self.window.body_panel.is_expanded())
+
+    def test_map_dialog_blocks_new_survival_handlers(self) -> None:
+        QTest.keyClick(self.canvas, Qt.Key.Key_M)
+        self.app.processEvents()
+        map_window = self.window.map_window
+        self.assertIsNotNone(map_window)
+        assert map_window is not None
+
+        self.window._use_hand("right")
+        self.window._toggle_rest()
+        self.window._toggle_body_panel()
+        QTest.keyClick(map_window, Qt.Key.Key_F)
+        QTest.keyClick(map_window, Qt.Key.Key_R)
+        QTest.keyClick(map_window, Qt.Key.Key_H)
+        self.app.processEvents()
+        self.assertEqual(self.world.commands, [])
+        self.assertFalse(self.window._body_panel_open)
+        self.assertFalse(self.window.body_panel.is_expanded())
+        map_window.close()
+        self.app.processEvents()
+
+    def test_campfires_draw_above_terrain_and_below_actors(self) -> None:
+        self.world.campfires = (
+            SimpleNamespace(
+                campfire_id="campfire:1",
+                x=1,
+                y=0,
+                expires_at=time.time() + 600.0,
+            ),
+        )
+        self.world.campfire_count = 1
+        self.canvas.update()
+        with_fire = self.canvas.grab().toImage()
+        calls: list[str] = []
+        for name in (
+            "_draw_structures",
+            "_draw_ground_creatures",
+            "_draw_campfires",
+            "_draw_player",
+        ):
+            original = getattr(self.canvas, name)
+
+            def wrapper(*args, _name=name, _original=original, **kwargs):
+                calls.append(_name)
+                return _original(*args, **kwargs)
+
+            setattr(self.canvas, name, wrapper)
+        self.canvas.grab()
+        self.assertEqual(calls.count("_draw_campfires"), 1)
+        self.assertLess(
+            calls.index("_draw_structures"), calls.index("_draw_campfires")
+        )
+        self.assertLess(
+            calls.index("_draw_ground_creatures"),
+            calls.index("_draw_campfires"),
+        )
+        self.assertLess(
+            calls.index("_draw_campfires"), calls.index("_draw_player")
+        )
+        self.assertGreater(_warm_pixel_count(with_fire), 20)
+        fire_cell = _cell_crop(with_fire, self.canvas, 1, 0)
+
+        self.world.campfires = ()
+        self.world.campfire_count = 0
+        without_fire = self.canvas.grab().toImage()
+        self.assertNotEqual(fire_cell, _cell_crop(without_fire, self.canvas, 1, 0))
+        self.assertGreater(
+            _warm_pixel_count(with_fire), _warm_pixel_count(without_fire) + 20
+        )
+
+
 def _map_actor(
     actor_id: str,
     *,
@@ -1272,7 +1733,8 @@ class LocalMapUiTests(_QtTestCase):
 
     def test_m_opens_and_esc_or_m_closes_the_graphical_map(self) -> None:
         self.assertIn("M 地图", self.window.hint_label.text())
-        self.assertEqual(self.window.map_button.text(), "地图 M")
+        self.assertFalse(hasattr(self.window, "map_button"))
+        self.assertFalse(hasattr(self.window, "chunk_button"))
         map_window = self._open_map()
         self.assertTrue(map_window.isVisible())
         self.assertEqual(map_window.title_label.text(), "本地地图")
@@ -1290,7 +1752,7 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIsNone(self.window.map_window)
         self.assertFalse(map_window.isVisible())
 
-        self.window.map_button.click()
+        QTest.keyClick(self.canvas, Qt.Key.Key_M)
         self.app.processEvents()
         reopened = self.window.map_window
         self.assertIsNotNone(reopened)
@@ -1653,7 +2115,10 @@ class LocalMapUiTests(_QtTestCase):
 
     def test_hint_button_and_help_mention_map_key(self) -> None:
         self.assertIn("M 地图", self.window.hint_label.text())
-        self.assertEqual(self.window.map_button.text(), "地图 M")
+        self.assertIn("C 区块边界", self.window.hint_label.text())
+        self.assertIn("H 身体", self.window.hint_label.text())
+        self.assertFalse(hasattr(self.window, "map_button"))
+        self.assertFalse(hasattr(self.window, "chunk_button"))
         with patch("adventure.ui.QMessageBox.information") as information:
             self.window._show_help()
         self.assertTrue(information.called)
@@ -1662,6 +2127,9 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("本地地图", text)
         self.assertIn("161×101", text)
         self.assertIn("Esc", text)
+        self.assertIn("Ctrl+1", text)
+        self.assertIn("Ctrl+F", text)
+        self.assertIn("H：", text)
 
 
 def _structure(kind: str, x: int, y: int, variant: int = 0):
@@ -2127,7 +2595,7 @@ class ChatUiTests(_ChatUiTestMixin, _QtTestCase):
         self.assertEqual(self.chat_input.text(), "wasdE1im")
         self.assertEqual(self.world.commands, [])
         self.assertFalse(self.window._backpack_open)
-        self.assertEqual(self.window.selected_hotbar_index, 0)
+        self.assertEqual(self.window.selected_hand_slots, {"right": 0, "left": 0})
         self.assertIsNone(self.window.map_window)
         self.assertEqual(self.canvas._held_move_keys, set())
         self.assertTrue(self.window._chat_active)
