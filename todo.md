@@ -1,7 +1,15 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9、C++20 native 加速和账号多人均已完成并合入 main**。旧格式兼容代码与旧存档已清除；账号/远程加入见下方“账号多人”一节。用户明确不要任务/目标/成长循环，也不要内置 NPC。
+> 状态：**P0–P9、C++20 native 加速、账号多人和经度昼夜已完成并合入 main**。旧格式兼容代码与旧存档已清除；账号/远程加入见下方“账号多人”一节。用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
 > 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
+
+## 经度昼夜已完成（2026-12-23）
+
+- `adventure/solar.py` 是无状态纯函数模块：一昼夜 1440 秒（游戏尺度的 24 现实分钟），每 1024 格（1 个宏观区域列）相差 1 太阳时（15°），24576 格经度绕行一周。`phase = (epoch/day + x/period) % 1`：0 午夜、0.25 日出、0.5 正午、0.75 日落；向东更晚。没有 `World.is_day`/全局 phase 字段，不写存档、不改变 SAVE_FORMAT/API_VERSION。
+- `World.view_snapshot`/`observation_snapshot` 顶层 `solar` 用请求 `now`（或 ecology clock）和中心角色 x 派生，含 `epoch/x/longitudeDegrees/longitudePeriodCells/dayLengthSeconds/phase/localHour/localClock/sunElevation/daylight/period`；observation 无中心角色时为 null；world_snapshot 不带 solar。
+- 桌面 UI：顶栏 `solar_label`（`太阳时 HH:MM · 昼/暮/夜`），主画布按每个可见世界 x 的本地白昼绘制 28 段冷蓝灰夜色渐变（峰值 alpha 128，白昼为 0）；地图信息显示太阳时并同样按列染色；0.5 秒专用时钟用 monotonic 推进而不依赖 revision/网络，关闭停表；缺少 solar 时无芯片/无染色。只叠加夜色，不改现有地形/美术，不做整体美术重做。
+- 插件：`formatState` 在 state.solar 有效时追加 `Local solar time: HH:MM (period), daylight NN%.`；缺失/畸形忽略；`adventure_get_state` 提示/工具描述说明本地太阳时随经度变化，不是全局世界开关。事件日志/自动通知不新增内容。
+- 验证：`test_solar` 10 tests OK；`test_world`/`test_client`/`test_api` 定向通过；`SolarUiTests`+`LocalMapUiTests` 15 tests OK；Input/Chat UI 9 tests OK；合并插件全量 **148 tests pass**。没有跑全量 Python/全量 test_ui。
 
 ## 账号多人已完成（2026-12-23）
 
