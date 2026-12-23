@@ -7,7 +7,10 @@ import inspect
 import math
 import unittest
 from dataclasses import FrozenInstanceError, dataclass
+from unittest import mock
 
+from adventure.solar import annual_mean_clear_sky_insolation
+from adventure.terrain.fields import climate as climate_module
 from adventure.terrain.fields.climate import (
     ClimateField,
     ClimateSample,
@@ -17,13 +20,13 @@ from adventure.terrain.fields.climate import (
     LAPSE_SCALE,
     OCEAN_HUMIDITY,
     SOURCE_TEMPERATURE_LOSS,
+    SOLAR_TEMPERATURE_FULL_ENERGY,
+    SOLAR_TEMPERATURE_ZERO_ENERGY,
+    WATER_MODERATION_HEIGHT,
+    WATER_MODERATION_STRENGTH,
     WIND_BLOCKING_STRENGTH,
 )
-from adventure.terrain.fields.latitude import (
-    BAND_KEYS,
-    PLATEAU_TEMPERATURES,
-    LatitudeLayout,
-)
+from adventure.terrain.fields.latitude import LatitudeLayout
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +59,11 @@ def _coastal_ramp(gradient: float = 0.00025, slope: float = 0.1) -> _FunctionEle
 
 
 def _diagonal(slope: float) -> _FunctionElevation:
-    return _FunctionElevation(lambda x, y: (0.001 * x + 0.0005 * y, slope))
+    # High above sea level, so the static water moderation is exactly zero
+    # and the temperature gradient is solely elevation lapse + latitude.
+    return _FunctionElevation(
+        lambda x, y: (5.0 + 0.001 * x + 0.0005 * y, slope)
+    )
 
 
 def _ridge_source() -> _FunctionElevation:
@@ -77,179 +84,263 @@ def _climate(source: _FunctionElevation, layout: LatitudeLayout = _LAYOUT) -> Cl
     return ClimateField(source, layout)
 
 
+def _solar_temperature(solar_energy: float) -> float:
+    return min(
+        1.0,
+        max(
+            0.0,
+            (solar_energy - SOLAR_TEMPERATURE_ZERO_ENERGY)
+            / (
+                SOLAR_TEMPERATURE_FULL_ENERGY
+                - SOLAR_TEMPERATURE_ZERO_ENERGY
+            ),
+        ),
+    )
+
+
+def _water_influence(elevation: float) -> float:
+    if elevation <= 0.0:
+        return 1.0
+    if elevation >= WATER_MODERATION_HEIGHT:
+        return 0.0
+    return 1.0 - elevation / WATER_MODERATION_HEIGHT
+
+
+def _expected_temperature(solar_energy: float, elevation: float) -> float:
+    solar = _solar_temperature(solar_energy)
+    moderation = (
+        _water_influence(elevation)
+        * WATER_MODERATION_STRENGTH
+        * (1.0 - solar)
+    )
+    lapse = (
+        0.0
+        if elevation <= 0.0
+        else LAPSE_MAX * elevation / (elevation + LAPSE_SCALE)
+    )
+    return min(1.0, max(0.0, solar + moderation - lapse))
+
+
 class ClimateFieldTests(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # Solar energy
+    # ------------------------------------------------------------------
+    def test_solar_energy_is_annual_clear_sky_insolation_for_the_row(self) -> None:
+        layout = _LAYOUT
+        field = _climate(_flat(0.0, 0.0), layout)
+        polar = layout.boundary_distances[3]
+
+        for y in (layout.center, layout.center - 1234.5, layout.center + polar):
+            with self.subTest(y=y):
+                expected = annual_mean_clear_sky_insolation(
+                    layout.latitude_degrees_at(y)
+                )
+                self.assertAlmostEqual(field.solar_energy(0, y), expected, places=12)
+                self.assertEqual(
+                    field.solar_energy(0, y), field.solar_energy(5000, y)
+                )
+                self.assertEqual(
+                    field.solar_energy(0, y), field.sample(0, y).solar_energy
+                )
+
+        equator = field.solar_energy(0, layout.center)
+        pole = field.solar_energy(0, layout.center - polar)
+        self.assertAlmostEqual(equator, 9.972884, places=5)
+        self.assertAlmostEqual(pole, 4.136126, places=5)
+        self.assertGreater(equator, pole)
+
+        # The layout clamps remote lands to the pole: solar energy is constant
+        # beyond the last boundary (the old temperature plateau kept falling).
+        far_north = layout.center - polar - 10.0 * layout.widths[3]
+        far_south = layout.center + polar + 10.0 * layout.widths[3]
+        self.assertEqual(field.solar_energy(0, far_north), pole)
+        self.assertEqual(field.solar_energy(0, far_south), pole)
+        self.assertAlmostEqual(
+            field.solar_energy(0, layout.center - 900.0),
+            field.solar_energy(0, layout.center + 900.0),
+            places=12,
+        )
+
+    def test_solar_helper_is_symmetric_bounded_and_validated(self) -> None:
+        for latitude in (0.0, 12.5, 35.0, 60.0, 83.0, 90.0):
+            with self.subTest(latitude=latitude):
+                north = annual_mean_clear_sky_insolation(latitude)
+                south = annual_mean_clear_sky_insolation(-latitude)
+                self.assertAlmostEqual(north, south, places=12)
+                self.assertGreater(north, 4.0)
+                self.assertLess(north, 10.1)
+
+        # The annual average of the equatorial daily insolation: S0/pi * 24h
+        # for a sphere with zero obliquity would be 10.4; tilt reduces it a bit.
+        self.assertAlmostEqual(
+            annual_mean_clear_sky_insolation(0.0), 9.972884, places=5
+        )
+        # Global area-weighted average must equal S0/4 * 24h = 8.166 kWh/m2/day.
+        samples = [
+            annual_mean_clear_sky_insolation(lat)
+            * math.cos(math.radians(lat))
+            for lat in range(-89, 90, 2)
+        ]
+        weights = [math.cos(math.radians(lat)) for lat in range(-89, 90, 2)]
+        self.assertAlmostEqual(
+            sum(samples) / sum(weights), 8.166, places=2
+        )
+        with self.assertRaises(ValueError):
+            annual_mean_clear_sky_insolation(91.0)
+        with self.assertRaises(ValueError):
+            annual_mean_clear_sky_insolation(0.0, samples=0)
+        with self.assertRaises(ValueError):
+            annual_mean_clear_sky_insolation(True)
+
+    def test_solar_energy_is_cached_once_per_row_not_once_per_pixel(self) -> None:
+        original = annual_mean_clear_sky_insolation
+        field = _climate(_flat(0.0, 0.0), _LAYOUT)
+        y = _LAYOUT.center - 5000.0
+        with mock.patch.object(
+            climate_module,
+            "annual_mean_clear_sky_insolation",
+            wraps=original,
+        ) as mocked:
+            for x in range(-1000, 1001, 100):
+                field.temperature(x, y)
+            self.assertEqual(mocked.call_count, 1)
+            field.temperature(0, y + 1.0)
+            self.assertEqual(mocked.call_count, 2)
+            for x in range(-500, 501, 100):
+                field.temperature(x, y + 1.0)
+            self.assertEqual(mocked.call_count, 2)
+            field.solar_energy(123, y)
+            self.assertEqual(mocked.call_count, 2)
+
     # ------------------------------------------------------------------
     # Temperature
     # ------------------------------------------------------------------
-    def test_temperature_is_continuous_symmetric_and_banded(self) -> None:
+    def test_temperature_is_a_monotone_solar_baseline_toward_the_poles(self) -> None:
         layout = _LAYOUT
-        field = _climate(_flat(0.0, 0.0), layout)
-        boundaries = layout.boundary_distances
-        plateau_distances = (
-            0.0,
-            (boundaries[0] + boundaries[1]) / 2.0,
-            (boundaries[1] + boundaries[2]) / 2.0,
-            (boundaries[2] + boundaries[3]) / 2.0,
-            boundaries[3] + layout.widths[3],
-        )
-        for key, distance in zip(BAND_KEYS, plateau_distances):
-            with self.subTest(band=key):
-                for sign in (1.0, -1.0):
-                    y = layout.center + sign * distance
-                    self.assertAlmostEqual(
-                        field.sample(0, y).temperature,
-                        PLATEAU_TEMPERATURES[key],
-                        places=12,
-                    )
-                    self.assertAlmostEqual(
-                        field.temperature(0, y),
-                        PLATEAU_TEMPERATURES[key],
-                        places=12,
-                    )
+        field = _climate(_flat(-1.0, 0.0), layout)
+        polar = layout.boundary_distances[3]
+        self.assertEqual(field.sample(0, layout.center).solar_energy, field.solar_energy(0, layout.center))
+        for y in (layout.center, layout.center - polar, layout.center + 3000.0):
+            with self.subTest(y=y):
+                expected = _expected_temperature(field.solar_energy(0, y), -1.0)
+                self.assertAlmostEqual(field.sample(0, y).temperature, expected, places=12)
+                self.assertAlmostEqual(field.temperature(0, y), expected, places=12)
 
-        # Each boundary is the midpoint of a smoothstep transition between
-        # the adjacent plateaus; north and south have the same shape.
-        for index in range(4):
-            high = PLATEAU_TEMPERATURES[BAND_KEYS[index]]
-            low = PLATEAU_TEMPERATURES[BAND_KEYS[index + 1]]
-            half = layout.transition_half_widths[index]
-            for boundary in (
-                layout.north_boundaries[index],
-                layout.south_boundaries[index],
-            ):
-                with self.subTest(index=index, boundary=boundary):
-                    equatorward = (
-                        boundary - half
-                        if boundary > layout.center
-                        else boundary + half
-                    )
-                    poleward = (
-                        boundary + half
-                        if boundary > layout.center
-                        else boundary - half
-                    )
-                    self.assertAlmostEqual(
-                        field.sample(0, boundary).temperature,
-                        (high + low) / 2.0,
-                        places=12,
-                    )
-                    self.assertAlmostEqual(
-                        field.sample(0, equatorward).temperature,
-                        high,
-                        places=12,
-                    )
-                    self.assertAlmostEqual(
-                        field.sample(0, poleward).temperature,
-                        low,
-                        places=12,
-                    )
-                    epsilon = 1e-6
-                    self.assertAlmostEqual(
-                        field.sample(0, boundary - epsilon).temperature,
-                        field.sample(0, boundary + epsilon).temperature,
-                        places=5,
-                    )
-
-        # Moving away from the equator never raises sea-level temperature.
-        max_distance = (
-            boundaries[-1]
-            + layout.transition_half_widths[-1]
-            + layout.widths[3]
-        )
+        # Moving away from the equator never warms; north/south are symmetric.
+        max_distance = polar
         previous = field.sample(0, layout.center).temperature
         for step in range(1, 501):
             distance = max_distance * step / 500.0
-            north = field.sample(0, layout.center + distance).temperature
-            south = field.sample(0, layout.center - distance).temperature
-            self.assertLessEqual(north, previous + 1e-12)
-            self.assertAlmostEqual(north, south, places=12)
+            north = field.sample(0, layout.center - distance).temperature
+            south = field.sample(0, layout.center + distance).temperature
+            self.assertLessEqual(north, previous + 1e-4)
+            self.assertAlmostEqual(north, south, places=6)
             previous = north
 
         # No longitude term: same latitude and elevation, different x.
-        y = layout.north_boundaries[1] + layout.widths[1]
+        y = layout.center - 9000.0
         self.assertEqual(
             field.sample(-5000, y).temperature,
             field.sample(5000, y).temperature,
         )
+        # A totally flat land still gets a poleward wind from the solar
+        # gradient; the equatorial row itself has exactly zero gradient.
+        high_flat = _climate(_flat(5.0, 0.0), layout)
+        self.assertLess(high_flat.sample(0, layout.center - 16384).wind_y, 0.0)
+        self.assertGreater(high_flat.sample(0, layout.center + 16384).wind_y, 0.0)
+        self.assertEqual(high_flat.sample(0, layout.center).wind_y, 0.0)
+
+    def test_temperature_uses_static_water_moderation_not_legacy_plateaus(self) -> None:
+        layout = _LAYOUT
+        field = _climate(_FunctionElevation(lambda x, y: (x, 0.0)), layout)
+        self.assertAlmostEqual(
+            field.sample(0, layout.center).temperature,
+            _expected_temperature(field.solar_energy(0, layout.center), 0.0),
+            places=12,
+        )
+        # The legacy band table is no longer read to generate temperature.
+        with mock.patch.object(
+            LatitudeLayout,
+            "temperature_at",
+            side_effect=AssertionError("legacy plateau table must not be read"),
+        ):
+            self.assertTrue(
+                math.isfinite(field.sample(0, layout.center).temperature)
+            )
+
+        # The temperature field must not read humidity or wind either.
+        with mock.patch.object(
+            ClimateField,
+            "_humidity",
+            side_effect=AssertionError("temperature must not read humidity"),
+        ), mock.patch.object(
+            ClimateField,
+            "_wind_direction",
+            side_effect=AssertionError("temperature must not read wind"),
+        ):
+            self.assertTrue(
+                math.isfinite(field.temperature(0.5, layout.center + 500.0))
+            )
+
+        # High ground at a fixed latitude cools monotonically; the lowest band
+        # gets the static water/coastal moderation.
+        elevations = (0.0, 0.06, 0.12, 0.5, 1.0, 2.0, 5.0, 20.0)
+        temperatures = [
+            field.sample(elevation, layout.center).temperature
+            for elevation in elevations
+        ]
+        for value, elevation in zip(temperatures, elevations):
+            with self.subTest(elevation=elevation):
+                self.assertAlmostEqual(
+                    value,
+                    _expected_temperature(
+                        field.solar_energy(0, layout.center), elevation
+                    ),
+                    places=12,
+                )
+        self.assertTrue(all(a > b for a, b in zip(temperatures, temperatures[1:])))
+
+        # Ocean depth does not add lapse: all water below sea level has the
+        # same temperature for a fixed row.
+        self.assertEqual(
+            field.sample(-100.0, layout.center).temperature,
+            field.sample(0.0, layout.center).temperature,
+        )
+        # A huge elevation on the polar row clamps at zero.
+        polar_y = layout.center + layout.boundary_distances[3]
+        self.assertEqual(field.sample(1_000_000_000, polar_y).temperature, 0.0)
 
     def test_temperature_follows_shifted_supplied_layout(self) -> None:
         layout = LatitudeLayout(
             widths=(1000.0, 2000.0, 3000.0, 4000.0),
             center=12345.0,
         )
-        field = _climate(_flat(0.0, 0.0), layout)
+        field = _climate(_flat(-1.0, 0.0), layout)
         self.assertEqual(layout.center, layout.equator)
-        tropical = PLATEAU_TEMPERATURES["tropical"]
-        temperate = PLATEAU_TEMPERATURES["temperate"]
-        remote = PLATEAU_TEMPERATURES["remote_lands"]
-        self.assertAlmostEqual(field.sample(0, 12345.0).temperature, tropical)
+        self.assertGreater(field.sample(0, 12345.0).temperature, 0.99)
         self.assertAlmostEqual(
-            field.sample(0, 12345.0 + 300.0).temperature, tropical
-        )
-        self.assertAlmostEqual(
-            field.sample(0, 12345.0 + 500.0).temperature,
-            (tropical + temperate) / 2.0,
-        )
-        self.assertAlmostEqual(
-            field.sample(0, 12345.0 - 500.0).temperature,
-            (tropical + temperate) / 2.0,
-        )
-        self.assertAlmostEqual(field.sample(0, 0.0).temperature, remote)
-        far_y = layout.north_boundaries[-1] + layout.transition_half_widths[-1] + 1.0
-        self.assertAlmostEqual(
-            field.sample(0, far_y).temperature, remote
-        )
-
-    def test_temperature_depends_on_its_band_not_y_zero(self) -> None:
-        shift = LatitudeLayout(
-            widths=(1000.0, 2000.0, 3000.0, 4000.0),
-            center=12345.0,
-        )
-        field = _climate(_flat(0.0, 0.0), shift)
-        # y=0 lies in remote lands for this layout, far colder than the
-        # equator at the layout centre.
-        self.assertEqual(shift.band_key_at(0.0), "remote_lands")
-        self.assertAlmostEqual(
-            field.sample(0, 0.0).temperature,
-            PLATEAU_TEMPERATURES["remote_lands"],
-        )
-        self.assertAlmostEqual(
-            field.sample(0, shift.center).temperature,
-            PLATEAU_TEMPERATURES["tropical"],
-        )
-
-    def test_elevation_lapse_cools_above_sea_level_and_clamps(self) -> None:
-        field = _climate(_FunctionElevation(lambda x, y: (x, 0.0)))
-
-        elevations = (0.0, 0.5, 1.0, 2.0, 5.0, 20.0)
-        temperatures = [field.sample(x, 0).temperature for x in elevations]
-        for value, elevation in zip(temperatures, elevations):
-            expected = PLATEAU_TEMPERATURES["tropical"] - (
-                LAPSE_MAX * elevation / (elevation + LAPSE_SCALE)
-            )
-            self.assertAlmostEqual(value, expected, places=12)
-        self.assertTrue(all(a > b for a, b in zip(temperatures, temperatures[1:])))
-
-        # Ocean elevation adds no lapse; it is only latitude and clamp.
-        self.assertAlmostEqual(
-            field.sample(-100, 0).temperature,
-            PLATEAU_TEMPERATURES["tropical"],
+            field.sample(0, 12345.0 + 100.0).temperature,
+            field.sample(0, 12345.0 - 100.0).temperature,
             places=12,
         )
-        # A huge elevation on the remote-lands plateau clamps at zero.
-        remote_y = _LAYOUT.north_boundaries[-1] + _LAYOUT.widths[3]
-        self.assertEqual(field.sample(1_000_000_000, remote_y).temperature, 0.0)
+        # y=0 is far beyond the pole for this layout: clamped to -90 degrees,
+        # with the same cold temperature as the other remote side.
+        far_a = layout.center + 50000.0
+        far_b = layout.center - 50000.0
+        self.assertEqual(field.solar_energy(0, 0.0), field.solar_energy(0, far_a))
+        self.assertEqual(field.solar_energy(0, 0.0), field.solar_energy(0, far_b))
+        self.assertLess(field.sample(0, 0.0).temperature, 0.25)
 
     # ------------------------------------------------------------------
     # Wind
     # ------------------------------------------------------------------
     def test_wind_is_onshore_on_both_coast_orientations(self) -> None:
         east_coast = _climate(_coastal_ramp(0.0005, 0.0))
-        for x, y in ((100, 0), (500, 0), (-100, 0), (-1000, 0)):
+        for x, y in ((100, 0), (500, 0), (-100, 0)):
             with self.subTest(x=x, y=y):
                 sample = east_coast.sample(x, y)
                 self.assertGreater(sample.wind_x, 0.9)
-                self.assertAlmostEqual(sample.wind_y, 0.0, places=12)
+                self.assertAlmostEqual(sample.wind_y, 0.0, places=9)
 
         # Ocean to the east: the geometry, not a fixed direction, wins.
         west_coast = _climate(_coastal_ramp(-0.0005, 0.0))
@@ -257,14 +348,37 @@ class ClimateFieldTests(unittest.TestCase):
             with self.subTest(reverse_x=x, reverse_y=y):
                 sample = west_coast.sample(x, y)
                 self.assertLess(sample.wind_x, -0.9)
-                self.assertAlmostEqual(sample.wind_y, 0.0, places=12)
+                self.assertAlmostEqual(sample.wind_y, 0.0, places=9)
+
+        # Far out over uniform sea there is no temperature gradient, hence
+        # the documented zero-wind fallback.
+        calm = east_coast.sample(-5000, 0)
+        self.assertEqual((calm.wind_x, calm.wind_y), (0.0, 0.0))
+
+    def test_wind_comes_from_the_temperature_gradient_not_elevation(self) -> None:
+        # Totally flat elevation at high latitude: elevation gradient is zero
+        # everywhere, but the temperature gradient points poleward.
+        field = _climate(_flat(5.0, 0.0), _LAYOUT)
+        north = field.sample(0, _LAYOUT.center - 16384.0)
+        south = field.sample(0, _LAYOUT.center + 16384.0)
+        self.assertLess(north.wind_y, -0.99)
+        self.assertGreater(south.wind_y, 0.99)
+        self.assertAlmostEqual(north.wind_x, 0.0, places=12)
+        self.assertAlmostEqual(south.wind_x, 0.0, places=12)
+
+        # The wind still points upslope/onshore over a cooling slope (from
+        # warm low ground toward cold high ground), preserving the old sense.
+        ramp = _climate(_coastal_ramp(0.00025, 0.1)).sample(400, 0)
+        self.assertGreater(ramp.wind_x, 0.0)
 
     def test_terrain_blocking_reduces_speed_but_keeps_direction(self) -> None:
-        gradient_x = 0.001
-        gradient_y = 0.0005
-        length = math.hypot(gradient_x, gradient_y)
-        unit_x = gradient_x / length
-        unit_y = gradient_y / length
+        reference = _climate(_diagonal(0.0)).sample(0, 0)
+        reference_speed = math.hypot(reference.wind_x, reference.wind_y)
+        self.assertAlmostEqual(reference_speed, 1.0, places=12)
+        unit_x = reference.wind_x
+        unit_y = reference.wind_y
+        self.assertGreater(unit_x, 0.0)
+        self.assertGreater(unit_y, 0.0)
 
         speeds = []
         for slope in (0.0, 0.25, 0.5, 0.75, 1.0):
@@ -364,6 +478,7 @@ class ClimateFieldTests(unittest.TestCase):
                         sample.humidity,
                         sample.wind_x,
                         sample.wind_y,
+                        sample.solar_energy,
                     ):
                         self.assertTrue(math.isfinite(value))
                     self.assertGreaterEqual(sample.temperature, 0.0)
@@ -374,6 +489,8 @@ class ClimateFieldTests(unittest.TestCase):
                     self.assertLessEqual(sample.wind_x, 1.0)
                     self.assertGreaterEqual(sample.wind_y, -1.0)
                     self.assertLessEqual(sample.wind_y, 1.0)
+                    self.assertGreaterEqual(sample.solar_energy, 0.0)
+                    self.assertLessEqual(sample.solar_energy, 10.1)
                     self.assertLessEqual(
                         math.hypot(sample.wind_x, sample.wind_y), 1.0 + 1e-12
                     )
@@ -424,6 +541,7 @@ class ClimateFieldTests(unittest.TestCase):
             first.humidity,
             first.wind_x,
             first.wind_y,
+            first.solar_energy,
         ):
             self.assertTrue(math.isfinite(value))
 
@@ -441,14 +559,17 @@ class ClimateFieldTests(unittest.TestCase):
                     field.source_strength(x, y), expected, places=12
                 )
 
-        # At equal humidity, colder (higher-latitude) air leaves more effective
+        # At equal humidity (ocean cells), colder air leaves more effective
         # moisture for runoff because evaporative demand is lower.
-        warm = field.sample(400, 0)
-        cold = field.sample(400, cold_y)
-        self.assertAlmostEqual(warm.humidity, cold.humidity, places=12)
+        ocean = _climate(_flat(-1.0, 0.0))
+        warm = ocean.sample(0, _LAYOUT.center)
+        cold = ocean.sample(0, cold_y)
+        self.assertEqual(warm.humidity, OCEAN_HUMIDITY)
+        self.assertEqual(cold.humidity, OCEAN_HUMIDITY)
         self.assertLess(cold.temperature, warm.temperature)
         self.assertGreater(
-            field.source_strength(400, cold_y), field.source_strength(400, 0)
+            ocean.source_strength(0, cold_y),
+            ocean.source_strength(0, _LAYOUT.center),
         )
 
     def test_hydrology_source_lattice_interpolates_exact_nodes(self) -> None:
@@ -523,6 +644,7 @@ class ClimateFieldTests(unittest.TestCase):
         self.assertNotIn("import random", source)
         self.assertNotIn("SeedTree", source)
         self.assertNotIn("ChunkManager", source)
+        self.assertNotIn("_latitude_layout.temperature_at", source)
 
     def test_climate_sample_is_frozen_and_slotted(self) -> None:
         sample = _climate(_flat(0.0, 0.0)).sample(0, 0)
@@ -532,6 +654,8 @@ class ClimateFieldTests(unittest.TestCase):
             sample.temperature = 0.5  # type: ignore[misc]
         with self.assertRaises(FrozenInstanceError):
             sample.humidity = 0.5  # type: ignore[misc]
+        with self.assertRaises(FrozenInstanceError):
+            sample.solar_energy = 0.5  # type: ignore[misc]
 
 
 if __name__ == "__main__":

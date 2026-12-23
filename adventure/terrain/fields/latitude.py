@@ -5,6 +5,12 @@ widths and the equator position are derived once per world from the existing
 :class:`~adventure.terrain.root.derive.SeedTree` (which already carries the
 generator ID).  Sampling a coordinate is pure O(1) arithmetic and never draws
 random numbers again.  PlateField remains the only spatial root entropy.
+
+The layout still supplies the signed latitude degrees and band labels used
+for climate and presentation.  ``temperature_at`` and
+``PLATEAU_TEMPERATURES`` are retained as legacy band-reference metadata; the
+climate layer now derives temperature from annual solar energy, elevation
+lapse and static water/land moderation instead of reading that table.
 """
 
 from __future__ import annotations
@@ -46,7 +52,8 @@ BAND_NAMES = MappingProxyType(
         REMOTE_LANDS: "遥远之地",
     }
 )
-#: Sea-level plateau temperature (before elevation lapse), keyed by band.
+#: Legacy band-reference temperature keyed by band.  ``temperature_at`` is
+#: kept for metadata/calibration tests; ``ClimateField`` no longer uses it.
 PLATEAU_TEMPERATURES = MappingProxyType(
     {
         TROPICAL: 1.0,
@@ -291,11 +298,12 @@ class LatitudeLayout:
         return self.band_at(y).key
 
     def temperature_at(self, y: float) -> float:
-        """Return sea-level temperature before elevation lapse.
+        """Return the legacy band-reference temperature for world row ``y``.
 
         Each band holds its plateau until a transition centred on its boundary
         begins.  The transition spans ``+/- transition_half_widths[i]`` around
         boundary ``i`` and uses smoothstep between the two plateau values.
+        This is metadata only and is not the generation temperature.
         """
         y = _coordinate(y)
         distance = abs(y - self.center)

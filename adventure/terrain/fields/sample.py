@@ -13,6 +13,7 @@ FIELD_NAMES = (
     "flow",
     "wind_x",
     "wind_y",
+    "solar_energy",
 )
 
 
@@ -23,6 +24,9 @@ class FieldSample:
     ``elevation`` is signed (sea level is zero).  ``slope``, ``temperature``,
     ``humidity`` and ``flow`` are normalised to ``0..1``.  Wind is a
     normalised vector.  ``flow`` is the climate-sourced D8 discharge field.
+    ``solar_energy`` is the climatological annual-mean clear-sky daily
+    insolation in kWh/m^2/day.  It is appended with a default of zero so
+    positional construction written before the field existed stays valid.
     """
 
     elevation: float
@@ -32,6 +36,7 @@ class FieldSample:
     flow: float
     wind_x: float
     wind_y: float
+    solar_energy: float = 0.0
 
     def __post_init__(self) -> None:
         values = (
@@ -42,6 +47,7 @@ class FieldSample:
             self.flow,
             self.wind_x,
             self.wind_y,
+            self.solar_energy,
         )
         for name, value in zip(FIELD_NAMES, values):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -58,6 +64,8 @@ class FieldSample:
             raise ValueError("field 'flow' must be between 0 and 1")
         if abs(self.wind_x) > 1.0 or abs(self.wind_y) > 1.0:
             raise ValueError("wind vector components must be between -1 and 1")
+        if self.solar_energy < 0.0:
+            raise ValueError("field 'solar_energy' must be non-negative")
 
     def value(self, name: str) -> float:
         if name not in FIELD_NAMES:

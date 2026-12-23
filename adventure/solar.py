@@ -47,6 +47,13 @@ these string keys: ``epoch``, ``x``, ``latitudeDegrees``, ``longitudeDegrees``,
 ``sunriseLocalHour`` and ``sunsetLocalHour``.  ``dayLengthSeconds`` is the
 constant length of a full solar day cycle; ``dayLengthHours`` is the daylight
 duration for this latitude and season.
+
+Climatological insolation
+    :func:`annual_mean_clear_sky_insolation` provides the annual-mean
+    clear-sky (top-of-atmosphere) daily insolation in kWh/m^2/day from the same
+    axial-tilt and declination geometry.  It integrates the analytic daily
+    hour-angle result over a full season cycle and is independent of epoch,
+    longitude and current season.
 """
 
 from __future__ import annotations
@@ -64,6 +71,14 @@ SOLAR_YEAR_DAYS = 365.2422
 SOLAR_YEAR_SECONDS = SOLAR_DAY_SECONDS * SOLAR_YEAR_DAYS
 #: Earth's axial obliquity; sets the maximum solar declination (+/- degrees).
 AXIAL_TILT_DEGREES = 23.44
+#: Total solar irradiance at one astronomical unit, in W/m^2.  This is the
+#: clear-sky (top-of-atmosphere, no cloud/aerosol/albedo attenuation) reference
+#: used by the climatological annual insolation helper below.
+SOLAR_CONSTANT_W_PER_M2 = 1361.0
+#: Season samples used by the annual insolation quadrature.  The helper is
+#: cached per world row by the climate field, so this is never evaluated once
+#: per terrain pixel.
+ANNUAL_INSOLATION_SAMPLES = 180
 #: One macro-region column (1024 cells) is 15 degrees / one solar hour.
 CELLS_PER_SOLAR_HOUR = 1024.0
 #: 24 solar hours of longitude, after which local solar time repeats.
@@ -495,3 +510,85 @@ def daylight_at(snapshot: SolarSnapshot | None, x: float) -> float:
     if not isinstance(snapshot, SolarSnapshot):
         return 1.0
     return snapshot.sample_at(x).daylight
+
+
+def _daily_clear_sky_insolation_kwh(
+    latitude_radians: float, declination_radians: float
+) -> float:
+    """Daily mean horizontal clear-sky insolation, in kWh/m^2/day.
+
+    This is the top-of-atmosphere shortwave flux integrated over one solar day
+    using the same ``sin(elev) = sin(lat) sin(decl) + cos(lat) cos(decl) cos(H)``
+    geometry as :func:`sun_elevation`.  The integral is analytic in hour angle:
+    with the sunrise hour angle ``H0`` it is
+
+    ``S0 * 24 / (pi * 1000) * (H0 sin(lat) sin(decl)
+    + cos(lat) cos(decl) sin(H0))``
+
+    with ``H0 = acos(-tan(lat) tan(decl))``.  Polar day uses ``H0 = pi`` and
+    polar night ``H0 = 0``.  No clouds, atmosphere or surface albedo are
+    applied; the clear-sky value is the geometric upper bound.
+    """
+
+    sin_latitude = math.sin(latitude_radians)
+    cos_latitude = math.cos(latitude_radians)
+    sin_declination = math.sin(declination_radians)
+    cos_declination = math.cos(declination_radians)
+    if abs(cos_latitude) <= 1e-12:
+        # Exact pole: elevation is constant over a day.  The equinox measure
+        # zero case is harmless in the annual average.
+        horizon = (
+            math.pi if sin_latitude * sin_declination > 0.0 else 0.0
+        )
+    else:
+        cosine = (
+            -sin_latitude * sin_declination
+            / (cos_latitude * cos_declination)
+        )
+        if cosine <= -1.0:
+            horizon = math.pi
+        elif cosine >= 1.0:
+            horizon = 0.0
+        else:
+            horizon = math.acos(cosine)
+    daily = (
+        SOLAR_CONSTANT_W_PER_M2
+        * 24.0
+        / (math.pi * 1000.0)
+        * (
+            horizon * sin_latitude * sin_declination
+            + cos_latitude * cos_declination * math.sin(horizon)
+        )
+    )
+    return max(0.0, daily)
+
+
+def annual_mean_clear_sky_insolation(
+    latitude_degrees: float, *, samples: int = ANNUAL_INSOLATION_SAMPLES
+) -> float:
+    """Return climatological annual-mean clear-sky daily insolation.
+
+    The result is in **kWh/m^2/day** and is independent of epoch, season and
+    longitude.  It averages the analytic daily mean of
+    :func:`_daily_clear_sky_insolation_kwh` over a full seasonal cycle using
+    the existing axial tilt and declination identity
+    ``decl = asin(sin(obliquity) * sin(season_angle))``.  ``samples`` is the
+    deterministic midpoint quadrature size over that cycle (default 180); it is
+    only an accuracy parameter and is not time- or seed-dependent.
+    """
+
+    latitude = _number(latitude_degrees, "latitudeDegrees")
+    if latitude < -90.0 or latitude > 90.0:
+        raise ValueError("latitudeDegrees must be within [-90, 90]")
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
+        raise ValueError("samples must be a positive integer")
+    latitude_radians = math.radians(latitude)
+    obliquity = math.radians(AXIAL_TILT_DEGREES)
+    total = 0.0
+    for index in range(samples):
+        season = math.tau * (index + 0.5) / samples
+        declination = math.asin(math.sin(obliquity) * math.sin(season))
+        total += _daily_clear_sky_insolation_kwh(
+            latitude_radians, declination
+        )
+    return total / samples
