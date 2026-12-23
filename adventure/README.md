@@ -121,10 +121,10 @@
 
 - 每个角色（人类和 AI 相同）有一份 `BodyState`：可见五项 `hydration`、`nutrition`、`bodyTemperatureC`（°C）、`energy`、`morale`，外加隐藏的 `health`、`reserve`（长期营养储备）和 `sleepDebt`。`energy` 的语义是短期疲劳/精力，**不是卡路里，也没有注意力数值**。这些隐藏字段不在 view/observation 快照或插件 state 文本里。
 - **饥饿是两层**：`nutrition` 是短期饱食（仍按 25/游戏日消耗）；隐藏 `reserve` 0–100 仅在饱食 <20 时按 3.5/日消耗、饱食 ≥70 时按 4/日回补，储备归零后才按 35/日累积饥饿 strain。健康成人有水的无食物时间线约 4–6 游戏周，而不是 6 天左右。旧 `nutrition<30` 直接伤健康的规则已删除；低精力本身也不再直接伤健康。
-- **睡眠与休息**：`Ctrl+R` 发送 `{"action":"sleep","sleeping":true|false}`，可在任何地方睡眠，不必靠近火。睡眠与 `resting` 互斥；`move` / `interact` / `use_item` / `rest` 会先唤醒再执行，`say` / `inventory` / `inventory_move` 不打断睡眠。隐藏 `sleepDebt` 0–24 游戏小时：清醒 +0.5/h，睡眠按 `sleepQuality × 1.0` /小时偿还；高债务产生“困倦/昏昏欲睡”并降低精力恢复。`sleepQuality` 由干湿、篝火和寒冷环境计算（晴天/雪地/湿地/火边不同），顶层快照新增 `sleeping`、`sleepQuality`。睡眠期间仍会饥饿、受冷和经历病程。
+- **睡眠与休息**：`Ctrl+R` 发送 `{"action":"sleep","sleeping":true|false}`，可在任何地方睡眠，不必靠近火。每次睡眠至少持续 **4 游戏小时（4 现实分钟）**；未满前 `sleep:false` 和 `move` / `interact` / `use_item` / `rest` 都被拒绝，并提示还差多久。睡满后可再按 Ctrl+R 醒来，不会自动醒；之后普通动作会先唤醒再执行，`say` / `inventory` / `inventory_move` 不打断睡眠。睡眠与 `resting` 互斥。隐藏 `sleepDebt` 0–24 游戏小时：清醒 +0.5/h，睡眠按 `sleepQuality × 1.0` /小时偿还；高债务产生“困倦/昏昏欲睡”并降低精力恢复上限。**睡眠精力恢复**按 `30 × sleepQuality` /游戏小时（`SLEEP_ENERGY_RECOVERY_PER_HOUR=30`），不乘隐藏健康系数；质量 1 时约 4 游戏小时从 0 回满，雪地+火（质量 0.7）约 4.8 小时；精力仍受水分/饱食 ≥30、流感期和睡眠债修正。`sleepQuality` 由干湿、篝火和寒冷环境计算，顶层快照有 `sleeping`、`sleepQuality`、`sleepElapsed`、`sleepCanWake`。睡眠期间仍会饥饿、受冷和经历病程。
 - **寒冷与口渴**：无火时核心体温按游戏小时下降（冷 0.12、雪额外 0.18、湿 0.32、湿地潮湿 0.05°C/h），篝火/温暖处按 +0.75°C/h 回升；35–32 / 32–28 / <28°C 为轻/中/重度低体温，<31°C 寒战停止、不能仅靠自身复温。河滩不再算湿身，湿地只是 damp；没有衣物系统。水分 <80 出现口渴、<60 口干、<30 脱水；体温 >37.5°C 时发热额外失水 `8×(体温−36.5)/日`。
 - 病况只有 `flu`，显示名现在是**“流感”**：潜伏 1–4 日、急性症状 3–7 日；恢复期延长至发病后约 14 日（残留咳嗽/乏力），不是 1–3 日。症状含发热（约 70% 感染，按种子确定）、畏寒、乏力、食欲不振、咳嗽、咽痛、鼻塞流涕、肌肉酸痛、头痛；约 30% 为无典型发热的轻症路径。没有伤口/中毒或人际传播；寒冷/疲劳只提高易感，不写成直接产生病毒。
-- `view_snapshot` / `observation_snapshot` 顶层 `body` 只有中心角色：`{needs:{hydration,nutrition,bodyTemperatureC,energy,morale}, conditions:[{key,name,phase}], symptoms:[string]}`，另有顶层 `sleeping` 和 `sleepQuality`。`health`、`strain`、`reserve`、`sleepDebt`、`susceptibility`、`fluChecks` 只在服务端 `World.body_status` 和存档中。
+- `view_snapshot` / `observation_snapshot` 顶层 `body` 只有中心角色：`{needs:{hydration,nutrition,bodyTemperatureC,energy,morale}, conditions:[{key,name,phase}], symptoms:[string]}`，另有顶层 `sleeping`、`sleepQuality`、`sleepElapsed`（已睡游戏小时）和 `sleepCanWake`（睡满 4 小时后为 true）。`health`、`strain`、`reserve`、`sleepDebt`、`susceptibility`、`fluChecks` 只在服务端 `World.body_status` 和存档中。
 - `World.tick(now)` 推进可见角色；未登录、被隐藏或没有活动 controller 的角色完全暂停，上线/显示后从原值继续、不追补离线时间。`World.apply_body_effect(actor_id, hydration=..., nutrition=..., morale=..., energy=..., temperature_delta=...)` 是物品和其他系统改变身体的公共入口（delta、自动 clamp、仅变化时保存）。
 - 低 `health` 时同一移动命令的有效步数下降（最低仍为 1）、每步耗精力增加、恢复变慢；`health` 归零进入 `downed`，普通命令被拒绝并显示可读症状。暂不提供复活；`sleeping` 在 downed 时自动清除。
 - **移动精力成本**：每个实际移动的格子消耗 `0.02 × (1 + 2×(1−health/100))` 精力（满健康 10 格约 0.2；低健康最多 3 倍），同时每格扣 0.04 水分、0.02 饱食。此成本不是热量换算，是游戏化的疲劳值。
@@ -139,7 +139,7 @@
 - **花簇**：草地（terrain id 0）有花变体是 variant 2（tile code 2），采集后本格变为无花草地 variant 1（code 1），并记录 `regrowsAt = 当前墙钟时间 + 60 秒`。到时后恢复为 variant 2。花簇只改变地块，不涉及实体；`World.tile_code`/view/observation 会立即看到变化，revision 递增并保存。
 - **花丛再生 tick**：`World.tick_flower_regrowth(now=None)` 当 `now >= regrowsAt` 时恢复花并清除计时器，返回恢复的 `[(x, y), ...]`，**不启动线程**；`World.tick` 会通过已注册的监听器自动调用它。`World.set_tile_code(x, y, code)` 是安全修改单个 tile（校验、bump revision、保存）的服务端辅助方法；`World.add_inventory_item` / `World.inventory_can_accept` 供其他服务端系统和测试使用。
 - **树莓 hook（已接入）**：`World.harvest_entity_at(actor_id, x, y)` 检查该格是否有成熟树莓丛以及物品栏是否能接收树莓；成功时摘取并返回成熟状态已更新的树莓丛 payload，否则返回 `None`。`interact` 按固定格子顺序调用它，并把返回物品放入角色物品栏；物品栏满时不会消耗树莓丛。
-- **客户端操作**：底部两组手栏各 3 格；`1/2/3` 选右手格、`Ctrl+1/2/3` 选左手格（仅本地 UI 状态）；`F`/`Ctrl+F` 使用右手/左手物品；`E` 采集/拾枯枝/喝水；`R` 火边休息；`Ctrl+R` 睡眠/醒来（任意地点，质量看环境）；`H` 开关身体详情；Tab/I 开关 27 格背包；M/C 地图/区块边界；Enter 聊天、F1 帮助、F3 生态调试。顶栏不再显示地图/区块边界按钮；H/F/R 等窗口级快捷键关闭自动重复，聊天/弹窗输入时不截获字符。
+- **客户端操作**：底部两组手栏各 3 格；`1/2/3` 选右手格、`Ctrl+1/2/3` 选左手格（仅本地 UI 状态）；`F`/`Ctrl+F` 使用右手/左手物品；`E` 采集/拾枯枝/喝水；`R` 火边休息；`Ctrl+R` 睡眠/醒来（任意地点，至少 4 游戏小时，质量看环境）；`H` 开关身体详情；Tab/I 开关 27 格背包；M/C 地图/区块边界；Enter 聊天、F1 帮助、F3 生态调试。顶栏不再显示地图/区块边界按钮；H/F/R 等窗口级快捷键关闭自动重复，聊天/弹窗输入时不截获字符。
 
 ## 存档格式
 
@@ -213,7 +213,7 @@ python -m adventure.client
 
 - 方向键或 WASD 移动自己的人类角色，按住可连续移动，同时按住两个方向可斜向移动；镜头跟随自己的角色。长按时的移动按行走动画节拍调度，不依赖系统的按键自动重复。
 - 底部为右手 3 格（`1·2·3` / `F` 使用）和左手 3 格（`Ctrl+1·2·3` / `Ctrl+F` 使用）两组手栏，Tab/I 打开/关闭 27 格背包；点击手栏格选择该手当前格，点击背包格移动/合并/交换；悬停显示物品名和数量。
-- H 开关左上角身体面板：收起时一行症状文字，展开显示水分、饱食、体温、精力、精神五项数值和病况/休息状态；睡眠时显示“睡眠中 · 质量 好/一般/差”。隐藏健康、营养储备和睡眠债永远不显示。E 同时处理树旁枯枝与邻接淡水；R 在火边休息/取消，Ctrl+R 睡眠/醒来；顶栏地图和区块边界按钮已移除，M/C 仍可用。
+- H 开关左上角身体面板：收起时一行症状文字，展开显示水分、饱食、体温、精力、精神五项数值和病况/休息状态；睡眠时显示“睡眠中 · 质量 好/一般/差 · 已睡 X/4.0 游戏小时”，睡满后“已睡满，可按 Ctrl+R 醒来”。隐藏健康、营养储备和睡眠债永远不显示。E 同时处理树旁枯枝与邻接淡水；R 在火边休息/取消，Ctrl+R 睡眠/醒来（至少 4 游戏小时）；顶栏地图和区块边界按钮已移除，M/C 仍可用。
 - 正式客户端使用后台网络线程：移动先以最多 3 步的本地预测立即显示，服务端确认后校正；视野每约 0.5 秒同步一次（最多一个在途请求），不再每次移动请求整张视野，也不会在预测窗口满时继续发命令。`interact` / `inventory_move` / `inventory` 通过同一 worker 队列的通用命令通路异步执行，结果返回后合并服务端权威 `inventory`，不阻塞界面。
 - 暂时等不到服务端时界面仍可操作；请求超时或短暂断连会重试并重新同步当前位置，不会直接关闭客户端。状态显示在顶部状态栏中。
 - 画面会绘制所有其他人类和 AI 角色，并显示名字、说话气泡和屏幕边缘标记；同时按地形、树莓丛、树、地面生物、角色、鸟的层次绘制树莓丛、树、兔子、鸟和狐狸，带树冠摇摆、树莓晃动、兔子跳跃、鸟振翅和狐狸巡游/摆尾动画。

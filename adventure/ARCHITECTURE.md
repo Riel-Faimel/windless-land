@@ -163,7 +163,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
 | [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、九种地形模块、逐格选择/仲裁、外观元数据、预览工具 |
 | [`world.py`](world.py) | `World`、format 8 二进制存档、通用命令、双手/背包/采集/篝火/休息/睡眠、身体与流感 tick、结构后层/实体/生物接入、共享 `tick`、view/observe 快照、账号/presence |
-| [`body.py`](body.py) | 五项可见数值、隐藏健康/strain、饥饿的两层饱食/储备、睡眠质量/睡眠债、寒冷分级与取暖、口渴、流感（含无发热路径）、移动/恢复行为修正、离线暂停 |
+| [`body.py`](body.py) | 五项可见数值、隐藏健康/strain、饥饿的两层饱食/储备、至少 4 游戏小时的睡眠与质量/睡眠债/强精力恢复、寒冷分级与取暖、口渴、流感（含无发热路径）、移动/恢复行为修正、离线暂停 |
 | [`structures/`](structures/) | 独立 post-terrain 结构层：块调色板、spec/Protocol/context、registry/manager、首个 `ruined_foundation` 模块与持久化校验 |
 | [`solar.py`](solar.py) | 无状态纬度/季节太阳时和年平均晴天太阳能量：`SolarSnapshot`、`annual_mean_clear_sky_insolation`、payload 校验、`daylight_at` |
 | [`entities.py`](entities.py) | `EntitySpec`/`EntityModule`/`EntityRegistry` 与默认 tree/raspberry_bush/rock/stump 模块、环境适宜度×森林覆盖的树密度与阔叶/针叶变体、惰性生成、阻挡查询、通用采集与再生 |

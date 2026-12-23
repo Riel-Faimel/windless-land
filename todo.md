@@ -1,6 +1,6 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（代码生成图）、生存版 v1/v1.1（地理环境/身体与流感/双手物品/UI/插件/睡眠与身体校准）均已完成并合入本地 main**。外部 Kenney 素材已按用户要求弃用并恢复代码生成外观。设计气质仍是去任务化荒原/遗迹探索，不加任务/目标循环，也不加内置 NPC；地热魔法/敌对温泉精灵是后续方向（仅记录）。
+> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（代码生成图）、生存版 v1/v1.1/v1.2（地理环境/身体与流感/双手物品/UI/插件/睡眠与身体校准）均已完成并合入本地 main**。外部 Kenney 素材已按用户要求弃用并恢复代码生成外观。设计气质仍是去任务化荒原/遗迹探索，不加任务/目标循环，也不加内置 NPC；地热魔法/敌对温泉精灵、ATP/乳酸只是后续讨论方向（未实现）。
 > 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
 
 ## 2026-12-24 生存模型 v1.1（已合入 main）
@@ -11,6 +11,14 @@
 - **口渴/流感**：口渴 <80、口干 <60、脱水 <30；体温 >37.5°C 时发热额外失水 `8×(T−36.5)/日`；`flu` 显示名改“流感”；约 70% 有发热（其余无典型发热）；新增咽痛/鼻塞流涕/肌肉酸痛/头痛；恢复期延到发病后约 14 日；无传播/伤口/中毒。
 - **UI/插件**（`ui-v11`、`plugin-v11`）：Ctrl+R 睡眠/醒来、质量好/一般/差显示、F1/底部提示更新；插件新增 `adventure_sleep`、睡眠状态/质量文本、README 更新为 API v6/双手/新工具；“感冒”更新为“流感”。`SAVE_FORMAT` 仍 8、`API_VERSION` 仍 6；旧 format 8 的 body 缺新字段按默认值加载（reserve 100/sleepDebt 0/sleeping false/febrile true）。
 - **验证**：body-v11 36 + hands20 + world25 =81 OK（107s），client 1 OK；ui-v11 client29 + inventory_ui18 + targeted UI71 + full UI81 OK；plugin 165 OK；lead 合并后组合 231 tests OK（第二次重跑；第一次有一项 `StructureUiTests` 像素偶发，单测/20 次循环及重跑均通过，疑似顺序/渲染时间敏感）。编译检查已过。
+
+## 2026-12-24 生存模型 v1.2：强制最短睡眠与精力步耗小调（已合入 main）
+
+- **步耗**（`8410220`）：`MOVE_ENERGY_COST` 0.15 → **0.02/格**（健康系数仍 1–3x）；满健康 10 格约 0.2。用户认为每格 0.1–0.2 精力不正常。用户后续提出“1 格=1 米、步行约1.5 m/s、普通步行不堆乳酸、单步恢复<1秒”的 ATP/乳酸讨论；**只研究讨论，尚未改移动动画速度或实现 ATP/乳酸模型**。当前 UI 移动动画为 0.12+0.035s/格（约 0.155s/格，≈6.45m/s）。
+- **最短睡眠**（`6f5cf46`，`sleep-core-v12`）：`SLEEP_MIN_GAME_HOURS=4.0`（4 现实分钟）；持久化 `sleepElapsed`（旧 format8 缺省0）；未满前 `sleep:false` / 物理动作被拒（`WorldError` 中文剩余时间），满后按 Ctrl+R 醒，无自动醒；`sleepElapsed`/`sleepCanWake` 顶层公开字段；`SAVE_FORMAT=8`、`API_VERSION=6` 不变；`sleep:true` 幂等不重置。
+- **强睡眠恢复**：`SLEEP_ENERGY_RECOVERY_PER_HOUR=30.0`，睡眠 = `30×sleepQuality`/小时，**不乘隐藏健康系数**；满质量约 4h 回满，雪地+火 quality .7 约 4.8h；仍受水分/饱食≥30、流感期因子和睡眠债 penalty/ceiling。`R` 火边休息保留（清醒的短休息精力恢复仍按健康系数 ×2.0；与睡眠是两套）。
+- **UI/插件**（`36b1515`、`ec21ca2`，`sleep-ui-v12`、`sleep-plugin-v12`）：显示“睡眠中 · 质量 · 已睡 X/4.0 游戏小时/已睡满可按 Ctrl+R 醒”；提前醒提示“还不能醒来…”且不乐观清除睡眠；help/底部提示4h；插件状态文本含 elapsed/remaining/canWake、prompt/工具说明/README 更新。合并 `c625b02`。
+- **验证（少测试）**：core `test_body`41+hands20+world25，UI client29+inventory_ui18+6 targeted，plugin165；lead 合并后只检查 `git diff --check`，未再跑全量。文档更新后 commit/push 待记录。
 
 ## 2026-12-24 生存版 v1（已合入本地 main）
 
