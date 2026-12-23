@@ -29,6 +29,7 @@ class StreamTerrain(WaterSystemTerrain):
         "grass": COMPATIBILITY_HIGH,
         "wetland": COMPATIBILITY_HIGH,
         "river": COMPATIBILITY_HIGH,
+        "riverbank": COMPATIBILITY_HIGH,
     }
 
     @classmethod

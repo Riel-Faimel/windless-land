@@ -26,6 +26,7 @@ class WetlandTerrain(WaterSystemTerrain):
         "grass": COMPATIBILITY_HIGH,
         "stream": COMPATIBILITY_HIGH,
         "river": COMPATIBILITY_HIGH,
+        "riverbank": COMPATIBILITY_HIGH,
     }
 
     @classmethod

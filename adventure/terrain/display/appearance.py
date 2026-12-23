@@ -123,6 +123,16 @@ _SNOW = TerrainAppearance(
     ),
 )
 
+_RIVERBANK = TerrainAppearance(
+    "riverbank",
+    (
+        ("#b6a37c", "#937f5d"),
+        ("#aaa391", "#827b6b"),
+        ("#958264", "#6e5f48"),
+        ("#756e60", "#514c43"),
+    ),
+)
+
 _APPEARANCE_BY_GENERATOR = {
     "terrain-v2": {
         0: _GRASS,
@@ -133,6 +143,7 @@ _APPEARANCE_BY_GENERATOR = {
         5: _OCEAN,
         6: _TUNDRA,
         7: _SNOW,
+        8: _RIVERBANK,
     },
 }
 

@@ -2,6 +2,7 @@
 
 from .grass import GrassTerrain
 from .ocean import OceanTerrain
+from .riverbank import RiverbankTerrain
 from .snow import SnowTerrain
 from .tundra import TundraTerrain
 from .water import (
@@ -16,6 +17,7 @@ __all__ = [
     "GreatRiverTerrain",
     "OceanTerrain",
     "RiverTerrain",
+    "RiverbankTerrain",
     "SnowTerrain",
     "StreamTerrain",
     "TundraTerrain",

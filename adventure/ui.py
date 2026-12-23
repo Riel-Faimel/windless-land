@@ -629,6 +629,7 @@ _MAP_TERRAIN_LABELS = {
     "ocean": "海洋",
     "tundra": "苔原",
     "snow": "雪地",
+    "riverbank": "河滩",
 }
 _MAP_LEGEND_MARKERS = (
     ("self", "玩家（你）"),

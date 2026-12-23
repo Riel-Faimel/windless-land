@@ -21,6 +21,7 @@ EXPECTED_TERRAINS = {
     5: ("ocean", 1.0),
     6: ("tundra", 1.0),
     7: ("snow", 1.0),
+    8: ("riverbank", 1.0),
 }
 
 
@@ -54,7 +55,7 @@ class TerrainAppearanceMetadataTests(unittest.TestCase):
                     appearances[terrain_id].walk_animation_scale,
                     1.0,
                 )
-        for terrain_id in (0, 1, 4, 5, 6):
+        for terrain_id in (0, 1, 4, 5, 6, 7, 8):
             with self.subTest(terrain_id=terrain_id):
                 self.assertEqual(appearances[terrain_id].walk_animation_scale, 1.0)
 

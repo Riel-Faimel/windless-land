@@ -19,6 +19,7 @@ _SYMBOLS = {
     "ocean": "~",
     "tundra": "t",
     "snow": "*",
+    "riverbank": "b",
 }
 
 

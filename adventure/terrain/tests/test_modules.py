@@ -9,6 +9,7 @@ from adventure.terrain.modules import (
     GrassTerrain,
     GreatRiverTerrain,
     OceanTerrain,
+    RiverbankTerrain,
     RiverTerrain,
     SnowTerrain,
     StreamTerrain,
@@ -33,6 +34,7 @@ WATER_TERRAINS = (
 ALL_TERRAINS = (
     GrassTerrain,
     OceanTerrain,
+    RiverbankTerrain,
     SnowTerrain,
     TundraTerrain,
 ) + WATER_TERRAINS
@@ -93,9 +95,10 @@ class TerrainModuleContractTests(unittest.TestCase):
             OceanTerrain: (5, "ocean", "海洋", False, 0.75, 0.75, 1.00),
             TundraTerrain: (6, "tundra", "苔原", True, 0.20, 0.20, 1.00),
             SnowTerrain: (7, "snow", "雪地", True, 0.20, 0.20, 0.85),
+            RiverbankTerrain: (8, "riverbank", "河滩", True, 0.20, 0.25, 0.68),
         }
-        self.assertEqual(len({values[0] for values in expected.values()}), 8)
-        self.assertEqual(len({values[1] for values in expected.values()}), 8)
+        self.assertEqual(len({values[0] for values in expected.values()}), 9)
+        self.assertEqual(len({values[1] for values in expected.values()}), 9)
         for terrain_class, values in expected.items():
             terrain_id, key, name, walkable, integrity, local, base = values
             spec = terrain_class().spec
@@ -117,24 +120,35 @@ class TerrainModuleContractTests(unittest.TestCase):
                 "tundra": COMPATIBILITY_HIGH,
                 "snow": COMPATIBILITY_HIGH,
             },
-            OceanTerrain: {},
+            OceanTerrain: {"riverbank": COMPATIBILITY_HIGH},
             RiverTerrain: {
                 "wetland": COMPATIBILITY_MEDIUM,
                 "stream": COMPATIBILITY_MEDIUM,
                 "great_river": COMPATIBILITY_MEDIUM,
+                "riverbank": COMPATIBILITY_HIGH,
             },
             WetlandTerrain: {
                 "grass": COMPATIBILITY_HIGH,
                 "stream": COMPATIBILITY_HIGH,
                 "river": COMPATIBILITY_HIGH,
+                "riverbank": COMPATIBILITY_HIGH,
             },
             StreamTerrain: {
                 "grass": COMPATIBILITY_HIGH,
                 "wetland": COMPATIBILITY_HIGH,
                 "river": COMPATIBILITY_HIGH,
+                "riverbank": COMPATIBILITY_HIGH,
             },
             GreatRiverTerrain: {
                 "river": COMPATIBILITY_LOW,
+                "riverbank": COMPATIBILITY_HIGH,
+            },
+            RiverbankTerrain: {
+                "river": COMPATIBILITY_HIGH,
+                "stream": COMPATIBILITY_HIGH,
+                "great_river": COMPATIBILITY_HIGH,
+                "ocean": COMPATIBILITY_HIGH,
+                "wetland": COMPATIBILITY_HIGH,
             },
             TundraTerrain: {
                 "grass": COMPATIBILITY_HIGH,
@@ -200,6 +214,7 @@ class TerrainModuleContractTests(unittest.TestCase):
             "GrassTerrain",
             "GreatRiverTerrain",
             "OceanTerrain",
+            "RiverbankTerrain",
             "RiverTerrain",
             "SnowTerrain",
             "StreamTerrain",

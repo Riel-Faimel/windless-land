@@ -83,10 +83,10 @@ def _rgba_image(width: int, height: int) -> QImage:
 
 
 class AssetInventoryTests(unittest.TestCase):
-    def test_exactly_41_required_pngs_are_checked_in(self) -> None:
+    def test_exact_required_pngs_are_checked_in(self) -> None:
         names = required_asset_names()
-        self.assertEqual(len(names), 45)
-        self.assertEqual(len(set(names)), 45)
+        self.assertEqual(len(names), 49)
+        self.assertEqual(len(set(names)), 49)
         on_disk = {
             path.relative_to(assets_dir()).as_posix()
             for path in assets_dir().rglob("*.png")
@@ -112,6 +112,7 @@ class AssetInventoryTests(unittest.TestCase):
                 "ocean",
                 "tundra",
                 "snow",
+                "riverbank",
             },
         )
         self.assertEqual(
@@ -127,7 +128,7 @@ class AssetInventoryTests(unittest.TestCase):
             dict(STRUCTURE_SPRITE_VARIANTS),
             {"wall": 3, "pillar": 2, "floor": 4, "rubble": 4},
         )
-        self.assertEqual(sum(TERRAIN_SPRITE_VARIANTS.values()), 32)
+        self.assertEqual(sum(TERRAIN_SPRITE_VARIANTS.values()), 36)
         self.assertEqual(sum(STRUCTURE_SPRITE_VARIANTS.values()), 13)
 
     def test_assets_dir_resolves_inside_the_adventure_package(self) -> None:
@@ -396,7 +397,7 @@ class SpritePixmapTests(unittest.TestCase):
     def test_game_canvas_uses_loaded_image_pixmaps_without_disk_reads_in_paint(self) -> None:
         canvas = GameCanvas(_StaticWorld())
         self.addCleanup(canvas.deleteLater)
-        self.assertEqual(len(canvas._tile_pixmaps), 32)
+        self.assertEqual(len(canvas._tile_pixmaps), 36)
         self.assertEqual(len(canvas._structure_pixmaps), 13)
         cell_pixels = CELL_SIZE * canvas._tile_scale
         bank = get_sprite_bank(cell_pixels=cell_pixels)

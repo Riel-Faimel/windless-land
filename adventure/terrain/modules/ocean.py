@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-from .spec import FieldBand, TerrainSpec
+from .spec import COMPATIBILITY_HIGH, FieldBand, TerrainSpec
 
 if TYPE_CHECKING:
     from ..core.context import GenerationContext
@@ -26,7 +26,9 @@ class OceanTerrain:
         habitat=(
             FieldBand("elevation", -math.inf, 0.0, softness=0.08),
         ),
-        compatibility={},
+        compatibility={
+            "riverbank": COMPATIBILITY_HIGH,
+        },
     )
 
     def generate(self, ctx: GenerationContext, x: int, y: int) -> int:
