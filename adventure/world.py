@@ -10,6 +10,10 @@ View/observation snapshots include a derived, non-persisted ``solar`` object for
 the center actor's column and seeded-layout latitude (see
 :mod:`adventure.solar`); there is no global day/night or season state and
 nothing about local solar time, latitude or season is written to the save.
+
+Both snapshots also carry the center actor's ``body`` payload (five needs,
+conditions and symptoms; see :mod:`adventure.body`).  The hidden health
+aggregate is server-side only and is never part of a snapshot.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from typing import Any
 from .actors import (
     DEFAULT_AI_NAME,
     DEFAULT_HUMAN_NAME,
+    MAX_ACTOR_MOVE_STEPS,
     Actor,
     ActorManager,
     SpawnOutcome,
@@ -38,6 +43,7 @@ from .accounts import (
     AccountStore,
     validate_password,
 )
+from .body import BodyEnvironment, BodyStore
 from . import chat as chat_module
 from .chat import ChatLog, ChatMessage
 from .creatures import Creature
@@ -78,7 +84,7 @@ from .terrain import (
 from .terrain.root.derive import SeedTree
 from .wire import WireDecodeError, WireEncodeError, pack_wire, unpack_wire
 
-SAVE_FORMAT = 7
+SAVE_FORMAT = 8
 WORLD_SAVE_FILENAME = "world.msgpack"
 ACCOUNT_GRACE_SECONDS = 30.0
 CHAT_RADIUS = chat_module.CHAT_RADIUS
@@ -198,6 +204,7 @@ class World:
         created_at: str | None = None,
         updated_at: str | None = None,
         inventories: InventoryStore | None = None,
+        bodies: BodyStore | Mapping[str, Any] | None = None,
         chat: ChatLog | None = None,
         flower_regrowth: Mapping[tuple[int, int], float] | None = None,
         flower_regrowth_seconds: float | None = None,
@@ -261,6 +268,21 @@ class World:
         self._actor_manager = ActorManager(
             default_actors, terrain=_WorldTerrainProbe(self)
         )
+        # Every actor owns one independent body.  A save carries the complete
+        # body map; fresh worlds and newly spawned actors lazily get defaults.
+        if bodies is None:
+            self._bodies = BodyStore(self.seed)
+        elif isinstance(bodies, BodyStore):
+            self._bodies = bodies
+        elif isinstance(bodies, Mapping):
+            self._bodies = BodyStore.from_payload(
+                bodies,
+                [actor.actor_id for actor in self._actor_manager.actors],
+                seed=self.seed,
+            )
+        else:
+            raise TypeError("bodies must be a BodyStore, mapping or None")
+        self._bodies.ensure(actor.actor_id for actor in self._actor_manager.actors)
         if accounts is None:
             resolved_accounts = AccountStore()
         elif isinstance(accounts, AccountStore):
@@ -288,6 +310,7 @@ class World:
                     f"account {account.name!r} has no matching actor {account.actor_id!r}"
                 )
             self._actor_manager.hide(account.actor_id)
+            self._bodies.pause(account.actor_id)
         if ecology_config is None:
             resolved_config = EcologyConfig()
         elif isinstance(ecology_config, EcologyConfig):
@@ -548,6 +571,7 @@ class World:
             "ecology",
             "chunks",
             "inventories",
+            "bodies",
             "flower_regrowth",
             "accounts",
             "createdAt",
@@ -646,6 +670,12 @@ class World:
             accounts = AccountStore.from_payload(payload["accounts"])
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的账号无效: {error}") from error
+        try:
+            bodies = BodyStore.from_payload(
+                payload["bodies"], actor_ids, seed=seed
+            )
+        except (TypeError, ValueError) as error:
+            raise SaveError(f"存档中的身体状态无效: {error}") from error
 
         # ``None`` is the in-memory "fresh manager" default, so the persisted
         # structures object must be checked for object-ness before it is
@@ -667,6 +697,7 @@ class World:
                 created_at=created_at,
                 updated_at=updated_at,
                 inventories=inventories,
+                bodies=bodies,
                 chat=chat,
                 flower_regrowth=flower_regrowth,
                 entities=payload["entities"],
@@ -780,6 +811,7 @@ class World:
                 last_seen = account.last_seen
                 if last_seen is None or current - last_seen >= self.account_grace_seconds:
                     self._actor_manager.hide(account.actor_id)
+                    self._bodies.pause(account.actor_id)
                     account.last_seen = None
                     expired.append(account.actor_id)
             if expired:
@@ -794,6 +826,8 @@ class World:
         generated = 0
         if was_hidden:
             actor, generated = self._actor_manager.show_nearest(account.actor_id)
+            # Reappearance never catches up the hidden interval.
+            self._bodies.resume(account.actor_id)
             self._bump_revision(1 + generated)
             self._dirty = True
         account.last_seen = now
@@ -812,10 +846,12 @@ class World:
                 )
             spawn = self._actor_manager.spawn(kind, name)
             actor = spawn.actor
+            self._bodies.ensure([actor.actor_id])
             account, resume_token = self._accounts.register(
                 actor.name, password, actor.actor_kind, actor.actor_id
             )
             self._actor_manager.hide(actor.actor_id)
+            self._bodies.pause(actor.actor_id)
             self._bump_revision(1 + spawn.generated)
             self._dirty = True
             self.save()
@@ -862,6 +898,7 @@ class World:
         with self._lock:
             was_visible = not self._actor_manager.is_hidden(actor_id)
             self._actor_manager.hide(actor_id)
+            self._bodies.pause(actor_id)
             account.last_seen = None
             self._accounts.revoke_resume_token(account)
             if was_visible:
@@ -1531,6 +1568,96 @@ class World:
 
     # -------------------------------------------------------------- shared simulation
 
+    # -------------------------------------------------------------- body
+
+    def _body_environment(self, actor: Actor) -> BodyEnvironment:
+        """Exposure at *actor*'s current cell (terrain key, no climate field)."""
+        # Read the already-materialized chunk only: a body tick must never
+        # create chunks, save, or bump the revision as a side effect.
+        chunk = self._chunk_manager.chunks.get(
+            (actor.x // CHUNK_SIZE, actor.y // CHUNK_SIZE)
+        )
+        if chunk is None:
+            return BodyEnvironment()
+        return BodyEnvironment.from_terrain_key(
+            self._terrain_key_for_code(
+                chunk.tile(actor.x % CHUNK_SIZE, actor.y % CHUNK_SIZE)
+            )
+        )
+
+    def body_snapshot(self, actor_id: str) -> dict[str, Any]:
+        """Player-safe body payload for one actor (no hidden ``health``)."""
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            return self._bodies.public_snapshot(actor.actor_id)
+
+    def body_status(self, actor_id: str) -> dict[str, Any]:
+        """Server-side body read helper, including the hidden health aggregate."""
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            return self._bodies.status(actor.actor_id)
+
+    def apply_body_effect(
+        self,
+        actor_id: str,
+        *,
+        hydration: float = 0.0,
+        nutrition: float = 0.0,
+        morale: float = 0.0,
+        energy: float = 0.0,
+        temperature_delta: float = 0.0,
+    ) -> dict[str, Any]:
+        """Apply clamped need deltas from server-side code (food, water, items).
+
+        Every keyword is a *delta* added to the current value;
+        ``temperature_delta`` adds degrees Celsius to ``bodyTemperatureC``.
+        Returns the public body payload (never the hidden health aggregate,
+        which follows sustained deficits and flu burden instead).
+        """
+        numbers: dict[str, float] = {}
+        for label, value in (
+            ("hydration", hydration),
+            ("nutrition", nutrition),
+            ("morale", morale),
+            ("energy", energy),
+            ("temperature_delta", temperature_delta),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{label} must be a number")
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError(f"{label} must be finite")
+            numbers[label] = number
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            changed = self._bodies.apply_effects(actor.actor_id, **numbers)
+            if changed:
+                self._bump_revision(1)
+                self.save()
+            return self._bodies.public_snapshot(actor.actor_id)
+
+    def force_flu(
+        self,
+        actor_id: str,
+        *,
+        incubation_seconds: float | None = None,
+        symptomatic_seconds: float | None = None,
+        recovering_seconds: float | None = None,
+    ) -> bool:
+        """Start the flu condition deterministically (server/testing helper)."""
+        with self._lock:
+            actor = self._actor_manager.require(actor_id)
+            changed = self._bodies.force_flu(
+                actor.actor_id,
+                incubation_seconds=incubation_seconds,
+                symptomatic_seconds=symptomatic_seconds,
+                recovering_seconds=recovering_seconds,
+            )
+            if changed:
+                self._bump_revision(1)
+                self.save()
+            return changed
+
     @property
     def has_unsaved_changes(self) -> bool:
         with self._lock:
@@ -1554,12 +1681,13 @@ class World:
             self._tick_listeners.remove(listener)
 
     def tick(self, now: float | None = None) -> dict[str, Any]:
-        """Advance entities and active regional ecology to wall-clock *now*.
+        """Advance bodies, entities and active regional ecology to *now*.
 
         Only local regions with unexpired view/observe interest get the full
         individual simulation.  P8 inactive regions advance lazily and coarsely
         when reactivated (or probed as a macro-fox host), using their saved
-        updatedAt.
+        updatedAt.  Visible actors' bodies advance on the same explicit clock;
+        hidden actors' bodies are frozen (see :meth:`BodyStore.advance`).
         The tick is explicit and never starts a
         background thread; the server process owns the shared
         :class:`WorldSimulation` loop.  Core entity/creature changes are saved
@@ -1582,12 +1710,24 @@ class World:
                 self._bump_revision(
                     outcome.creatures_changed + outcome.generated_chunks
                 )
+            visible_actors = self._actor_manager.visible_actors
+            body_changes = self._bodies.advance(
+                current,
+                (actor.actor_id for actor in visible_actors),
+                {
+                    actor.actor_id: self._body_environment(actor)
+                    for actor in visible_actors
+                },
+            )
+            if body_changes:
+                self._bump_revision(body_changes)
             if (
                 regrown
                 or outcome.creatures_changed
                 or outcome.generated_chunks
                 or outcome.forage_changed
                 or outcome.state_changed
+                or body_changes
             ):
                 self._dirty = True
             listener_changes = 0
@@ -1607,6 +1747,7 @@ class World:
                 "predationKills": outcome.predation_kills,
                 "generatedChunks": outcome.generated_chunks,
                 "listenerChanges": listener_changes,
+                "bodyChanges": body_changes,
                 "activeRegions": outcome.active_regions,
                 "ecologyRegionsAdvanced": outcome.regions_advanced,
                 "forageChanged": outcome.forage_changed,
@@ -1638,6 +1779,7 @@ class World:
                 actor_id=actor_id,
                 anchor_actor_id=anchor_actor_id,
             )
+            self._bodies.ensure([outcome.actor.actor_id])
             if outcome.generated:
                 self._bump_revision(outcome.generated)
             self._bump_revision(1)
@@ -1669,21 +1811,42 @@ class World:
             self.expire_account_presence()
             if not self.is_actor_visible(actor_id):
                 raise WorldError(f"Actor {actor_id!r} is not visible.")
+            if self._bodies.is_downed(actor_id):
+                raise WorldError(
+                    f"Actor {actor_id!r} is downed and cannot act."
+                )
             if action == "move":
                 allowed = {"action", "dx", "dy", "steps"}
                 unknown = set(command) - allowed
                 if unknown:
                     raise ValueError(f"unknown move fields: {', '.join(sorted(unknown))}")
+                requested_steps = command.get("steps", 1)
+                if isinstance(requested_steps, bool) or not isinstance(
+                    requested_steps, int
+                ):
+                    raise ValueError("steps must be an integer")
+                if requested_steps < 1 or requested_steps > MAX_ACTOR_MOVE_STEPS:
+                    raise ValueError(
+                        f"steps must be between 1 and {MAX_ACTOR_MOVE_STEPS}"
+                    )
+                # Low hidden health shortens the effective move; the reported
+                # "moved" count still reflects what really happened.
+                allowed_steps = self._bodies.effective_move_steps(
+                    actor_id, requested_steps
+                )
                 outcome = self._actor_manager.move(
                     actor_id,
                     command.get("dx"),
                     command.get("dy"),
-                    command.get("steps", 1),
+                    allowed_steps,
                 )
                 if outcome.generated:
                     self._bump_revision(outcome.generated)
                 if outcome.moved:
                     self._bump_revision(1)
+                    # Fatigue: low health multiplies the energy cost per step.
+                    if self._bodies.apply_move_effort(actor_id, outcome.moved):
+                        self._bump_revision(1)
                 if outcome.moved or outcome.generated or self._dirty:
                     self.save()
                 return {
@@ -1885,6 +2048,7 @@ class World:
                 "actors": self._actors_payload(),
                 "chat": self._chat_payload(center.actor_id),
                 "inventory": self._inventories.snapshot(center.actor_id),
+                "body": self._bodies.public_snapshot(center.actor_id),
                 "entities": [
                     entity.to_dict()
                     for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
@@ -1995,6 +2159,11 @@ class World:
                     if center is not None
                     else None
                 ),
+                "body": (
+                    self._bodies.public_snapshot(center.actor_id)
+                    if center is not None
+                    else None
+                ),
                 "entities": entities_payload,
                 "structures": structures_payload,
                 "creatures": creatures_payload,
@@ -2022,6 +2191,7 @@ class World:
                 "ecology": self._ecology.to_payload(),
                 "chunks": self._chunk_manager.save_payload(),
                 "inventories": self._inventories.to_payload(actor_ids),
+                "bodies": self._bodies.to_payload(actor_ids),
                 "flower_regrowth": {
                     f"{x},{y}": when
                     for (x, y), when in sorted(self._flower_regrowth.items())

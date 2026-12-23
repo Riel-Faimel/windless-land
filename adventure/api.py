@@ -34,7 +34,7 @@ from .world import (
 from .wire import WIRE_CONTENT_TYPE, WireDecodeError, pack_wire, unpack_wire
 
 APP_NAME = "yam-adventure"
-API_VERSION = 5
+API_VERSION = 6
 API_CAPABILITIES = (
     "world.identity",
     "observe.compact",

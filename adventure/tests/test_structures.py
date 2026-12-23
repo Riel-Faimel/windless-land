@@ -821,8 +821,8 @@ class WorldStructureIntegrationTests(unittest.TestCase):
         saved_blocks = [block.to_dict() for block in world.structures]
         self.assertTrue(saved_blocks)
         payload = read_save_payload(self.save_path)
-        self.assertEqual(payload["format"], 7)
-        self.assertEqual(SAVE_FORMAT, 7)
+        self.assertEqual(payload["format"], 8)
+        self.assertEqual(SAVE_FORMAT, 8)
         self.assertEqual(set(payload["structures"]), {"version", "populatedChunks", "blocks"})
         self.assertEqual(payload["structures"]["version"], 1)
         self.assertEqual(payload["structures"]["populatedChunks"], ["0,0"])

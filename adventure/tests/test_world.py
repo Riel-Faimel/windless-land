@@ -460,8 +460,8 @@ class WorldGenerationTests(unittest.TestCase):
 
         world.save()
         payload = read_save_payload(self.save_path)
-        self.assertEqual(payload["format"], 7)
-        self.assertEqual(SAVE_FORMAT, 7)
+        self.assertEqual(payload["format"], 8)
+        self.assertEqual(SAVE_FORMAT, 8)
 
         def has_solar_key(value: object) -> bool:
             if isinstance(value, dict):
