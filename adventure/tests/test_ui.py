@@ -29,12 +29,19 @@ from adventure.client_session import ClientSession
 from adventure.ecology import ECOLOGY_VERSION
 from adventure.remote_worker import RemoteConnection, RemoteWorker
 from adventure.solar import CELLS_PER_SOLAR_HOUR, SOLAR_DAY_SECONDS, SolarSnapshot
+from adventure.structures.palette import (
+    FLOOR_VARIANTS,
+    PILLAR_VARIANTS,
+    RUBBLE_VARIANTS,
+    WALL_VARIANTS,
+)
 from adventure.terrain import VARIANTS_PER_TERRAIN, get_generator_appearance
 from adventure.tests._wire_http import write_session_file
 from adventure.ui import (
     CELL_SIZE,
     GameCanvas,
     MainWindow,
+    MapCanvas,
     MapWindow,
     SOLAR_NIGHT_TINT_MAX_ALPHA,
     SOLAR_REFRESH_MS,
@@ -373,6 +380,11 @@ def _mean_rgb(image: QImage) -> tuple[float, float, float]:
 def _mean_luma(image: QImage) -> float:
     red, green, blue = _mean_rgb(image)
     return (red + green + blue) / 3.0
+
+
+def _rgb_bytes(image: QImage) -> bytes:
+    converted = image.convertToFormat(QImage.Format.Format_RGB888)
+    return bytes(converted.constBits())
 
 
 class _QtTestCase(unittest.TestCase):
@@ -996,6 +1008,7 @@ def _map_state(
     actors=None,
     entities=(),
     creatures=(),
+    structures=(),
     chat=(),
     solar=None,
 ) -> dict:
@@ -1031,6 +1044,7 @@ def _map_state(
         "actors": list(actors),
         "entities": list(entities),
         "creatures": list(creatures),
+        "structures": list(structures),
         "chat": list(chat),
         "view": {
             "x0": x0,
@@ -1375,6 +1389,10 @@ class LocalMapUiTests(_QtTestCase):
                 "兔",
                 "鸟",
                 "狐",
+                "残墙",
+                "石柱",
+                "石板",
+                "碎石",
                 "未知目标",
             ],
         )
@@ -1605,6 +1623,306 @@ class LocalMapUiTests(_QtTestCase):
         self.assertIn("本地地图", text)
         self.assertIn("161×101", text)
         self.assertIn("Esc", text)
+
+
+def _structure(kind: str, x: int, y: int, variant: int = 0):
+    return SimpleNamespace(kind=kind, x=x, y=y, variant=variant)
+
+
+def _cell_crop(image: QImage, canvas: GameCanvas, world_x: int, world_y: int) -> bytes:
+    """Crop one world cell of a canvas whose self actor sits at (0, 0)."""
+    cols, rows, offset_x, offset_y = canvas.grid_metrics()
+    col = world_x + cols // 2
+    row = world_y + rows // 2
+    cell = image.copy(
+        offset_x + col * CELL_SIZE,
+        offset_y + row * CELL_SIZE,
+        CELL_SIZE,
+        CELL_SIZE,
+    )
+    return bytes(cell.constBits())
+
+
+class StructureUiTests(_QtTestCase):
+    """Field ruin blocks: parsed view state, terrain-layer art and map markers."""
+
+    def setUp(self) -> None:
+        self.world = _FakeWorld([_actor("self", x=0, y=0)])
+        self.canvas = GameCanvas(self.world)
+        self.canvas.resize(CELL_SIZE * 20, CELL_SIZE * 12)
+        self.addCleanup(self._dispose, self.canvas)
+
+    def _dispose(self, widget) -> None:
+        widget.close()
+        widget.deleteLater()
+        self.app.processEvents()
+
+    def _image(self, canvas: GameCanvas | None = None) -> QImage:
+        widget = canvas or self.canvas
+        self.app.processEvents()
+        return widget.grab().toImage().convertToFormat(QImage.Format.Format_RGB888)
+
+    def test_remote_world_structures_parse_and_render_in_the_right_cells(self) -> None:
+        blocks = [
+            {"kind": "wall", "x": 2, "y": 0, "variant": 2},
+            {"kind": "pillar", "x": 4, "y": 0, "variant": 1},
+            {"kind": "floor", "x": 2, "y": -1, "variant": 3},
+            {"kind": "rubble", "x": 4, "y": -1, "variant": 0},
+        ]
+        remote = RemoteWorld.for_address("127.0.0.1:9")
+        remote._apply_state(
+            _map_state(x=0, y=0, width=20, height=12, structures=blocks)
+        )
+        self.assertIsInstance(remote.structures, tuple)
+        self.assertEqual(remote.structure_count, 4)
+        self.assertEqual(
+            [(block.kind, block.x, block.y, block.variant) for block in remote.structures],
+            [
+                ("wall", 2, 0, 2),
+                ("pillar", 4, 0, 1),
+                ("floor", 2, -1, 3),
+                ("rubble", 4, -1, 0),
+            ],
+        )
+        canvas = GameCanvas(remote)
+        canvas.resize(CELL_SIZE * 20, CELL_SIZE * 12)
+        self.addCleanup(self._dispose, canvas)
+        with_structures = self._image(canvas)
+        remote._apply_state(_map_state(x=0, y=0, width=20, height=12))
+        self.assertEqual(remote.structures, ())
+        self.assertEqual(remote.structure_count, 0)
+        without_structures = self._image(canvas)
+        for block in blocks:
+            kind, x, y = block["kind"], block["x"], block["y"]
+            with self.subTest(kind=kind):
+                self.assertNotEqual(
+                    _cell_crop(with_structures, canvas, x, y),
+                    _cell_crop(without_structures, canvas, x, y),
+                )
+        # A far cell is untouched: offsets follow the camera, not screen cells.
+        self.assertEqual(
+            _cell_crop(with_structures, canvas, -4, -3),
+            _cell_crop(without_structures, canvas, -4, -3),
+        )
+
+    def test_every_kind_and_variant_is_visible_and_distinct(self) -> None:
+        baseline = _cell_crop(self._image(), self.canvas, 2, 0)
+        for kind, count in (
+            ("wall", WALL_VARIANTS),
+            ("pillar", PILLAR_VARIANTS),
+            ("floor", FLOOR_VARIANTS),
+            ("rubble", RUBBLE_VARIANTS),
+        ):
+            crops: set[bytes] = set()
+            for variant in range(count):
+                self.world.structures = (_structure(kind, 2, 0, variant),)
+                crop = _cell_crop(self._image(), self.canvas, 2, 0)
+                changed = sum(
+                    1
+                    for offset in range(0, len(crop), 3)
+                    if crop[offset:offset + 3] != baseline[offset:offset + 3]
+                )
+                with self.subTest(kind=kind, variant=variant):
+                    self.assertGreater(changed, 20)
+                crops.add(crop)
+            with self.subTest(kind=kind):
+                self.assertEqual(len(crops), count)
+        self.world.structures = ()
+
+    def test_structures_draw_in_terrain_layer_before_scenery_actors_and_tint(self) -> None:
+        self.world.structures = (
+            _structure("wall", 2, 0, 0),
+            _structure("floor", 1, 0, 1),
+        )
+        self.world.entities = (
+            SimpleNamespace(
+                entity_id="tree:1", kind="tree", x=3, y=0, variant=0, mature=True
+            ),
+        )
+        self.world.solar = SolarSnapshot.sample(0.0, 0)
+        order: list[str] = []
+        original_structures = GameCanvas._draw_structures
+        original_scenery = GameCanvas._draw_scenery
+        original_tree = GameCanvas._draw_tree
+        original_player = GameCanvas._draw_player
+        original_gradient = solar_tint_gradient
+
+        def spy_structures(self, painter, *args, **kwargs):
+            order.append("structures")
+            return original_structures(self, painter, *args, **kwargs)
+
+        def spy_scenery(self, painter, *args, **kwargs):
+            order.append("scenery")
+            return original_scenery(self, painter, *args, **kwargs)
+
+        def spy_tree(self, painter, *args, **kwargs):
+            order.append("tree")
+            return original_tree(self, painter, *args, **kwargs)
+
+        def spy_player(self, painter, *args, **kwargs):
+            order.append("player")
+            return original_player(self, painter, *args, **kwargs)
+
+        def spy_gradient(*args, **kwargs):
+            order.append("tint")
+            return original_gradient(*args, **kwargs)
+
+        with (
+            patch.object(GameCanvas, "_draw_structures", spy_structures),
+            patch.object(GameCanvas, "_draw_scenery", spy_scenery),
+            patch.object(GameCanvas, "_draw_tree", spy_tree),
+            patch.object(GameCanvas, "_draw_player", spy_player),
+            patch("adventure.ui.solar_tint_gradient", side_effect=spy_gradient),
+        ):
+            self.assertFalse(self.canvas.grab().isNull())
+        self.assertTrue(self.world.tile_reads)
+        self.assertLess(order.index("structures"), order.index("scenery"))
+        self.assertLess(order.index("scenery"), order.index("tree"))
+        self.assertLess(order.index("tree"), order.index("player"))
+        self.assertLess(order.index("player"), order.index("tint"))
+
+    def test_missing_or_malformed_structures_are_a_safe_noop(self) -> None:
+        self.assertFalse(hasattr(self.world, "structures"))
+        image = QImage(
+            CELL_SIZE * 20, CELL_SIZE * 12, QImage.Format.Format_ARGB32_Premultiplied
+        )
+        image.fill(0)
+        painter = QPainter(image)
+        try:
+            self.canvas._draw_structures(painter, 0.0, 0.0, 0, 0, 20, 12)
+        finally:
+            painter.end()
+        self.assertFalse(any(bytes(image.constBits())))
+        self.assertFalse(self.canvas.grab().isNull())
+        for value in (None, "not-a-list", (), []):
+            with self.subTest(value=value):
+                self.world.structures = value
+                self.assertFalse(self.canvas.grab().isNull())
+        self.world.structures = (
+            _structure("unknown", 2, 0, 0),
+            SimpleNamespace(kind="wall", x="bad", y=0, variant=0),
+            SimpleNamespace(kind="pillar"),
+            "not-a-block",
+            object(),
+        )
+        self.assertFalse(self.canvas.grab().isNull())
+
+    def test_map_shows_structure_markers_legend_and_info_count(self) -> None:
+        structures = [
+            {"kind": "floor", "x": 3, "y": 2, "variant": 0},
+            {"kind": "rubble", "x": 4, "y": 2, "variant": 1},
+            {"kind": "wall", "x": 3, "y": 3, "variant": 2},
+            {"kind": "pillar", "x": 4, "y": 3, "variant": 1},
+        ]
+        actors = [
+            _map_actor("self", name="地图玩家", x=0, y=0),
+            _map_actor("human-2", name="Alice", x=1, y=0),
+        ]
+        entities = [
+            {"id": "tree:1", "kind": "tree", "x": 5, "y": 2, "variant": 0},
+        ]
+        state = _map_state(
+            x=0,
+            y=0,
+            width=20,
+            height=12,
+            actors=actors,
+            entities=entities,
+            structures=structures,
+        )
+        plain_state = _map_state(
+            x=0,
+            y=0,
+            width=20,
+            height=12,
+            actors=actors,
+            entities=entities,
+        )
+        map_canvas = MapCanvas(self.canvas._tile_pixmaps, self.canvas._appearances)
+        map_canvas.resize(800, 520)
+        self.addCleanup(self._dispose, map_canvas)
+        map_canvas.set_state(plain_state)
+        plain = _rgb_bytes(map_canvas.grab().toImage())
+        map_canvas.set_state(state)
+        recorded: list[str] = []
+
+        def record(painter, cx, cy, marker, size, **kwargs) -> None:
+            recorded.append(marker)
+
+        with patch("adventure.ui._paint_map_marker", side_effect=record):
+            self.assertFalse(map_canvas.grab().isNull())
+        for marker in (
+            "structure_floor",
+            "structure_rubble",
+            "structure_wall",
+            "structure_pillar",
+            "tree",
+            "actor_human",
+            "self",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, recorded)
+        # Structure markers stay below every pre-existing marker layer.
+        self.assertLess(
+            recorded.index("structure_floor"), recorded.index("structure_wall")
+        )
+        self.assertLess(recorded.index("structure_wall"), recorded.index("tree"))
+        self.assertLess(recorded.index("tree"), recorded.index("actor_human"))
+        self.assertLess(recorded.index("actor_human"), recorded.index("self"))
+        self.assertEqual(recorded.count("self"), 1)
+        self.assertNotEqual(plain, _rgb_bytes(map_canvas.grab().toImage()))
+
+        legend_markers = dict(_MAP_LEGEND_MARKERS)
+        for marker in (
+            "structure_wall",
+            "structure_pillar",
+            "structure_floor",
+            "structure_rubble",
+        ):
+            with self.subTest(legend=marker):
+                self.assertIn(marker, legend_markers)
+                image = QImage(48, 48, QImage.Format.Format_ARGB32)
+                image.fill(0)
+                painter = QPainter(image)
+                try:
+                    _paint_map_marker(painter, 24.0, 24.0, marker, 26.0)
+                finally:
+                    painter.end()
+                self.assertTrue(any(bytes(image.constBits())))
+
+        window = MapWindow(self.world, self.canvas, fetch=lambda: state)
+        self.addCleanup(self._dispose, window)
+        window._apply_state(state)
+        info = window.info_label.text()
+        self.assertIn("角色 2 / 实体 1 / 生物 0 / 结构 4", info)
+
+    def test_map_without_or_malformed_structures_still_renders(self) -> None:
+        map_canvas = MapCanvas(self.canvas._tile_pixmaps, self.canvas._appearances)
+        map_canvas.resize(800, 520)
+        self.addCleanup(self._dispose, map_canvas)
+        for value in (
+            None,
+            "not-a-list",
+            [
+                None,
+                {"kind": "wall", "x": True, "y": 0},
+                {"kind": "wall", "x": "bad", "y": 0},
+                {"kind": "dragon", "x": 1, "y": 1},
+            ],
+        ):
+            with self.subTest(value=value):
+                state = _map_state(x=0, y=0, width=20, height=12)
+                state["structures"] = value
+                map_canvas.set_state(state)
+                self.assertFalse(map_canvas.grab().isNull())
+        state = _map_state(x=0, y=0, width=20, height=12)
+        state.pop("structures")
+        map_canvas.set_state(state)
+        self.assertFalse(map_canvas.grab().isNull())
+        window = MapWindow(self.world, self.canvas, fetch=lambda: state)
+        self.addCleanup(self._dispose, window)
+        window._apply_state(state)
+        self.assertIn("结构 0", window.info_label.text())
 
 
 class ChatParsingTests(unittest.TestCase):

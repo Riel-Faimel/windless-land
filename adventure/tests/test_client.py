@@ -986,5 +986,133 @@ class RemoteWorldTests(unittest.TestCase):
         self.assertEqual(command[host_index + 1], "0.0.0.0")
 
 
+def _structure_state(**overrides) -> dict:
+    actor = {
+        "actorId": "self",
+        "kind": "human",
+        "name": "Structure Tester",
+        "x": 0,
+        "y": 0,
+        "steps": 0,
+    }
+    state = {
+        "worldId": "structure-ui-world",
+        "worldName": "结构解析测试世界",
+        "generator": "terrain-v2",
+        "seed": "structure-ui-seed",
+        "revision": 3,
+        "generatedChunks": 1,
+        "lastViewGenerated": 0,
+        "selfActorId": "self",
+        "self": actor,
+        "actors": [actor],
+        "view": {
+            "x0": -1,
+            "y0": -1,
+            "width": 3,
+            "height": 3,
+            "tiles": [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+        },
+    }
+    state.update(overrides)
+    return state
+
+
+class StructureParsingTests(unittest.TestCase):
+    """RemoteWorld parses optional structure blocks without breaking views."""
+
+    def setUp(self) -> None:
+        self.remote = RemoteWorld.for_address("127.0.0.1:9")
+        self.assertEqual(self.remote.structures, ())
+        self.assertEqual(self.remote.structure_count, 0)
+
+    def test_valid_structures_become_lightweight_blocks(self) -> None:
+        self.remote._apply_state(
+            _structure_state(
+                structures=[
+                    {"kind": "wall", "x": 1, "y": 2, "variant": 2},
+                    {"kind": "floor", "x": -1, "y": 0, "variant": 3},
+                    {"kind": "pillar", "x": 0, "y": 1, "variant": 1},
+                    {"kind": "rubble", "x": 2, "y": 2, "variant": 0},
+                ]
+            )
+        )
+        self.assertIsInstance(self.remote.structures, tuple)
+        self.assertEqual(self.remote.structure_count, 4)
+        self.assertEqual(
+            [
+                (block.kind, block.x, block.y, block.variant)
+                for block in self.remote.structures
+            ],
+            [
+                ("wall", 1, 2, 2),
+                ("floor", -1, 0, 3),
+                ("pillar", 0, 1, 1),
+                ("rubble", 2, 2, 0),
+            ],
+        )
+        first = self.remote.structures[0]
+        self.assertEqual(
+            {name: getattr(first, name) for name in ("kind", "x", "y", "variant")},
+            {"kind": "wall", "x": 1, "y": 2, "variant": 2},
+        )
+        self.assertEqual(self.remote._view["width"], 3)
+        self.assertEqual(self.remote.actor_count, 1)
+
+    def test_missing_or_malformed_structures_leave_an_empty_tuple(self) -> None:
+        self.remote._apply_state(_structure_state())
+        self.assertEqual(self.remote.structures, ())
+        self.assertEqual(self.remote.structure_count, 0)
+        self.assertEqual(self.remote.actor_count, 1)
+
+        for bad in (None, "not-a-list", {"kind": "wall"}, 7):
+            with self.subTest(bad=bad):
+                self.remote._apply_state(_structure_state(structures=bad))
+                self.assertEqual(self.remote.structures, ())
+                self.assertEqual(self.remote.structure_count, 0)
+                self.assertEqual(self.remote.actor_count, 1)
+
+        mixed = [
+            None,
+            "bad",
+            {},
+            {"kind": "", "x": 1, "y": 2, "variant": 0},
+            {"kind": "wall", "x": "1", "y": 2, "variant": 0},
+            {"kind": "wall", "x": True, "y": 2, "variant": 0},
+            {"kind": 4, "x": 1, "y": 2, "variant": 0},
+            {"kind": "floor", "x": 1, "y": 2, "variant": "bad"},
+            {"kind": "pillar", "x": 3, "y": 4, "variant": 1},
+            {"kind": "rubble", "x": 5, "y": 6},
+        ]
+        self.remote._apply_state(_structure_state(structures=mixed))
+        self.assertEqual(
+            [
+                (block.kind, block.x, block.y, block.variant)
+                for block in self.remote.structures
+            ],
+            [
+                ("floor", 1, 2, 0),
+                ("pillar", 3, 4, 1),
+                ("rubble", 5, 6, 0),
+            ],
+        )
+        self.assertEqual(self.remote.structure_count, 3)
+        self.remote._apply_state(_structure_state())
+        self.assertEqual(self.remote.structures, ())
+        self.assertEqual(self.remote.structure_count, 0)
+
+    def test_fetch_map_still_returns_the_raw_structures_list(self) -> None:
+        self.remote.actor_id = "self"
+        self.remote._controller_token = "controller-token"
+        raw = [{"kind": "wall", "x": 1, "y": 2, "variant": 2}]
+        state = _structure_state(structures=raw)
+        self.remote._request = lambda *args, **kwargs: {"state": state}
+        fetched = self.remote.fetch_map(width=3, height=3)
+        self.assertIs(fetched, state)
+        self.assertIs(fetched["structures"], raw)
+        self.assertEqual(self.remote.structures, ())
+        self.assertEqual(self.remote.structure_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

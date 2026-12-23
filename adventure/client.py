@@ -192,6 +192,44 @@ def _parse_chat_messages(raw: object) -> tuple[ChatMessage, ...]:
     return tuple(messages)
 
 
+def _parse_structure_blocks(raw: object) -> tuple[SimpleNamespace, ...]:
+    """Parse optional ``state["structures"]`` best-effort.
+
+    Structure blocks are a display concern: older servers omit the field, and
+    a wrong container or malformed individual entries must never invalidate
+    the rest of the view.  Each kept block mirrors the compact wire fields
+    (``kind``, ``x``, ``y``, ``variant``) as a lightweight namespace.
+    """
+    if not isinstance(raw, list):
+        return ()
+    blocks: list[SimpleNamespace] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind == "":
+            continue
+        raw_x, raw_y = item.get("x"), item.get("y")
+        if (
+            isinstance(raw_x, bool)
+            or isinstance(raw_y, bool)
+            or not isinstance(raw_x, int)
+            or not isinstance(raw_y, int)
+        ):
+            continue
+        raw_variant = item.get("variant", 0)
+        if (
+            isinstance(raw_variant, bool)
+            or not isinstance(raw_variant, int)
+            or raw_variant < 0
+        ):
+            raw_variant = 0
+        blocks.append(
+            SimpleNamespace(kind=kind, x=raw_x, y=raw_y, variant=raw_variant)
+        )
+    return tuple(blocks)
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectionInfo:
     """Immutable credentials used by the background client transport."""
@@ -397,6 +435,9 @@ class RemoteWorld:
         self.entity_count = 0
         self.creatures: tuple[SimpleNamespace, ...] = ()
         self.creature_count = 0
+        #: Visible, optional ruin/structure blocks from the latest view state.
+        self.structures: tuple[SimpleNamespace, ...] = ()
+        self.structure_count = 0
         #: Read-only nearby public chat from the latest view/observe state.
         self.chat: tuple[ChatMessage, ...] = ()
         self.chat_count = 0
@@ -733,6 +774,10 @@ class RemoteWorld:
             # instead of failing the whole view.
             self.chat = _parse_chat_messages(state.get("chat"))
             self.chat_count = len(self.chat)
+            # Structure blocks are likewise optional and purely visual here;
+            # a missing or malformed payload leaves the rest of the view valid.
+            self.structures = _parse_structure_blocks(state.get("structures"))
+            self.structure_count = len(self.structures)
             # Solar is derived per request from the server clock and the
             # center actor's column. It is optional here (mocks/legacy states
             # may omit it) and never fails a view; invalid payloads become None.

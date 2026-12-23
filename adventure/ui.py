@@ -64,12 +64,36 @@ from .inventory import (
     normalize_inventory,
 )
 from .solar import SolarSnapshot
+from .structures.palette import (
+    FLOOR_KIND,
+    FLOOR_VARIANTS,
+    PILLAR_KIND,
+    PILLAR_VARIANTS,
+    RUBBLE_KIND,
+    RUBBLE_VARIANTS,
+    WALL_KIND,
+    WALL_VARIANTS,
+)
 from .terrain import CHUNK_SIZE, VARIANTS_PER_TERRAIN, get_generator_appearance
 
 if TYPE_CHECKING:
     from .client import RemoteWorld
 
 CELL_SIZE = 30
+#: Number of procedurally painted variants for each default structure block.
+_STRUCTURE_VARIANTS = {
+    WALL_KIND: WALL_VARIANTS,
+    PILLAR_KIND: PILLAR_VARIANTS,
+    FLOOR_KIND: FLOOR_VARIANTS,
+    RUBBLE_KIND: RUBBLE_VARIANTS,
+}
+#: Compact M-map marker name for each structure kind.
+_STRUCTURE_MAP_MARKERS = {
+    WALL_KIND: "structure_wall",
+    PILLAR_KIND: "structure_pillar",
+    FLOOR_KIND: "structure_floor",
+    RUBBLE_KIND: "structure_rubble",
+}
 WINDOW_TITLE = "冒险世界"
 HINT_TEXT = (
     "方向键 / WASD 移动   ·   E 采集   ·   Enter 聊天   ·   Tab / I 背包   ·   "
@@ -599,6 +623,10 @@ _MAP_LEGEND_MARKERS = (
     ("rabbit", "兔"),
     ("bird", "鸟"),
     ("fox", "狐"),
+    ("structure_wall", "残墙"),
+    ("structure_pillar", "石柱"),
+    ("structure_floor", "石板"),
+    ("structure_rubble", "碎石"),
     ("unknown", "未知目标"),
 )
 
@@ -834,6 +862,88 @@ def _paint_map_marker(
         painter.drawEllipse(QPointF(cx - r * 0.34, cy - r * 0.02), r * 0.10, r * 0.12)
         painter.drawEllipse(QPointF(cx + r * 0.34, cy - r * 0.02), r * 0.10, r * 0.12)
         painter.drawEllipse(QPointF(cx, cy + r * 0.44), r * 0.12, r * 0.09)
+    elif marker == "structure_wall":
+        # A squat, seamed masonry block: blocking stone, not a tree/rock icon.
+        painter.setPen(
+            QPen(
+                QColor(34, 30, 23, 235),
+                max(0.9, size * 0.085),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QColor("#b3a88c"))
+        painter.drawRoundedRect(
+            QRectF(cx - r * 0.88, cy - r * 0.76, r * 1.76, r * 1.52),
+            r * 0.14,
+            r * 0.14,
+        )
+        painter.setPen(QPen(QColor(62, 53, 39, 185), max(0.7, size * 0.052)))
+        painter.drawLine(
+            QPointF(cx - r * 0.76, cy - r * 0.02), QPointF(cx + r * 0.76, cy - r * 0.02)
+        )
+        painter.drawLine(
+            QPointF(cx - r * 0.14, cy - r * 0.68), QPointF(cx - r * 0.14, cy - r * 0.06)
+        )
+        painter.drawLine(
+            QPointF(cx + r * 0.32, cy + r * 0.04), QPointF(cx + r * 0.32, cy + r * 0.64)
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(236, 224, 192, 95))
+        painter.drawRect(QRectF(cx - r * 0.64, cy - r * 0.62, r * 0.48, r * 0.15))
+    elif marker == "structure_pillar":
+        # A column seen from above: drum, inner ring and lit boss.
+        painter.setPen(
+            QPen(
+                QColor(34, 30, 23, 235),
+                max(0.9, size * 0.085),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QColor("#b9ae92"))
+        painter.drawEllipse(QPointF(cx, cy), r * 0.84, r * 0.84)
+        painter.setPen(QPen(QColor(66, 57, 42, 215), max(0.8, size * 0.06)))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(cx, cy), r * 0.52, r * 0.52)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#d4c7a6"))
+        painter.drawEllipse(QPointF(cx - r * 0.10, cy - r * 0.12), r * 0.25, r * 0.25)
+        painter.setBrush(QColor(72, 62, 46, 145))
+        painter.drawEllipse(QPointF(cx + r * 0.30, cy + r * 0.31), r * 0.14, r * 0.14)
+    elif marker == "structure_floor":
+        # Low walkable flagstone: deliberately faint and only a slab outline.
+        painter.setPen(QPen(QColor(216, 201, 159, 120), max(0.8, size * 0.052)))
+        painter.setBrush(QColor(152, 141, 112, 95))
+        painter.drawRoundedRect(
+            QRectF(cx - r * 0.62, cy - r * 0.60, r * 1.24, r * 1.20),
+            r * 0.10,
+            r * 0.10,
+        )
+        painter.setPen(QPen(QColor(62, 53, 39, 135), max(0.7, size * 0.045)))
+        painter.drawLine(
+            QPointF(cx - r * 0.48, cy + r * 0.10), QPointF(cx + r * 0.40, cy - r * 0.38)
+        )
+    elif marker == "structure_rubble":
+        # Walkable stone chips: three tiny muted pebbles with soft shadows.
+        painter.setPen(Qt.PenStyle.NoPen)
+        for dx, dy, radius in (
+            (-0.40, 0.20, 0.25),
+            (0.26, -0.22, 0.30),
+            (0.38, 0.36, 0.20),
+        ):
+            painter.setBrush(QColor(36, 31, 23, 115))
+            painter.drawEllipse(
+                QPointF(cx + (dx + 0.06) * r, cy + (dy + 0.12) * r),
+                radius * r * 1.05,
+                radius * r * 0.88,
+            )
+            painter.setBrush(QColor("#aa9f85"))
+            painter.drawEllipse(
+                QPointF(cx + dx * r, cy + dy * r), radius * r, radius * r * 0.84
+            )
     else:
         painter.setPen(outline)
         painter.setBrush(QColor("#8b968e"))
@@ -1054,6 +1164,29 @@ class MapCanvas(QWidget):
                     True,
                 )
             )
+        raw_structures = state.get("structures")
+        if isinstance(raw_structures, (list, tuple)):
+            for index, block in enumerate(raw_structures):
+                if isinstance(block, dict):
+                    kind = str(block.get("kind", ""))
+                    raw_x, raw_y = block.get("x"), block.get("y")
+                else:
+                    kind = str(getattr(block, "kind", ""))
+                    raw_x = getattr(block, "x", None)
+                    raw_y = getattr(block, "y", None)
+                marker = _STRUCTURE_MAP_MARKERS.get(kind)
+                if marker is None or isinstance(raw_x, bool) or isinstance(raw_y, bool):
+                    continue
+                try:
+                    block_x, block_y = int(raw_x), int(raw_y)
+                except (TypeError, ValueError):
+                    continue
+                # Structure blocks sit below all existing scenery/creature/
+                # actor/self markers, so their priority semantics are unchanged.
+                layer = -1 if kind in (WALL_KIND, PILLAR_KIND) else -2
+                markers.append(
+                    (layer, marker, block_x, block_y, f"structure-{index}", False)
+                )
         for index, creature in enumerate(state.get("creatures", ()) or ()):
             kind = str(getattr(creature, "kind", "") if not isinstance(creature, dict) else creature.get("kind", ""))
             identity = str(
@@ -1107,8 +1240,9 @@ class MapCanvas(QWidget):
             self_x = self_y = None
         if self_x is not None and self_y is not None:
             markers.append((5, "self", self_x, self_y, self_id or "self", False))
-        # Structure entities (rock/stump) sit below bushes, which sit below
-        # trees; creatures, actors and the player draw on top of all scenery.
+        # Structure blocks sit below structure entities (rock/stump), which
+        # sit below bushes, which sit below trees; creatures, actors and the
+        # player draw on top of all scenery.
         for order, marker, x, y, identity, jitter in sorted(
             markers,
             key=lambda item: (item[0], item[3], item[2], item[4]),
@@ -1122,12 +1256,17 @@ class MapCanvas(QWidget):
                     point.x() + math.cos(phase) * cell * 0.16,
                     point.y() + math.sin(phase) * cell * 0.16,
                 )
+            size = marker_size
+            if marker in ("structure_wall", "structure_pillar"):
+                size = marker_size * 0.78
+            elif marker in ("structure_floor", "structure_rubble"):
+                size = marker_size * 0.55
             _paint_map_marker(
                 painter,
                 point.x(),
                 point.y(),
                 marker,
-                marker_size,
+                size,
                 mature=marker != "bush_immature",
             )
         painter.end()
@@ -1474,11 +1613,16 @@ class MapWindow(QDialog):
         if solar is not None:
             period_text = SOLAR_PERIOD_LABELS.get(solar.period, solar.period)
             solar_text = f"   ·   太阳时 {solar.local_clock} · {period_text}"
+        raw_structures = state.get("structures")
+        structure_count = (
+            len(raw_structures) if isinstance(raw_structures, (list, tuple)) else 0
+        )
         self.info_label.setText(
             f"世界：{state.get('worldName') or world_name}   ·   玩家：{name}（{kind_text}）({x}, {y})   ·   "
             f"范围：{width}×{height} 格   ·   x {x0}…{x0 + width - 1}   ·   y {y0}…{y0 + height - 1}   ·   "
             f"角色 {len(state.get('actors') or ())} / 实体 {len(state.get('entities') or ())}"
-            f" / 生物 {len(state.get('creatures') or ())}   ·   版本 {state.get('revision', '?')}"
+            f" / 生物 {len(state.get('creatures') or ())} / 结构 {structure_count}"
+            f"   ·   版本 {state.get('revision', '?')}"
             f"{solar_text}"
         )
         self.setWindowTitle(f"本地地图 · {state.get('worldName') or world_name}")
@@ -1669,6 +1813,7 @@ class GameCanvas(QWidget):
         self._tile_scale = max(1, math.ceil(self.devicePixelRatioF()))
         self._appearances = get_generator_appearance(world.generator)
         self._tile_pixmaps = self._build_tile_pixmaps()
+        self._structure_pixmaps = self._build_structure_pixmaps()
         self._chunk_label_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self._chunk_label_font.setPixelSize(11)
         self._name_font = QFont("Microsoft YaHei UI", 8)
@@ -2850,6 +2995,604 @@ class GameCanvas(QWidget):
                 painter.setPen(CHUNK_LABEL_TEXT)
                 painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
+    # -------------------------------------------------------------- structure blocks
+
+    def _build_structure_pixmaps(self) -> dict[tuple[str, int], QPixmap]:
+        """Pre-paint every default weathered-stone structure variant."""
+        pixmaps: dict[tuple[str, int], QPixmap] = {}
+        scale = self._tile_scale
+        for kind, variants in _STRUCTURE_VARIANTS.items():
+            for variant in range(variants):
+                pixmap = QPixmap(CELL_SIZE * scale, CELL_SIZE * scale)
+                pixmap.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.scale(scale, scale)
+                self._paint_structure(painter, kind, variant)
+                painter.end()
+                pixmaps[(kind, variant)] = pixmap
+        return pixmaps
+
+    def _paint_structure(self, painter: QPainter, kind: str, variant: int) -> None:
+        painter_name = {
+            WALL_KIND: "_paint_structure_wall",
+            PILLAR_KIND: "_paint_structure_pillar",
+            FLOOR_KIND: "_paint_structure_floor",
+            RUBBLE_KIND: "_paint_structure_rubble",
+        }.get(kind)
+        if painter_name is None:
+            raise ValueError(f"unknown structure block kind {kind!r}")
+        getattr(self, painter_name)(painter, variant)
+
+    def _draw_structure_chip(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        radius_x: float,
+        radius_y: float,
+        angle: float,
+        mid: str,
+        light: str,
+        dark: str,
+    ) -> None:
+        """Draw one weathered stone chip with a shadow and a lit facet."""
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(angle)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(18, 16, 12, 66))
+        painter.drawEllipse(QPointF(0.9, 1.5), radius_x * 1.02, radius_y * 0.92)
+        chip = QPainterPath(QPointF(-radius_x, radius_y * 0.20))
+        chip.lineTo(-radius_x * 0.72, -radius_y * 0.66)
+        chip.lineTo(-radius_x * 0.04, -radius_y)
+        chip.lineTo(radius_x * 0.80, -radius_y * 0.56)
+        chip.lineTo(radius_x, radius_y * 0.18)
+        chip.lineTo(radius_x * 0.42, radius_y * 0.92)
+        chip.lineTo(-radius_x * 0.36, radius_y * 0.86)
+        chip.closeSubpath()
+        painter.setPen(
+            QPen(
+                QColor(dark),
+                0.75,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QColor(mid))
+        painter.drawPath(chip)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(light))
+        facet = QPainterPath(QPointF(-radius_x * 0.58, -radius_y * 0.10))
+        facet.lineTo(-radius_x * 0.36, -radius_y * 0.62)
+        facet.lineTo(radius_x * 0.24, -radius_y * 0.66)
+        facet.lineTo(radius_x * 0.16, -radius_y * 0.16)
+        facet.lineTo(-radius_x * 0.14, radius_y * 0.10)
+        facet.closeSubpath()
+        painter.drawPath(facet)
+        painter.restore()
+
+    def _paint_structure_floor(self, painter: QPainter, variant: int) -> None:
+        """Low, walkable flagstone slabs with cracks, seams and dust."""
+        top_colors = ("#989181", "#9c9078", "#8c9187", "#978b72")
+        bottom_colors = ("#7a7462", "#7d715b", "#6d7167", "#776b54")
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(16, 14, 10, 46))
+        painter.drawRoundedRect(QRectF(3.4, 4.2, 25.4, 25.0), 2.6, 2.6)
+        gradient = QLinearGradient(0.0, 2.8, 0.0, 27.2)
+        gradient.setColorAt(0.0, QColor(top_colors[variant]))
+        gradient.setColorAt(1.0, QColor(bottom_colors[variant]))
+        outline = QPen(
+            QColor(55, 49, 38, 205),
+            0.85,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        crack_pen = QPen(
+            QColor(54, 47, 35, 165),
+            0.8,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        seam_pen = QPen(QColor(60, 52, 38, 110), 0.7)
+        highlight_pen = QPen(QColor(232, 222, 196, 70), 0.85)
+        if variant == 0:
+            painter.setPen(outline)
+            painter.setBrush(QBrush(gradient))
+            painter.drawRoundedRect(QRectF(2.6, 2.8, 24.8, 24.2), 2.6, 2.6)
+            painter.setPen(highlight_pen)
+            painter.drawLine(QPointF(5.2, 4.0), QPointF(24.4, 4.0))
+            painter.drawLine(QPointF(4.0, 5.8), QPointF(4.0, 24.2))
+            crack = QPainterPath(QPointF(18.4, 5.0))
+            crack.lineTo(QPointF(16.2, 11.8))
+            crack.lineTo(QPointF(19.0, 15.8))
+            crack.lineTo(QPointF(17.0, 22.6))
+            painter.setPen(crack_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(crack)
+            painter.setPen(seam_pen)
+            painter.drawLine(QPointF(5.2, 16.4), QPointF(13.0, 16.4))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(196, 174, 124, 55))
+            painter.drawEllipse(QPointF(10.0, 9.3), 4.2, 2.0)
+            painter.setBrush(QColor(72, 82, 62, 50))
+            painter.drawEllipse(QPointF(22.4, 23.2), 3.0, 1.6)
+        elif variant == 1:
+            painter.setPen(outline)
+            painter.setBrush(QBrush(gradient))
+            painter.drawRoundedRect(QRectF(2.8, 2.8, 24.4, 11.8), 2.2, 2.2)
+            painter.drawRoundedRect(QRectF(2.8, 16.2, 11.4, 10.8), 2.0, 2.0)
+            painter.drawRoundedRect(QRectF(15.6, 16.2, 11.6, 10.8), 2.0, 2.0)
+            painter.setPen(highlight_pen)
+            painter.drawLine(QPointF(5.0, 4.0), QPointF(25.0, 4.0))
+            painter.drawLine(QPointF(5.0, 17.2), QPointF(11.0, 17.2))
+            painter.setPen(seam_pen)
+            painter.drawLine(QPointF(6.2, 9.6), QPointF(11.8, 9.6))
+            painter.drawLine(QPointF(18.6, 22.0), QPointF(24.4, 22.0))
+            crack = QPainterPath(QPointF(19.4, 4.0))
+            crack.lineTo(QPointF(17.6, 8.4))
+            crack.lineTo(QPointF(19.2, 12.2))
+            painter.setPen(crack_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(crack)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(60, 70, 54, 55))
+            painter.drawEllipse(QPointF(8.4, 22.8), 3.4, 1.8)
+        elif variant == 2:
+            slab = QPainterPath(QPointF(2.8, 4.8))
+            slab.lineTo(QPointF(5.1, 2.8))
+            slab.lineTo(QPointF(27.4, 2.8))
+            slab.lineTo(QPointF(27.4, 18.8))
+            slab.lineTo(QPointF(19.4, 27.4))
+            slab.lineTo(QPointF(5.2, 27.4))
+            slab.lineTo(QPointF(2.8, 25.0))
+            slab.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QBrush(gradient))
+            painter.drawPath(slab)
+            painter.setPen(highlight_pen)
+            painter.drawLine(QPointF(6.0, 4.0), QPointF(25.8, 4.0))
+            painter.setPen(QPen(QColor(46, 40, 30, 165), 0.85))
+            painter.drawLine(QPointF(27.2, 18.8), QPointF(19.4, 27.2))
+            painter.setPen(seam_pen)
+            painter.drawLine(QPointF(7.4, 9.4), QPointF(14.8, 9.4))
+            painter.drawLine(QPointF(10.4, 9.6), QPointF(8.6, 21.4))
+            painter.setPen(crack_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            crack = QPainterPath(QPointF(20.6, 5.4))
+            crack.lineTo(QPointF(18.8, 10.0))
+            crack.lineTo(QPointF(21.2, 13.4))
+            painter.drawPath(crack)
+            self._draw_structure_chip(
+                painter, 24.6, 24.6, 2.7, 1.9, 24.0,
+                "#8f8875", "#b6ac92", "#4b4539",
+            )
+            self._draw_structure_chip(
+                painter, 21.4, 26.6, 1.5, 1.0, -18.0,
+                "#8f8875", "#b6ac92", "#4b4539",
+            )
+        else:
+            slab = QPainterPath(QPointF(2.8, 4.8))
+            slab.lineTo(QPointF(5.0, 2.8))
+            slab.lineTo(QPointF(27.2, 2.8))
+            slab.lineTo(QPointF(27.2, 24.0))
+            slab.lineTo(QPointF(24.2, 27.2))
+            slab.lineTo(QPointF(4.8, 27.2))
+            slab.lineTo(QPointF(2.8, 25.0))
+            slab.closeSubpath()
+            painter.setPen(outline)
+            painter.setBrush(QBrush(gradient))
+            painter.drawPath(slab)
+            painter.setPen(highlight_pen)
+            painter.drawLine(QPointF(6.0, 4.0), QPointF(25.0, 4.0))
+            crack = QPainterPath(QPointF(16.4, 3.6))
+            crack.lineTo(QPointF(13.6, 9.4))
+            crack.lineTo(QPointF(16.0, 14.6))
+            crack.lineTo(QPointF(13.2, 20.2))
+            crack.lineTo(QPointF(15.4, 26.6))
+            painter.setPen(crack_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(crack)
+            painter.setPen(seam_pen)
+            painter.drawLine(QPointF(6.2, 12.0), QPointF(11.0, 12.0))
+            painter.drawLine(QPointF(20.6, 17.0), QPointF(25.2, 17.0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(190, 164, 110, 55))
+            painter.drawEllipse(QPointF(22.4, 8.4), 3.4, 2.0)
+            painter.drawEllipse(QPointF(7.4, 22.6), 2.8, 1.6)
+        painter.restore()
+
+    def _paint_structure_rubble(self, painter: QPainter, variant: int) -> None:
+        """Walkable scattered stone chips, kept sparse enough to read as debris."""
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(196, 174, 124, 34))
+        painter.drawEllipse(QPointF(15.0, 19.0), 8.0, 4.0)
+        mid, light, dark = "#8b8472", "#b1a88f", "#4b4539"
+        chips = {
+            0: (
+                (9.0, 14.5, 4.8, 3.4, -16.0),
+                (19.0, 12.0, 3.2, 2.4, 22.0),
+                (21.0, 21.0, 2.6, 2.0, -8.0),
+                (12.5, 22.5, 1.9, 1.4, 32.0),
+            ),
+            1: (
+                (11.0, 15.0, 8.0, 5.2, 12.0),
+                (22.0, 9.6, 2.4, 1.7, -20.0),
+                (23.2, 21.0, 2.8, 2.0, 16.0),
+                (8.4, 24.0, 1.7, 1.2, -8.0),
+            ),
+            2: (
+                (6.0, 8.0, 3.1, 2.2, -22.0),
+                (15.0, 13.0, 2.0, 1.5, 18.0),
+                (22.0, 18.0, 3.4, 2.5, 8.0),
+                (10.0, 24.0, 1.7, 1.2, 30.0),
+                (25.0, 25.0, 1.5, 1.1, -12.0),
+            ),
+            3: (
+                (9.0, 11.0, 3.4, 2.4, -10.0),
+                (17.0, 17.0, 4.4, 3.2, 20.0),
+                (8.0, 22.0, 2.4, 1.7, 14.0),
+                (25.0, 9.0, 1.6, 1.2, -24.0),
+                (23.0, 26.0, 1.4, 1.0, 30.0),
+            ),
+        }
+        for cx, cy, radius_x, radius_y, angle in chips[variant % len(chips)]:
+            self._draw_structure_chip(
+                painter, cx, cy, radius_x, radius_y, angle, mid, light, dark
+            )
+        painter.restore()
+
+    def _paint_structure_wall(self, painter: QPainter, variant: int) -> None:
+        """Blocking wall segments: a thick stone slab, its face and masonry."""
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 11, 8, 80))
+        painter.drawRoundedRect(QRectF(2.4, 5.0, 26.6, 23.4), 2.8, 2.8)
+        front = QLinearGradient(0.0, 21.0, 0.0, 28.0)
+        front.setColorAt(0.0, QColor("#615947"))
+        front.setColorAt(1.0, QColor("#423c30"))
+        painter.setPen(
+            QPen(
+                QColor(38, 33, 25, 220),
+                0.9,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QBrush(front))
+        painter.drawRoundedRect(
+            QRectF(2.4, 21.0, 23.0 if variant == 1 else 25.2, 6.6), 1.8, 1.8
+        )
+        top_gradient = QLinearGradient(0.0, 3.2, 0.0, 22.0)
+        top_gradient.setColorAt(0.0, QColor("#968b72"))
+        top_gradient.setColorAt(0.55, QColor("#83785f"))
+        top_gradient.setColorAt(1.0, QColor("#746950"))
+        top_pen = QPen(
+            QColor(45, 39, 29, 235),
+            1.0,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        top = QPainterPath(QPointF(3.0, 3.4))
+        if variant == 0:
+            top.lineTo(QPointF(26.6, 3.4))
+            top.lineTo(QPointF(27.4, 4.6))
+            top.lineTo(QPointF(27.4, 20.8))
+            top.lineTo(QPointF(26.2, 22.0))
+            top.lineTo(QPointF(3.8, 22.0))
+            top.lineTo(QPointF(2.6, 20.8))
+            top.lineTo(QPointF(2.6, 4.6))
+        elif variant == 1:
+            top.lineTo(QPointF(21.6, 3.4))
+            top.lineTo(QPointF(24.8, 7.2))
+            top.lineTo(QPointF(23.2, 11.0))
+            top.lineTo(QPointF(25.6, 14.2))
+            top.lineTo(QPointF(23.8, 18.0))
+            top.lineTo(QPointF(25.0, 22.0))
+            top.lineTo(QPointF(3.8, 22.0))
+            top.lineTo(QPointF(2.6, 20.8))
+            top.lineTo(QPointF(2.6, 4.6))
+        else:
+            top.lineTo(QPointF(26.8, 3.4))
+            top.lineTo(QPointF(27.4, 4.6))
+            top.lineTo(QPointF(27.4, 16.0))
+            top.lineTo(QPointF(24.4, 18.0))
+            top.lineTo(QPointF(25.2, 22.0))
+            top.lineTo(QPointF(6.2, 22.0))
+            top.lineTo(QPointF(2.6, 18.6))
+            top.lineTo(QPointF(2.6, 4.6))
+        top.closeSubpath()
+        painter.setPen(top_pen)
+        painter.setBrush(QBrush(top_gradient))
+        painter.drawPath(top)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(196, 170, 112, 48))
+        painter.drawEllipse(QPointF(8.4, 6.4), 3.4, 1.3)
+        painter.setBrush(QColor(62, 72, 54, 54))
+        painter.drawEllipse(QPointF(21.0, 18.6), 2.8, 1.5)
+        seam_pen = QPen(QColor(55, 48, 36, 155), 0.75)
+        painter.setPen(seam_pen)
+        if variant == 0:
+            painter.drawLine(QPointF(4.0, 9.7), QPointF(26.0, 9.7))
+            painter.drawLine(QPointF(4.0, 15.9), QPointF(26.0, 15.9))
+            painter.drawLine(QPointF(10.2, 4.0), QPointF(10.2, 9.5))
+            painter.drawLine(QPointF(19.8, 4.0), QPointF(19.8, 9.5))
+            painter.drawLine(QPointF(15.2, 9.9), QPointF(15.2, 15.7))
+            painter.drawLine(QPointF(8.2, 16.1), QPointF(8.2, 21.4))
+            painter.drawLine(QPointF(19.4, 16.1), QPointF(19.4, 21.4))
+        elif variant == 1:
+            painter.drawLine(QPointF(4.0, 10.4), QPointF(23.4, 10.4))
+            painter.drawLine(QPointF(9.4, 4.0), QPointF(9.4, 10.2))
+            painter.drawLine(QPointF(17.2, 10.6), QPointF(17.2, 21.4))
+            painter.drawLine(QPointF(4.0, 16.4), QPointF(16.8, 16.4))
+        else:
+            painter.drawLine(QPointF(4.0, 9.8), QPointF(26.0, 9.8))
+            painter.drawLine(QPointF(4.0, 15.8), QPointF(24.2, 15.8))
+            painter.drawLine(QPointF(9.0, 4.0), QPointF(9.0, 9.6))
+            painter.drawLine(QPointF(20.2, 10.0), QPointF(20.2, 15.6))
+            painter.drawLine(QPointF(7.4, 16.0), QPointF(7.4, 21.0))
+            painter.drawLine(QPointF(16.4, 16.0), QPointF(16.4, 21.4))
+        painter.setPen(QPen(QColor(236, 224, 196, 85), 1.0))
+        painter.drawLine(
+            QPointF(3.6, 4.4), QPointF(21.2 if variant == 1 else 26.0, 4.4)
+        )
+        painter.drawLine(
+            QPointF(3.4, 5.4), QPointF(3.4, 18.4 if variant == 2 else 19.8)
+        )
+        if variant == 0:
+            crack = QPainterPath(QPointF(23.0, 10.2))
+            crack.lineTo(QPointF(21.6, 13.2))
+            crack.lineTo(QPointF(23.6, 15.4))
+            painter.setPen(
+                QPen(
+                    QColor(50, 44, 32, 165),
+                    0.8,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(crack)
+        elif variant == 1:
+            self._draw_structure_chip(
+                painter, 26.4, 11.6, 2.2, 1.5, 18.0,
+                "#8d8674", "#b3aa91", "#4b4539",
+            )
+            self._draw_structure_chip(
+                painter, 26.8, 18.6, 1.8, 1.2, -22.0,
+                "#8d8674", "#b3aa91", "#4b4539",
+            )
+            self._draw_structure_chip(
+                painter, 24.8, 25.8, 1.5, 1.0, 8.0,
+                "#8d8674", "#b3aa91", "#4b4539",
+            )
+        else:
+            crack = QPainterPath(QPointF(15.2, 3.8))
+            crack.lineTo(QPointF(13.4, 9.2))
+            crack.lineTo(QPointF(16.0, 13.8))
+            crack.lineTo(QPointF(14.2, 17.2))
+            crack.lineTo(QPointF(15.8, 21.6))
+            branch = QPainterPath(QPointF(16.0, 13.8))
+            branch.lineTo(QPointF(19.8, 16.4))
+            painter.setPen(
+                QPen(
+                    QColor(46, 40, 29, 190),
+                    0.9,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(crack)
+            painter.drawPath(branch)
+            self._draw_structure_chip(
+                painter, 26.0, 20.8, 2.0, 1.4, 22.0,
+                "#8d8674", "#b3aa91", "#4b4539",
+            )
+        painter.restore()
+
+    def _paint_structure_pillar(self, painter: QPainter, variant: int) -> None:
+        """Blocking columns: plinth, circular drum/fluting or a broken top."""
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 11, 8, 82))
+        painter.drawEllipse(QPointF(16.2, 16.6), 12.4, 9.8)
+        plinth_gradient = QLinearGradient(0.0, 2.8, 0.0, 27.4)
+        plinth_gradient.setColorAt(0.0, QColor("#8d8269"))
+        plinth_gradient.setColorAt(1.0, QColor("#5d5441"))
+        plinth = QPainterPath(QPointF(4.2, 2.8))
+        plinth.lineTo(QPointF(25.8, 2.8))
+        plinth.lineTo(QPointF(27.4, 4.6))
+        plinth.lineTo(QPointF(27.4, 25.6))
+        plinth.lineTo(QPointF(25.8, 27.4))
+        plinth.lineTo(QPointF(4.2, 27.4))
+        plinth.lineTo(QPointF(2.6, 25.6))
+        plinth.lineTo(QPointF(2.6, 4.6))
+        plinth.closeSubpath()
+        painter.setPen(
+            QPen(
+                QColor(43, 37, 28, 235),
+                1.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(QBrush(plinth_gradient))
+        painter.drawPath(plinth)
+        painter.setPen(QPen(QColor(60, 53, 40, 155), 0.8))
+        painter.setBrush(QColor(112, 103, 83, 120))
+        painter.drawRoundedRect(QRectF(5.4, 5.2, 19.2, 19.4), 1.6, 1.6)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 18, 13, 95))
+        painter.drawEllipse(QPointF(15.8, 16.6), 8.4, 8.0)
+        drum_gradient = QRadialGradient(QPointF(12.6, 11.6), 15.0, QPointF(12.6, 11.6))
+        drum_gradient.setColorAt(0.0, QColor("#b8ad8e"))
+        drum_gradient.setColorAt(0.55, QColor("#92876d"))
+        drum_gradient.setColorAt(1.0, QColor("#635b48"))
+        drum_pen = QPen(
+            QColor(43, 37, 28, 235),
+            1.1,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        if variant == 0:
+            painter.setPen(drum_pen)
+            painter.setBrush(QBrush(drum_gradient))
+            painter.drawEllipse(QPointF(15.2, 15.0), 8.4, 8.4)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(57, 50, 37, 175), 0.85))
+            painter.drawEllipse(QPointF(15.2, 15.0), 6.2, 6.2)
+            painter.setPen(QPen(QColor(57, 50, 37, 88), 0.7))
+            for index in range(8):
+                angle = index * math.pi / 4.0 + math.pi / 8.0
+                direction_x, direction_y = math.cos(angle), math.sin(angle)
+                painter.drawLine(
+                    QPointF(15.2 + direction_x * 3.3, 15.0 + direction_y * 3.3),
+                    QPointF(15.2 + direction_x * 6.0, 15.0 + direction_y * 6.0),
+                )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#b6aa8b"))
+            painter.drawEllipse(QPointF(15.2, 15.0), 2.9, 2.9)
+            painter.setBrush(QColor(70, 60, 45, 120))
+            painter.drawEllipse(QPointF(16.1, 15.8), 1.4, 1.1)
+            painter.setBrush(QColor(246, 234, 202, 62))
+            painter.drawEllipse(QPointF(11.2, 10.8), 2.3, 1.5)
+        else:
+            drum = QPainterPath(QPointF(15.2, 6.4))
+            drum.lineTo(QPointF(19.6, 7.4))
+            drum.lineTo(QPointF(22.0, 9.4))
+            drum.lineTo(QPointF(22.6, 12.4))
+            drum.lineTo(QPointF(21.0, 13.8))
+            drum.lineTo(QPointF(22.8, 15.2))
+            drum.lineTo(QPointF(21.4, 19.2))
+            drum.lineTo(QPointF(18.0, 22.4))
+            drum.lineTo(QPointF(14.0, 23.2))
+            drum.lineTo(QPointF(9.6, 21.6))
+            drum.lineTo(QPointF(7.4, 18.4))
+            drum.lineTo(QPointF(6.8, 14.2))
+            drum.lineTo(QPointF(8.2, 10.4))
+            drum.lineTo(QPointF(11.0, 7.4))
+            drum.closeSubpath()
+            painter.setPen(drum_pen)
+            painter.setBrush(QBrush(drum_gradient))
+            painter.drawPath(drum)
+            painter.setPen(
+                QPen(
+                    QColor(50, 43, 32, 180),
+                    0.8,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            crack = QPainterPath(QPointF(15.4, 14.6))
+            crack.lineTo(QPointF(16.0, 10.8))
+            crack.lineTo(QPointF(14.4, 7.6))
+            painter.drawPath(crack)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#b2a68a"))
+            painter.drawEllipse(QPointF(14.4, 15.6), 2.5, 2.4)
+            painter.setBrush(QColor(70, 60, 45, 125))
+            painter.drawEllipse(QPointF(15.2, 16.3), 1.2, 0.9)
+            painter.setBrush(QColor(246, 234, 202, 60))
+            painter.drawEllipse(QPointF(10.8, 11.4), 2.0, 1.3)
+            self._draw_structure_chip(
+                painter, 24.2, 10.2, 2.3, 1.5, 26.0,
+                "#8d8674", "#b3aa91", "#4b4539",
+            )
+            self._draw_structure_chip(
+                painter, 25.0, 19.6, 1.8, 1.2, -14.0,
+                "#8d8674", "#b3aa91", "#4b4539",
+            )
+            painter.setPen(
+                QPen(
+                    QColor(54, 46, 34, 150),
+                    0.8,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.drawLine(QPointF(22.4, 23.6), QPointF(20.6, 25.0))
+            painter.drawLine(QPointF(20.6, 25.0), QPointF(19.8, 26.6))
+        painter.setPen(QPen(QColor(240, 227, 198, 72), 1.0))
+        painter.drawLine(QPointF(5.4, 4.0), QPointF(24.6, 4.0))
+        painter.restore()
+
+    def _draw_structures(
+        self,
+        painter: QPainter,
+        camera_x: float,
+        camera_y: float,
+        offset_x: int,
+        offset_y: int,
+        cols: int,
+        rows: int,
+    ) -> None:
+        """Draw visible structure blocks in the terrain layer, under scenery."""
+        structures = getattr(self.world, "structures", None)
+        if not isinstance(structures, (tuple, list)) or not structures:
+            return
+        min_x = math.floor(camera_x) - 1
+        max_x = math.floor(camera_x) + cols + 1
+        min_y = math.floor(camera_y) - 1
+        max_y = math.floor(camera_y) + rows + 1
+        drawables: list[tuple[int, int, int, str, int]] = []
+        for block in structures:
+            kind = str(getattr(block, "kind", ""))
+            variants = _STRUCTURE_VARIANTS.get(kind)
+            if variants is None:
+                continue
+            try:
+                x = int(getattr(block, "x"))
+                y = int(getattr(block, "y"))
+                variant = int(getattr(block, "variant", 0))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if not (min_x <= x <= max_x and min_y <= y <= max_y):
+                continue
+            layer = 1 if kind in (WALL_KIND, PILLAR_KIND) else 0
+            drawables.append((layer, y, x, kind, variant % variants))
+        if not drawables:
+            return
+        drawables.sort()
+        painter.save()
+        painter.setClipRect(
+            QRectF(offset_x, offset_y, cols * CELL_SIZE, rows * CELL_SIZE)
+        )
+        for _layer, y, x, kind, variant in drawables:
+            pixmap = self._structure_pixmaps.get((kind, variant))
+            if pixmap is None or pixmap.isNull():
+                continue
+            target = QRectF(
+                offset_x + (x - camera_x) * CELL_SIZE,
+                offset_y + (y - camera_y) * CELL_SIZE,
+                CELL_SIZE,
+                CELL_SIZE,
+            )
+            painter.drawPixmap(
+                target,
+                pixmap,
+                QRectF(0.0, 0.0, pixmap.width(), pixmap.height()),
+            )
+        painter.restore()
+
     # -------------------------------------------------------------- world entities / creatures
 
     def _draw_scenery(
@@ -3894,6 +4637,11 @@ class GameCanvas(QWidget):
                 target.moveTo(offset_x + (col - frac_x) * CELL_SIZE, top)
                 painter.drawPixmap(target, pixmap, QRectF(0, 0, pixmap.width(), pixmap.height()))
         painter.restore()
+        # Ruin/structure blocks belong to the terrain layer: after the ground
+        # tiles and before the vignette, scenery, creatures and actors.
+        self._draw_structures(
+            painter, camera_x, camera_y, offset_x, offset_y, cols, rows
+        )
 
         player_screen_x, player_screen_y = cols // 2, rows // 2
         player_center_x = offset_x + (player_screen_x + 0.5) * CELL_SIZE
