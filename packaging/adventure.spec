@@ -19,6 +19,7 @@ hiddenimports = [
     "adventure.launcher",
     "adventure.ui",
     "adventure.api",
+    "adventure.accounts",
     "adventure.paths",
     "adventure.processes",
     "adventure.world_store",
