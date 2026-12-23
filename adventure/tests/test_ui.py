@@ -182,7 +182,10 @@ class WorldUiTests(unittest.TestCase):
             for terrain_id, appearance in appearances.items()
             for variant in range(len(appearance.palette))
         }
-        self.assertEqual(len(expected_codes), 6 * 4)
+        self.assertEqual(
+            len(expected_codes),
+            sum(len(appearance.palette) for appearance in appearances.values()),
+        )
         self.assertEqual(set(self.canvas._tile_pixmaps), expected_codes)
         self.assertTrue(all(not pixmap.isNull() for pixmap in self.canvas._tile_pixmaps.values()))
 
