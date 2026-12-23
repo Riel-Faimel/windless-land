@@ -36,7 +36,7 @@
 |---|---|
 | `adventure_login` | 用 `name`（账号昵称）和 `password` 登录。仅首次注册新账号时再传 `joinCode`（当前世界的 join code，由世界管理器显示）；已有账号省略 `joinCode`。成功后插件保存返回的 resume token（不保存密码）、绑定本对话并启动心跳。返回角色状态（含局部地图、图例、可见实体/生物摘要）。**没有 `adventure_join`，注册是唯一创建角色的方式。** |
 | `adventure_logout` | 立即隐藏当前账号角色、释放 controller、撤销 resume token，并删除本地凭据。角色状态保留在存档中；再次 `adventure_login` 可回来。 |
-| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离、局部地图和最近公共聊天上下文（`state.chat` 最新若干条，正序）；地图含树/碎石/木桩/树莓丛/兔/鸟/狐等标记、legend 和优先级，并附带可见实体/生物的计数、每种最近项与按距离排序的详情。 |
+| `adventure_get_state` | 读取自己的角色、世界中所有其他角色、方向/距离、局部地图和最近公共聊天上下文（`state.chat` 最新若干条，正序）；地图含树/碎石/木桩/树莓丛/兔/鸟/狐等标记、legend 和优先级，并附带可见实体/生物的计数、每种最近项与按距离排序的详情。若服务端提供 `solar`，还显示角色经度对应的本地太阳时、昼夜阶段和日照百分比。 |
 | `adventure_move` | 移动自己的角色。`dx`、`dy` 为 -1/0/1，`steps` 为 1–30；遇到地形或任何其他角色提前停下。返回状态同样含地图 legend 与可见实体/生物摘要。 |
 | `adventure_say` | 让自己的角色在窗口里显示一条对话气泡；消息也进入附近公共聊天，并向听得到的其他角色产生 `actor_said`（自己的发言不会给自己产生事件）。最多 160 个字符。 |
 | `adventure_interact` | 采集身边一个目标：与人类按 E 相同，从当前格开始按固定顺序检查相邻 8 格，采到第一个可用的花簇或树莓丛。返回采集结果（`item`/`count`/`source`）和物品栏摘要。 |
@@ -50,6 +50,7 @@
 
 `adventure_get_state`、`adventure_login` 和 `adventure_move` 返回的 state 都带局部地图；当前 v5 服务端的 state 顶层 `entities` / `creatures` 数组会画在地图上并在可见对象区列出（没有对象时显示 `none visible`）。state 顶层 `chat`（最多 50 条公共消息，正序）显示其中最新 8 条作为最近聊天上下文。
 
+- 当服务端的 state 顶层有有效的 `solar` 对象时，`formatState`（`adventure_get_state`、`adventure_login`、`adventure_move` 的文本）会在角色行后附一行，例如 `Local solar time: 12:34 (day), daylight 93%.`。该行只读显示 `localClock`、`period`（`night` / `twilight` / `day`）和 `daylight`（0–1 显示为百分比）；它表示角色经度（东西位置）对应的本地太阳时和日照，随经度变化，不是全局世界昼夜开关。旧服务端缺少 `solar`，或对象/字段类型、范围无效时，该行直接省略，其余输出不变，也不会抛错。
 - 图例：`A=you, H=other human, C=other AI, .=walkable, #=blocked, T=tree, R=rock, S=stump, B=raspberry bush (mature), b=raspberry bush (immature), r=rabbit, v=bird, f=fox, E=unknown entity, ?=unknown creature`。
 - 一格多对象时只画一个 glyph，优先级：`A > H > C > T > R > S > B > b > f > r > v > E > ?`。所有重叠对象仍会出现在详情列表里。
 - 地图上方的 `Visible entities & creatures` 段包含：按 kind 计数、每种 kind 的最近一项（坐标、`dx`/`dy`、切比雪夫距离、可用的 id），以及按距离从近到远排序的逐对象详情。树莓丛标为 `raspberry_bush (mature)` 或 `(immature)`，未成熟时带 `regrowAt`；`rock`/`stump` 是普通结构实体，不显示 mature/regrowAt 字段；未知/未来 kind 分别降级为 `E` / `?` 并保留原 kind 名称。实体 kind 大小写不敏感匹配已知类型，计数/详情使用规范的小写 kind 名称。
@@ -110,6 +111,7 @@
 - 当前 `worldId` 和 `actorId`；
 - 账号/角色状态（账号昵称、角色名、世界名）、resume token 仅本地保存（不保存密码）的说明、自动恢复/接管规则、心跳与 logout 语义；若有接管或自动恢复失败提示也会显示；
 - 可用工具、坐标约定、完整地图 legend（含树/碎石/木桩/树莓丛/兔/鸟/狐、未知 kind 的 `E`/`?` 降级）和格内优先级；
+- 状态文本可能显示本地太阳时/日照，并说明它随角色经度（东西位置）变化，而不是一个全局世界昼夜开关；
 - 当前角色的完整注意力/事件策略（`wakeAt`、旧 per-type 规则、`attentionRules`、`retentionMaxEvents`），包括默认人类 `actor_said` 规则；
 - 对话事件说明：会收到附近公共聊天的新消息（`actor_said`），默认附近人类发言 L2/normal 会唤醒，其他 AI 发言只记录；建议在合适时用 `adventure_say` 简短自然地回复（不是每条都必须回），可查看 `adventure_get_state` 的最近聊天或 `adventure_events` 的对话日志；
 - 注意力模型提醒：每个语义事件都会先写入持久化日志，低等级走脚本/记录、高等级才通知、L4 是 `[special]`；所有等级都能用 `adventure_events` 查看；不要把所有事件调成高等级，也不依赖逐次地形唤醒，可用定时器/调度或主动查日志稍后复查；

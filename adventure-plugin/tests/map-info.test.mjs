@@ -57,6 +57,23 @@ function creature(id, kind, x, y) {
   return { id, kind, x, y, variant: 0, facing: 'south', nextMoveAt: 0, sequence: 0 }
 }
 
+function solar(overrides = {}) {
+  return {
+    epoch: 1,
+    x: 1,
+    longitudeDegrees: 45,
+    longitudePeriodCells: 720,
+    dayLengthSeconds: 600,
+    phase: 0.5,
+    localHour: 12,
+    localClock: '12:00',
+    sunElevation: 1,
+    daylight: 1,
+    period: 'day',
+    ...overrides,
+  }
+}
+
 function mapBlock(text) {
   const lines = text.split('\n')
   const priorityIndex = lines.findIndex((line) => line.startsWith('Cell priority'))
@@ -466,4 +483,65 @@ test('control prompt documents the visible map legend and entity summary', () =>
   assert.match(prompt, /visible entities\/creatures section/)
   assert.match(prompt, /overlapping objects are all listed/)
   assert.match(prompt, /adventure_move:.*same map legend and visible entities\/creatures summary/)
+})
+
+test('formatState renders valid day, twilight and night solar data as one compact line', () => {
+  const cases = [
+    { period: 'night', localClock: '23:15', daylight: 0 },
+    { period: 'twilight', localClock: '05:40', daylight: 0.24 },
+    { period: 'day', localClock: '12:34', daylight: 0.93 },
+  ]
+  for (const { period, localClock, daylight } of cases) {
+    const text = formatState(baseState({
+      solar: solar({ period, localClock, daylight }),
+    }))
+    const line = `Local solar time: ${localClock} (${period}), daylight ${Math.round(daylight * 100)}%.`
+    assert.ok(text.split('\n').includes(line), `expected solar line: ${line}`)
+    // The line is additive: the map and visible-object section remain.
+    assert.ok(text.includes(`Legend: ${MAP_LEGEND}`))
+    assert.ok(text.includes('Visible entities & creatures: none visible.'))
+  }
+})
+
+test('missing or malformed solar data leaves formatState output unchanged', () => {
+  const state = baseState()
+  const baseline = formatState(state)
+  assert.equal(baseline.includes('Local solar time:'), false)
+  for (const value of [undefined, null, 'day', 42, true, [], {}]) {
+    assert.equal(formatState({ ...state, solar: value }), baseline)
+  }
+  const malformed = [
+    { localClock: '12:00', period: 'day' },
+    { localClock: '12:00', daylight: 0.5 },
+    { period: 'day', daylight: 0.5 },
+    { localClock: 'noon', period: 'day', daylight: 0.5 },
+    { localClock: '24:00', period: 'day', daylight: 0.5 },
+    { localClock: '12:60', period: 'day', daylight: 0.5 },
+    { localClock: 1230, period: 'day', daylight: 0.5 },
+    { localClock: '12:00', period: 'dusk', daylight: 0.5 },
+    { localClock: '12:00', period: 2, daylight: 0.5 },
+    { localClock: '12:00', period: 'day', daylight: NaN },
+    { localClock: '12:00', period: 'day', daylight: Infinity },
+    { localClock: '12:00', period: 'day', daylight: -0.01 },
+    { localClock: '12:00', period: 'day', daylight: 1.01 },
+    { localClock: '12:00', period: 'day', daylight: '0.5' },
+  ]
+  for (const value of malformed) {
+    const text = formatState({ ...state, solar: value })
+    assert.equal(text, baseline)
+    assert.equal(text.includes('undefined'), false)
+    assert.equal(text.includes('NaN'), false)
+  }
+})
+
+test('adventure_get_state snapshot includes the solar line when the view state provides solar', async () => {
+  const state = baseState({
+    solar: solar({ localClock: '12:34', period: 'day', daylight: 0.93 }),
+  })
+  const harness = makeToolHarness(state)
+  const got = await callTool(harness, 'adventure_get_state')
+  assert.ok(got.text.split('\n').includes('Local solar time: 12:34 (day), daylight 93%.'))
+  const description = harness.tools.get('adventure_get_state').description
+  assert.match(description, /local solar time/i)
+  assert.match(description, /longitude/)
 })
