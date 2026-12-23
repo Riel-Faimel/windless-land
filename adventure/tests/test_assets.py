@@ -206,17 +206,22 @@ class SpriteBankTests(unittest.TestCase):
             larger.terrain_image("grass", 0).size(),
             QSize(CELL_SIZE * 2, CELL_SIZE * 2),
         )
-        nearest = get_sprite_bank(cell_pixels=CELL_SIZE, sampling="nearest")
-        self.assertIsNot(nearest, first)
-        self.assertEqual(nearest.sampling, "nearest")
+        self.assertEqual(first.sampling, "nearest")
+        smooth = get_sprite_bank(cell_pixels=CELL_SIZE, sampling="smooth")
+        self.assertIsNot(smooth, first)
+        self.assertEqual(smooth.sampling, "smooth")
+        self.assertIsNot(smooth, get_sprite_bank(cell_pixels=CELL_SIZE))
         clear_sprite_cache()
         self.assertIsNot(get_sprite_bank(cell_pixels=CELL_SIZE), first)
 
     def test_sampling_mode_is_applied_to_scaled_images(self) -> None:
-        self.assertEqual(DEFAULT_SAMPLING, "smooth")
+        self.assertEqual(DEFAULT_SAMPLING, "nearest")
         self.assertEqual(set(SAMPLING_MODES), {"smooth", "nearest"})
-        smooth = SpriteBank(CELL_SIZE, sampling="smooth")
-        nearest = SpriteBank(CELL_SIZE, sampling="nearest")
+        # The shipped 60px sprites are exact 2x2 blocks, so at the 30px target
+        # smooth and nearest happen to agree.  Scale to a non-integer target to
+        # prove the two transform modes are actually wired to the loader.
+        smooth = SpriteBank(23, sampling="smooth")
+        nearest = SpriteBank(23, sampling="nearest")
         differs = False
         for style, variants in TERRAIN_SPRITE_VARIANTS.items():
             for variant in range(variants):

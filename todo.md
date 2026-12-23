@@ -1,16 +1,17 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（占位）均已完成并合入本地 main**；最终美术素材等用户选择，远端尚未同步最新 main。旧格式兼容代码与旧存档已清除；用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
+> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（Kenney CC0 最终美术）均已完成并合入本地 main**；最终美术已按用户选择 C1 落地（Kenney CC0 重上色像素画），远端尚未同步最新 main。旧格式兼容代码与旧存档已清除；用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
 > 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
 
 ## 2026-12-23 追加：PNG 资产、三地形、太阳纬度季节、压花修复
 
-- **PNG 精灵管线**：`adventure/assets/` 的 49 张 128×128 RGBA PNG 是静态地形（九种样式×4 变体=36）和结构方块（wall3/pillar2/floor4/rubble4=13）的唯一来源；当前全是沿用旧外观/简单生成的占位图，最终美术待用户选择。`adventure/sprites.py` 用 `importlib.resources` 校验/加载并按格像素预缩放缓存（默认 `smooth`，像素画应换 `nearest`），`paintEvent` 不读盘、缺图不回退程序化绘制；wheel、MANIFEST、PyInstaller 都已打包。旧程序化地形/结构 painter 已从 UI 删除（约 968 行）。
-- **三种新地形模块**：苔原（id 6，`tundra`，可走；低温带 + 坡地上限，base_weight 1.0），雪地（id 7，`snow`，可走；更严格的低温/雪线，base_weight 0.85），河滩（id 8，`riverbank`，可走；低洼、平坦、flow 适中且湿度高，base_weight 0.68）。都走 `TerrainSpec`/`TerrainModule`、有 4 个变体、`TerrainAppearance`、地图标签、预览符号和占位 PNG；`terrain-v2` 区块 schema 未变。河滩是场条件近似，不能保证与最终河流/溪流栅格相邻（选择器没有邻格条件）；结构仍只放 grass/wetland。
+- **PNG 精灵管线**：`adventure/assets/` 的 49 张 60×60 RGBA PNG 是静态地形（九种样式×4 变体=36）和结构方块（wall3/pillar2/floor4/rubble4=13）的唯一来源；最终美术取自 Kenney Roguelike/RPG pack（CC0 1.0），只裁切单格/花纹并压暗降饱和到现有游戏的暗苔绿/灰蓝雪/深青蓝水色域。`adventure/sprites.py` 用 `importlib.resources` 校验/加载并按格像素预缩放缓存（默认 `nearest`，16→30→60 最近邻），`paintEvent` 不读盘、缺图不回退程序化绘制；wheel、MANIFEST、PyInstaller 都已打包。旧程序化地形/结构 painter 已从 UI 删除（约 968 行）；来源格表/调色/许可/重建脚本在 `adventure/assets/README.md`、`adventure/assets/Kenney-License.txt` 与 `scripts/build-kenney-art.py`。
+- **三种新地形模块**：苔原（id 6，`tundra`，可走；低温带 + 坡地上限，base_weight 1.0），雪地（id 7，`snow`，可走；更严格的低温/雪线，base_weight 0.85），河滩（id 8，`riverbank`，可走；低洼、平坦、flow 适中且湿度高，base_weight 0.68）。都走 `TerrainSpec`/`TerrainModule`、有 4 个变体、`TerrainAppearance`、地图标签、预览符号和最终 Kenney CC0 重上色的 PNG；`terrain-v2` 区块 schema 未变。河滩是场条件近似，不能保证与最终河流/溪流栅格相邻（选择器没有邻格条件）；结构仍只放 grass/wetland。
 - **结构压花修复**：`World._clear_flowers_under_structures` 在每次区块填充时把结构格上的开花草地（variant 2）清为普通草地（variant 1）并移除对应 `_flower_regrowth` 计时；幂等、先于实体生成，存档/读档一致。结构不会改地形生成规则，仅清除覆盖格的花簇状态。
 - **太阳纬度与季节**：`LatitudeLayout.latitude_degrees_at(y)` 以种子布局的赤道/极地边界把 y 映到 [-90,90]（地图北面为正）；`solar.py` 加 `AXIAL_TILT_DEGREES=23.44`、`SOLAR_YEAR_DAYS=365.2422`（`SOLAR_YEAR_SECONDS = 1440*365.2422`），太阳高度 = 纬度/赤纬/时角几何公式；payload 增 `latitudeDegrees/seasonAngleDegrees/declinationDegrees/dayLengthHours/sunriseLocalHour/sunsetLocalHour`（极昼/极夜日出日落为 null）。经度时差不变，所有值派生不写存档；UI 提示/地图信息显示纬度与昼长。
-- **素材调研**：`docs/art/asset-candidates/REPORT.md` + `index.html` + 17 张官方预览图（untracked，调研用；不提交版权预览）。按像素/手绘/扁平/预渲染风格给 7 个主候选；推荐 A1 LPC（全包像素）、B1 CodeSpree + B3（现代厚涂）、C1 Kenney（CC0）。用户还没选最终画风。
+- **素材调研**：`docs/art/asset-candidates/REPORT.md` + `index.html` + 17 张官方预览图（untracked，调研用；不提交版权预览）。按像素/手绘/扁平/预渲染风格给 7 个主候选；推荐 A1 LPC（全包像素）、B1 CodeSpree + B3（现代厚涂）、C1 Kenney（CC0）。用户随后选定 C1 Kenney（CC0）；最终美术已落地（见下条）。
 - **验证**：`test_solar`+`test_latitude` 27 tests OK；地形模块/metadata/assets 38 tests OK 后合并三地形又修种子并重跑 29 tests OK；UI Tile/Solar/Structure/LocalMap/Chat/Input 35 tests OK；结构压花 3 tests OK（调整过与新地形相关的测试种子/选址）；`test_riverbank` 更新为合并全部地形后的种子 `riverbank-merge-11`。当前本地 main 已同步到 origin（docs/art 调研目录保持 untracked，不提交官方预览图）。
+- **最终美术（C1 Kenney）**：49 张 60×60 RGBA PNG 全部改为 Kenney Roguelike/RPG pack（CC0 1.0）的裁切、重上色与合成产物（只选用的单格/花纹，未打包整张素材表）；保留圆润花纹与描边，平均白天亮度与旧占位 PNG 对齐，夜色仍由现有太阳渐变叠加；`grass_2` 仍为开花变体、`grass_1` 无花；`DEFAULT_SAMPLING="nearest"`。许可文本 `adventure/assets/Kenney-License.txt`、来源格表/调色说明 `adventure/assets/README.md`、生成脚本 `scripts/build-kenney-art.py`。未改地形/结构/太阳/插件逻辑。
 
 ## 独立结构后置层（2026-12-23）
 

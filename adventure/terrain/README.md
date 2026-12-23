@@ -216,6 +216,6 @@ python -m unittest discover -s adventure/tests -v
 
 ## 显示与涉水
 
-`display/appearance.py` 只保存与 Qt 无关的元数据：每种地形的样式名、4 个 `(top, bottom)` 调色板和 `walk_animation_scale`。九种样式都有 4 个视觉变体，UI 按 `generator` 和 `terrain_id` 从 `adventure/assets/terrain/` 的 PNG 加载（当前为占位图），不包含地形规则。
+`display/appearance.py` 只保存与 Qt 无关的元数据：每种地形的样式名、4 个 `(top, bottom)` 调色板和 `walk_animation_scale`。九种样式都有 4 个视觉变体，UI 按 `generator` 和 `terrain_id` 从 `adventure/assets/terrain/` 的 PNG 加载（最终为 Kenney CC0 重上色的 60×60 像素 PNG），不包含地形规则。
 
 草地、河流、江、海洋、苔原、雪地、河滩的 `walk_animation_scale` 为 1.0；**湿地和小溪为 1.8**。客户端在角色移动路径上读取经过格子的地形，取最大的倍率来拉长行走动画时长并放慢步态相位。这个倍率**只影响客户端动画**：服务端的位置、移动结果和时序完全不变，湿地和小溪在服务端仍按普通可走地形处理。`world.py` 中的移动、碰撞和存档不读取显示元数据。
