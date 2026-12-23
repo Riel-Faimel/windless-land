@@ -26,6 +26,10 @@
  * @property {AdventureActor | null} self
  * @property {AdventureActor[]} actors
  * @property {{ x0: number, y0: number, width: number, height: number, tiles: number[][], walkable: boolean[][] }} view
+ * @property {{ right_hand: (object|null)[], left_hand: (object|null)[], backpack: (object|null)[] }} [inventory]
+ * @property {{ needs: { hydration: number, nutrition: number, bodyTemperatureC: number, energy: number, morale: number }, conditions: { key: string, name: string, phase: string }[], symptoms: string[] }} [body]
+ * @property {boolean} [resting]
+ * @property {{ id: string, x: number, y: number, expiresAt: number }[]} [campfires]
  *
  * @typedef {Object} AdventureService
  * @property {(input?: { signal?: AbortSignal }) => Promise<object>} worldInfo
@@ -39,6 +43,8 @@
  * @property {(input: { actorId: string, dx: number, dy: number, steps?: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { moved: number, blockedBy: object | null, generated: number }, state: AdventureState }>} move
  * @property {(input: { actorId: string, text: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ text: string }>} say
  * @property {(input: { actorId: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { collected: object | null, reason?: string }, inventory?: object, state: AdventureState }>} [interact]
+ * @property {(input: { actorId: string, hand: 'left' | 'right', slotIndex: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { used: boolean, item?: string, reason?: string }, inventory?: object, state: AdventureState }>} [useItem]
+ * @property {(input: { actorId: string, resting: boolean, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { resting: boolean, reason?: string, campfireId?: string }, state: AdventureState }>} [rest]
  * @property {(input: { actorId: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ inventory: object }>} [inventory]
  * @property {(input: { actorId: string, from: string, fromIndex: number, to: string, toIndex: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { moved: boolean }, inventory: object }>} [inventoryMove]
  */

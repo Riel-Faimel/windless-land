@@ -11,10 +11,13 @@ import {
 } from './adventure-policy.js'
 import { formatEventLogRecord } from './adventure-event-log.js'
 import {
+  describeBody,
   formatInteractResult,
   formatInventory,
   formatMoveResult,
+  formatRestResult,
   formatState,
+  formatUseItemResult,
   INVENTORY_SLOTS,
   MAP_CELL_PRIORITY,
   MAP_LEGEND,
@@ -48,6 +51,8 @@ export const ADVENTURE_TOOL_NAMES = Object.freeze([
   'adventure_move',
   'adventure_say',
   'adventure_interact',
+  'adventure_use_item',
+  'adventure_rest',
   'adventure_inventory',
   'adventure_events',
   'adventure_event_policy',
@@ -326,8 +331,8 @@ function loginArgs(args) {
 }
 
 function inventoryContainerArg(value, key) {
-  if (value === 'hotbar' || value === 'backpack') return value
-  throw new Error(`${key} must be "hotbar" or "backpack".`)
+  if (value === 'right_hand' || value === 'left_hand' || value === 'backpack') return value
+  throw new Error(`${key} must be "right_hand", "left_hand" or "backpack".`)
 }
 
 /**
@@ -353,6 +358,29 @@ function inventoryMoveArgs(args) {
   const fromSlot = integerArg(args, 'fromSlot', 1, INVENTORY_SLOTS[from])
   const toSlot = integerArg(args, 'toSlot', 1, INVENTORY_SLOTS[to])
   return { from, to, fromSlot, toSlot, fromIndex: fromSlot - 1, toIndex: toSlot - 1 }
+}
+
+function useItemArgs(args) {
+  const input = argObject(args)
+  for (const key of Object.keys(input)) {
+    if (!['hand', 'slot'].includes(key)) throw new Error(`unknown parameter "${key}".`)
+  }
+  if (input.hand !== 'left' && input.hand !== 'right') {
+    throw new Error('hand must be "left" or "right".')
+  }
+  const slot = integerArg(args, 'slot', 1, 3)
+  return { hand: input.hand, slot, slotIndex: slot - 1 }
+}
+
+function restArgs(args) {
+  const input = argObject(args)
+  for (const key of Object.keys(input)) {
+    if (key !== 'resting') throw new Error(`unknown parameter "${key}".`)
+  }
+  const value = input.resting
+  if (value === undefined || value === null) return { resting: undefined }
+  if (typeof value !== 'boolean') throw new Error('resting must be a boolean.')
+  return { resting: value }
 }
 
 function agentIdOf(exec) {
@@ -499,7 +527,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_get_state',
-    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). When the running world provides it, the state text also shows your character's local solar time, period (night/twilight/day), and daylight percentage; these follow your character's longitude (east-west position), not a single global world day/night flag. When the state includes visible ruin blocks (state.structures), a compact "Structure blocks in view:" line gives counts by kind (wall and pillar are blocking; floor and rubble are walkable) and the nearest block; these are independent ruins without quest, task or NPC meaning. Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
+    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). When the running world provides it, the state text also shows your character's local solar time, period (night/twilight/day), and daylight percentage; these follow your character's longitude (east-west position), not a single global world day/night flag. When body data is present, a single "Body:" line shows hydration, nutrition, temperature, energy and morale, any condition names and phases (for example 感冒), current symptoms, and whether you are resting. When the state includes visible ruin blocks (state.structures), a compact "Structure blocks in view:" line gives counts by kind (wall and pillar are blocking; floor and rubble are walkable) and the nearest block; these are independent ruins without quest, task or NPC meaning. Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
     parameters: {
       type: 'object',
       properties: {},
@@ -578,7 +606,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_interact',
-    description: 'Harvest one nearby resource with the same server command as pressing E in the game window: a flower cluster from flowering grass, or a raspberry bush when the running world provides one. The server checks your actor\'s current cell first, then the 8 adjacent cells in a fixed order, and collects the first available target. Your actor does not move. Returns what was collected (or that nothing was in reach) and your current inventory summary. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    description: 'Harvest a nearby resource or drink with the same server command as pressing E in the game window: a flower cluster from flowering grass, a raspberry bush, or a twig from a tree when the running world provides one; if no harvest is possible, fresh water in reach can be drunk to restore hydration. The server checks your actor\'s current cell first, then the 8 adjacent cells in a fixed order; berry and flower harvests come first, then a tree twig, then fresh-water drinking next to a river, stream or great river. Your actor does not move. Returns what was collected or drunk (or that nothing was in reach) and your current inventory summary. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {},
@@ -602,32 +630,120 @@ export function defineAdventureTools({
   })
 
   tools.push({
+    name: 'adventure_use_item',
+    description: 'Use one item from one of your hands with the server use_item command. hand is "left" or "right"; slot is 1-3 (1-based) within that hand. A 枯枝 (twig) builds a lit campfire on a free adjacent cell and consumes 3 twigs from your inventory; a 树莓 (raspberry) restores nutrition and hydration; a 花簇 (flower_cluster) restores morale. Successfully using an item ends resting. Returns the outcome, the refreshed inventory and the updated body line when available. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    parameters: {
+      type: 'object',
+      properties: {
+        hand: {
+          type: 'string',
+          enum: ['left', 'right'],
+          description: 'Hand holding the item to use.',
+        },
+        slot: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 3,
+          description: '1-based slot number in that hand, 1-3.',
+        },
+      },
+      required: ['hand', 'slot'],
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const { hand, slotIndex } = useItemArgs(args)
+      const agentId = requireAgent(exec)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
+      const bound = getServiceFor(agentId)
+      if (typeof bound.useItem !== 'function') {
+        throw new Error('This game adapter does not support using items.')
+      }
+      const outcome = await bound.useItem({
+        hand,
+        slotIndex,
+        signal: exec?.signal,
+      })
+      observeIfPossible(agentId, outcome.state, observeState)
+      const inventory = outcome.inventory ?? outcome.state?.inventory
+      const lines = [formatUseItemResult(outcome.result)]
+      if (inventory) lines.push('', formatInventory(inventory))
+      if (outcome.state) {
+        const body = describeBody(outcome.state.body, outcome.state.resting)
+        if (body) lines.push('', body)
+      }
+      return { text: lines.join('\n') }
+    },
+  })
+
+  tools.push({
+    name: 'adventure_rest',
+    description: 'Start, stop or toggle resting at a lit campfire. Pass resting=true to start resting (only possible within 2 tiles of a lit campfire; otherwise the server reports campfire_required and you stay not resting), resting=false to stop resting, or omit resting to toggle based on your current state. Resting improves energy and morale recovery. Returns the rest outcome and the updated body line when available. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    parameters: {
+      type: 'object',
+      properties: {
+        resting: {
+          type: 'boolean',
+          description: 'true to start resting, false to stop resting; omit to toggle from your current state.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(args, exec) {
+      const parsed = restArgs(args)
+      const agentId = requireAgent(exec)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
+      const bound = getServiceFor(agentId)
+      if (typeof bound.rest !== 'function') {
+        throw new Error('This game adapter does not support resting.')
+      }
+      let resting = parsed.resting
+      if (resting === undefined) {
+        if (typeof bound.getState !== 'function') {
+          throw new Error('This game adapter cannot read your current rest state; pass resting=true or resting=false.')
+        }
+        const current = await bound.getState({ signal: exec?.signal })
+        resting = current?.resting !== true
+      }
+      const outcome = await bound.rest({ resting, signal: exec?.signal })
+      observeIfPossible(agentId, outcome.state, observeState)
+      const lines = [formatRestResult(outcome.result, resting)]
+      if (outcome.state) {
+        const body = describeBody(outcome.state.body, outcome.state.resting)
+        if (body) lines.push('', body)
+      }
+      return { text: lines.join('\n') }
+    },
+  })
+
+  tools.push({
     name: 'adventure_inventory',
-    description: 'View or rearrange YOUR OWN inventory: a 9-slot hotbar and a 27-slot backpack. Slot numbers are 1-based (hotbar 1-9, backpack 1-27). Call with no arguments to view; to move one whole stack, pass all four of from, fromSlot, to and toSlot (for example {"from":"hotbar","fromSlot":1,"to":"backpack","toSlot":1}). Moving onto an empty slot transfers the stack; the same item merges up to the stack limit and any remainder stays at the source; a different item in the target slot is swapped. You cannot split a stack. Requires an active Adventure account login (adventure_login; a saved account is auto-resumed).',
+    description: 'View or rearrange YOUR OWN inventory: a 3-slot right hand (right_hand), a 3-slot left hand (left_hand) and a 27-slot backpack. Slot numbers are 1-based (right_hand and left_hand 1-3, backpack 1-27). Call with no arguments to view; to move one whole stack, pass all four of from, fromSlot, to and toSlot (for example {"from":"right_hand","fromSlot":1,"to":"backpack","toSlot":1}). Moving onto an empty slot transfers the stack; the same item merges up to the stack limit and any remainder stays at the source; a different item in the target slot is swapped. You cannot split a stack. Requires an active Adventure account login (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {
         from: {
           type: 'string',
-          enum: ['hotbar', 'backpack'],
-          description: 'Container to move from (hotbar has 9 slots, backpack has 27).',
+          enum: ['right_hand', 'left_hand', 'backpack'],
+          description: 'Container to move from: right_hand (right hand, 3 slots), left_hand (left hand, 3 slots) or backpack (27 slots).',
         },
         fromSlot: {
           type: 'integer',
           minimum: 1,
           maximum: 27,
-          description: '1-based source slot number (hotbar 1-9, backpack 1-27).',
+          description: '1-based source slot number (right_hand and left_hand 1-3, backpack 1-27).',
         },
         to: {
           type: 'string',
-          enum: ['hotbar', 'backpack'],
-          description: 'Destination container.',
+          enum: ['right_hand', 'left_hand', 'backpack'],
+          description: 'Destination container: right_hand, left_hand or backpack.',
         },
         toSlot: {
           type: 'integer',
           minimum: 1,
           maximum: 27,
-          description: '1-based destination slot number (hotbar 1-9, backpack 1-27).',
+          description: '1-based destination slot number (right_hand and left_hand 1-3, backpack 1-27).',
         },
       },
       additionalProperties: false,

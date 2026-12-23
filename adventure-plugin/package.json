@@ -2,7 +2,7 @@
   "name": "@local/yam-adventure",
   "version": "2.1.0",
   "private": true,
-  "description": "Let one or more AI agents play a shared local Adventure world through per-world accounts: adventure_login/adventure_logout, a plugin-local resume token (never a password), auto-resume of the same single character in new conversations, controller takeover without resume loops, account heartbeats, harvesting/inventory tools, graded attention events, fixed say/follow actions, and compact API v5 binary MessagePack observation streaming.",
+  "description": "Let one or more AI agents play a shared local Adventure world through per-world accounts: adventure_login/adventure_logout, a plugin-local resume token (never a password), auto-resume of the same single character in new conversations, controller takeover without resume loops, account heartbeats, survival/harvesting/inventory tools, graded attention events, fixed say/follow actions, and compact API v6 binary MessagePack observation streaming.",
   "type": "module",
   "exports": {
     ".": "./index.js",

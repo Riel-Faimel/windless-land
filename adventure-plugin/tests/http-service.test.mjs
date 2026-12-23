@@ -34,7 +34,7 @@ async function withServer(options, run) {
   }
 }
 
-test('adapter registers an API v5 account and uses its controller for actor commands', async () => {
+test('adapter registers an API v6 account and uses its controller for actor commands', async () => {
   await withServer({}, async ({ service, server, state }) => {
     const info = await service.worldInfo()
     assert.equal(info.worldId, WORLD_ID)
@@ -47,7 +47,7 @@ test('adapter registers an API v5 account and uses its controller for actor comm
       password: 'secret-password',
       owner: 'agent-1',
     })
-    assert.equal(registered.apiVersion, 5)
+    assert.equal(registered.apiVersion, 6)
     assert.equal(registered.created, true)
     assert.equal(registered.actor.actorId, 'ai-1')
     assert.equal(registered.resumeToken, 'resume-1')
@@ -278,7 +278,7 @@ test('adapter can discover a frozen build session from its fallback path', async
   }
 })
 
-test('missing or invalid session files produce clear errors and API v4 is rejected', async () => {
+test('missing or invalid session files produce clear errors and API v5 is rejected', async () => {
   const work = await makeCase()
   try {
     const missing = new AdventureHttpService({ sessionFile: join(work.dir, 'missing.json') })
@@ -293,7 +293,7 @@ test('missing or invalid session files produce clear errors and API v4 is reject
 
     const wrongApp = join(work.dir, 'wrong-app.json')
     await writeFile(wrongApp, JSON.stringify({
-      app: 'other', apiVersion: 5, port: 1, token: 'x', worldId: 'w', worldName: 'w',
+      app: 'other', apiVersion: 6, port: 1, token: 'x', worldId: 'w', worldName: 'w',
     }), 'utf8')
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: wrongApp }).worldInfo(),
@@ -309,17 +309,17 @@ test('missing or invalid session files produce clear errors and API v4 is reject
       /unsupported API version/,
     )
 
-    // The previous API v4 session file is deliberately no longer accepted.
+    // The previous API v5 session file is deliberately no longer accepted.
     const oldVersion = join(work.dir, 'old-version.json')
-    await writeSession(oldVersion, { port: 1, apiVersion: 4 })
+    await writeSession(oldVersion, { port: 1, apiVersion: 5 })
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: oldVersion }).worldInfo(),
-      /unsupported API version \(4\)/,
+      /unsupported API version \(5\)/,
     )
 
     const missingWorld = join(work.dir, 'missing-world.json')
     await writeFile(missingWorld, JSON.stringify({
-      app: 'yam-adventure', apiVersion: 5, port: 1, token: 'x',
+      app: 'yam-adventure', apiVersion: 6, port: 1, token: 'x',
     }), 'utf8')
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: missingWorld }).worldInfo(),
@@ -394,24 +394,25 @@ test('adapter sends inventory commands and returns authoritative inventory', asy
     }, { controllerOwner: 'agent-1' })
 
     const before = await bound.inventory()
-    assert.equal(before.inventory.hotbar.length, 9)
+    assert.equal(before.inventory.right_hand.length, 3)
+    assert.equal(before.inventory.left_hand.length, 3)
     assert.equal(before.inventory.backpack.length, 27)
 
     const harvested = await bound.interact()
     assert.equal(harvested.result.collected.item, 'flower_cluster')
-    assert.equal(harvested.inventory.hotbar[0].item, 'flower_cluster')
-    assert.equal(harvested.state.inventory.hotbar[0].item, 'flower_cluster')
+    assert.equal(harvested.inventory.right_hand[0].item, 'flower_cluster')
+    assert.equal(harvested.state.inventory.right_hand[0].item, 'flower_cluster')
 
     const moved = await bound.inventoryMove({
-      from: 'hotbar',
+      from: 'right_hand',
       fromIndex: 0,
-      to: 'backpack',
-      toIndex: 0,
+      to: 'left_hand',
+      toIndex: 1,
     })
     assert.equal(moved.result.moved, true)
-    assert.equal(moved.inventory.hotbar[0], null)
-    assert.equal(moved.inventory.backpack[0].item, 'flower_cluster')
-    assert.equal(state.inventory.backpack[0].item, 'flower_cluster')
+    assert.equal(moved.inventory.right_hand[0], null)
+    assert.equal(moved.inventory.left_hand[1].item, 'flower_cluster')
+    assert.equal(state.inventory.left_hand[1].item, 'flower_cluster')
 
     const commandRequests = server.requests.filter(
       (r) => r.url === '/api/actors/ai-1/commands',
@@ -422,10 +423,10 @@ test('adapter sends inventory commands and returns authoritative inventory', asy
     )
     assert.deepEqual(commandRequests[2].body, {
       action: 'inventory_move',
-      from: 'hotbar',
+      from: 'right_hand',
       fromIndex: 0,
-      to: 'backpack',
-      toIndex: 0,
+      to: 'left_hand',
+      toIndex: 1,
     })
     assert.ok(commandRequests.every((r) => r.authorization === `Bearer ${registered.token}`))
     assert.ok(commandRequests.every((r) => r.worldHeader === WORLD_ID))
@@ -445,6 +446,54 @@ test('adapter sends inventory commands and returns authoritative inventory', asy
         return true
       },
     )
+  })
+})
+
+test('adapter sends use_item and rest commands and returns refreshed state', async () => {
+  await withServer({}, async ({ service, server, state }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+
+    state.inventory.right_hand[1] = { item: 'raspberry', count: 2 }
+    const used = await bound.useItem({ hand: 'right', slotIndex: 1 })
+    assert.equal(used.result.used, true)
+    assert.equal(used.result.item, 'raspberry')
+    assert.deepEqual(used.result.effects, { nutrition: 8, hydration: 4 })
+    assert.equal(used.inventory.right_hand[1].count, 1)
+    assert.equal(used.state.inventory.right_hand[1].count, 1)
+    assert.equal(used.state.body.needs.hydration, 80)
+
+    const noCampfire = await bound.rest({ resting: true })
+    assert.deepEqual(noCampfire.result, { resting: false, reason: 'campfire_required' })
+    assert.equal(noCampfire.state.resting, false)
+
+    state.campfires = [{ id: 'campfire:1', x: 2, y: 0, expiresAt: 9999 }]
+    const resting = await bound.rest({ resting: true })
+    assert.equal(resting.result.resting, true)
+    assert.equal(resting.result.campfireId, 'campfire:1')
+    assert.equal(resting.state.resting, true)
+
+    const stopped = await bound.rest({ resting: false })
+    assert.equal(stopped.result.resting, false)
+    assert.equal(stopped.state.resting, false)
+
+    const commands = server.requests.filter((r) => r.url === '/api/actors/ai-1/commands')
+    assert.deepEqual(
+      commands.map((r) => r.body),
+      [
+        { action: 'use_item', hand: 'right', slot: 1 },
+        { action: 'rest', resting: true },
+        { action: 'rest', resting: true },
+        { action: 'rest', resting: false },
+      ],
+    )
+    assert.ok(commands.every((r) => r.authorization === `Bearer ${registered.token}`))
+    assert.ok(commands.every((r) => r.worldHeader === WORLD_ID))
   })
 })
 

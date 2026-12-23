@@ -2,8 +2,8 @@ import { readFile } from 'node:fs/promises'
 import { packWire, unpackWire, WIRE_CONTENT_TYPE } from './wire.js'
 
 const DEFAULT_TIMEOUT_MS = 8000
-const SUPPORTED_API_VERSIONS = new Set([5])
-const REQUIRED_API_VERSION = 5
+const SUPPORTED_API_VERSIONS = new Set([6])
+const REQUIRED_API_VERSION = 6
 
 const ACCOUNT_ERROR_GUIDANCE = {
   INVALID_JOIN_CODE: 'Check the current join code in the game\'s world manager. A join code is only for first-time registration; an existing account signs in with adventure_login without joinCode.',
@@ -45,7 +45,7 @@ function controllerStaleError() {
 }
 
 /**
- * Adapter for the loopback HTTP API exposed by the running Python game (API v5).
+ * Adapter for the loopback HTTP API exposed by the running Python game (API v6).
  *
  * World reads and watcher observations use the host token from the session
  * file. Actor operations need a controller token obtained from an account
@@ -80,7 +80,7 @@ export class AdventureHttpService {
       throw new Error(`The session file at ${file} does not belong to the Adventure game.`)
     }
     if (!SUPPORTED_API_VERSIONS.has(info.apiVersion)) {
-      throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}); this plugin requires API v5.`)
+      throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}); this plugin requires API v${REQUIRED_API_VERSION}.`)
     }
     if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535
       || typeof info.token !== 'string' || info.token === ''
@@ -692,6 +692,64 @@ export class AdventureHttpService {
     return { result, inventory: inventory ?? state.inventory, state }
   }
 
+  async useItem({
+    actorId,
+    controllerOwner = '',
+    hand,
+    slotIndex,
+    signal,
+    expectedWorldId,
+  } = {}) {
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'use_item', hand, slot: slotIndex },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
+    const result = response.result && typeof response.result === 'object'
+      ? response.result
+      : { used: false }
+    const inventory = response.inventory && typeof response.inventory === 'object'
+      ? response.inventory
+      : undefined
+    const state = await this.getState({ actorId, controllerOwner, expectedWorldId, signal })
+    return { result, inventory: inventory ?? state.inventory, state }
+  }
+
+  async rest({ actorId, controllerOwner = '', resting, signal, expectedWorldId } = {}) {
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'rest', resting },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
+    const result = response.result && typeof response.result === 'object'
+      ? response.result
+      : { resting: false }
+    const state = await this.getState({ actorId, controllerOwner, expectedWorldId, signal })
+    return { result, state }
+  }
+
   async inventory({ actorId, controllerOwner = '', signal, expectedWorldId } = {}) {
     const response = await this._withController(
       actorId, expectedWorldId, controllerOwner,
@@ -789,6 +847,18 @@ export function bindAdventureService(service, binding, { controllerOwner = '' } 
       controllerOwner,
     }),
     interact: (options = {}) => service.interact({
+      ...options,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
+    }),
+    useItem: (options = {}) => service.useItem({
+      ...options,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
+    }),
+    rest: (options = {}) => service.rest({
       ...options,
       actorId,
       expectedWorldId,
