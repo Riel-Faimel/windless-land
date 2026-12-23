@@ -8,6 +8,8 @@ export const TEST_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..
 export const HOST_TOKEN = 'host-token'
 export const CONTROLLER_TOKEN = 'controller-token'
 export const WORLD_ID = 'world-3'
+export const JOIN_CODE = 'join-code'
+export const STARTED_AT = 1000
 
 export function actor(actorId, kind, name, x, y) {
   return { actorId, kind, name, x, y, steps: 0, chunkX: 0, chunkY: 0, speech: null }
@@ -119,15 +121,28 @@ export async function makeCase() {
   return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) }
 }
 
-export async function writeSession(sessionFile, { port, apiVersion = 4 }) {
+export async function writeSession(sessionFile, {
+  port,
+  apiVersion = 5,
+  startedAt = STARTED_AT,
+  token = HOST_TOKEN,
+  worldId = WORLD_ID,
+  worldName = 'mock world',
+} = {}) {
   await writeFile(sessionFile, JSON.stringify({
     app: 'yam-adventure',
     apiVersion,
     host: '127.0.0.1',
     port,
-    token: HOST_TOKEN,
-    worldId: WORLD_ID,
-    worldName: 'mock world',
+    token,
+    pid: 4242,
+    startedAt,
+    worldId,
+    worldName,
+    generator: 'mock-gen',
+    seed: 'mock-seed',
+    joinCode: JOIN_CODE,
+    presenceGraceSeconds: 30,
   }), 'utf8')
 }
 
@@ -170,93 +185,347 @@ function moveMockStack(inventory, { from, fromIndex, to, toIndex }) {
   return { moved: true, inventory: next }
 }
 
-export function makeStatefulHandler() {
+/**
+ * In-memory API v5 world with per-world accounts, a single AI character per
+ * account, rotating resume tokens, controllers and presence expiry. Account
+ * characters are never available through host-token `/api/controllers`.
+ */
+export function makeStatefulHandler({ presenceGraceMs = 30_000 } = {}) {
   const state = {
-    controllerValid: true,
-    self: actor('ai-1', 'ai', 'DeepSeek', 1, 0),
+    worldId: WORLD_ID,
+    joinCode: JOIN_CODE,
     inventory: canonicalInventory(),
+    accounts: new Map(),
+    actorSeq: 0,
+    controllerSeq: 0,
+    resumeSeq: 0,
+    self: actor('ai-1', 'ai', 'DeepSeek', 1, 0),
+    joinCodeAttempts: 0,
+    heartbeatRequests: 0,
+    resumeRequests: 0,
+    controllerClaimRequests: 0,
   }
-  const handler = (request) => {
-    const parsed = new URL(request.url, 'http://127.0.0.1')
-    if (parsed.pathname === '/api/world') {
-      if (request.authorization !== `Bearer ${HOST_TOKEN}`) {
-        return { status: 401, body: { ok: false, error: { code: 'UNAUTHORIZED', message: 'bad host token' } } }
-      }
-      return { body: { ok: true, world: { worldId: WORLD_ID, worldName: 'mock world', actors: sampleState(state.self).actors } } }
+
+  function issueController(account) {
+    state.controllerSeq += 1
+    const reclaimed = Boolean(account.controllerToken)
+    const token = state.controllerSeq === 1
+      ? CONTROLLER_TOKEN
+      : `controller-token-${state.controllerSeq}`
+    account.controllerToken = token
+    account.controllerId = `ctrl-${state.controllerSeq}`
+    account.reclaimedLast = reclaimed
+    return token
+  }
+
+  function accountResponse(account, { created = false } = {}) {
+    return {
+      ok: true,
+      apiVersion: 5,
+      token: account.controllerToken,
+      controllerId: account.controllerId,
+      resumeToken: account.resumeToken,
+      resumeRevision: account.resumeRevision,
+      actor: account.actor,
+      created,
+      reclaimed: Boolean(account.reclaimedLast),
+      worldId: WORLD_ID,
+      worldName: 'mock world',
+      generator: 'mock-gen',
+      seed: 'mock-seed',
+      revision: 3,
     }
-    if (parsed.pathname === '/api/controllers' && request.method === 'POST') {
-      if (request.authorization !== `Bearer ${HOST_TOKEN}`) {
-        return { status: 401, body: { ok: false, error: { code: 'UNAUTHORIZED', message: 'bad host token' } } }
+  }
+
+  function accountForToken(authorization) {
+    if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) return null
+    const token = authorization.slice('Bearer '.length)
+    for (const account of state.accounts.values()) {
+      if (account.controllerToken && account.controllerToken === token) return account
+    }
+    return null
+  }
+
+  function accountForName(name) {
+    return typeof name === 'string' ? state.accounts.get(name.trim().toLowerCase()) : undefined
+  }
+
+  function expirePresence() {
+    if (!Number.isFinite(presenceGraceMs) || presenceGraceMs < 0) return
+    const now = Date.now()
+    for (const account of state.accounts.values()) {
+      if (!account.online) continue
+      if (account.lastSeen !== null && now - account.lastSeen >= presenceGraceMs) {
+        account.online = false
+        account.lastSeen = null
       }
-      if (request.body.actorId && request.body.actorId !== 'ai-1') {
-        return { status: 404, body: { ok: false, error: { code: 'ACTOR_NOT_FOUND', message: 'missing actor' } } }
+    }
+  }
+
+  function touchPresence(account) {
+    if (!account.online) return
+    account.lastSeen = Date.now()
+  }
+
+  function visibleActors() {
+    const actors = [actor('human-1', 'human', 'Human', 0, 0)]
+    for (const account of state.accounts.values()) {
+      if (account.online) actors.push(account.actor)
+    }
+    return actors
+  }
+
+  function stateFor(account) {
+    const next = sampleState(account.actor, state.inventory)
+    next.actors = visibleActors()
+    return next
+  }
+
+  function setSelf(account) {
+    state.self = account.actor
+  }
+
+  function error(status, code, message) {
+    return { status, body: { ok: false, error: { code, message } } }
+  }
+
+  const handler = async (request) => {
+    expirePresence()
+    const parsed = new URL(request.url, 'http://127.0.0.1')
+    const path = parsed.pathname
+    const body = request.body || {}
+    const isHost = request.authorization === `Bearer ${HOST_TOKEN}`
+
+    if (path === '/api/accounts/register' && request.method === 'POST') {
+      const allowed = ['joinCode', 'name', 'password', 'kind']
+      if (!allowed.every((key) => key in body)) {
+        return error(400, 'INVALID_REQUEST', `account fields missing: ${allowed.filter((key) => !(key in body)).join(', ')}`)
       }
-      state.controllerValid = true
+      state.joinCodeAttempts += 1
+      if (body.joinCode !== state.joinCode) {
+        return error(403, 'INVALID_JOIN_CODE', 'The join code is invalid for this server.')
+      }
+      if (typeof body.name !== 'string' || body.name.trim() === ''
+        || typeof body.password !== 'string' || body.password.length < 4) {
+        return error(400, 'INVALID_REQUEST', 'name and password are required.')
+      }
+      if (accountForName(body.name)) {
+        return error(409, 'ACCOUNT_EXISTS', `Account '${body.name.trim()}' already exists.`)
+      }
+      state.actorSeq += 1
+      const account = {
+        name: body.name.trim(),
+        password: body.password,
+        actor: actor(`ai-${state.actorSeq}`, 'ai', body.name.trim(), 1, 0),
+        resumeToken: null,
+        resumeRevision: 1,
+        controllerToken: null,
+        controllerId: null,
+        online: false,
+        lastSeen: null,
+        kind: body.kind || 'ai',
+      }
+      state.resumeSeq += 1
+      account.resumeToken = `resume-${state.resumeSeq}`
+      issueController(account)
+      account.online = true
+      account.lastSeen = Date.now()
+      state.accounts.set(account.name.toLowerCase(), account)
+      setSelf(account)
+      return { status: 201, body: accountResponse(account, { created: true }) }
+    }
+
+    if (path === '/api/accounts/login' && request.method === 'POST') {
+      const account = accountForName(body.name)
+      if (!account || body.password !== account.password) {
+        return error(401, 'INVALID_CREDENTIALS', 'Invalid account name or password.')
+      }
+      state.resumeSeq += 1
+      account.resumeToken = `resume-${state.resumeSeq}`
+      account.resumeRevision += 1
+      issueController(account)
+      account.online = true
+      account.lastSeen = Date.now()
+      setSelf(account)
+      return { body: accountResponse(account) }
+    }
+
+    if (path === '/api/accounts/resume' && request.method === 'POST') {
+      state.resumeRequests += 1
+      let account = null
+      for (const candidate of state.accounts.values()) {
+        if (candidate.resumeToken && candidate.resumeToken === body.resumeToken) account = candidate
+      }
+      if (!account) {
+        return error(401, 'INVALID_RESUME_TOKEN', 'Resume token is invalid or has been revoked.')
+      }
+      issueController(account)
+      account.online = true
+      account.lastSeen = Date.now()
+      setSelf(account)
+      return { body: accountResponse(account) }
+    }
+
+    if (path === '/api/accounts/heartbeat' && request.method === 'POST') {
+      state.heartbeatRequests += 1
+      if (isHost) return error(403, 'FORBIDDEN', 'This route requires a controller token.')
+      const account = accountForToken(request.authorization)
+      if (!account) return error(401, 'UNAUTHORIZED', 'Missing or invalid token.')
+      const restored = !account.online
+      account.online = true
+      account.lastSeen = Date.now()
       return {
         body: {
           ok: true,
-          controllerId: 'ctrl-1',
-          token: CONTROLLER_TOKEN,
-          actor: state.self,
-          created: !request.body.actorId,
-          reclaimed: Boolean(request.body.actorId),
-          worldId: WORLD_ID,
-          worldName: 'mock world',
+          heartbeat: true,
+          actorId: account.actor.actorId,
+          actor: account.actor,
+          restored,
+          generated: 0,
+          resumeRevision: account.resumeRevision,
+          revision: 3,
         },
       }
     }
-    const controller = request.authorization === `Bearer ${CONTROLLER_TOKEN}`
-    if (parsed.pathname === '/api/world/view') {
-      if (!controller || !state.controllerValid) {
-        return { status: 401, body: { ok: false, error: { code: 'UNAUTHORIZED', message: 'bad controller' } } }
+
+    if (path === '/api/accounts/logout' && request.method === 'POST') {
+      if (isHost) return error(403, 'FORBIDDEN', 'This route requires a controller token.')
+      const account = accountForToken(request.authorization)
+      if (!account) return error(401, 'UNAUTHORIZED', 'Missing or invalid token.')
+      account.online = false
+      account.lastSeen = null
+      account.controllerToken = null
+      account.controllerId = null
+      account.resumeToken = null
+      account.resumeRevision += 1
+      return {
+        body: {
+          ok: true,
+          loggedOut: true,
+          actorId: account.actor.actorId,
+          resumeRevision: account.resumeRevision,
+        },
       }
-      if (request.worldHeader && request.worldHeader !== WORLD_ID) {
-        return { status: 409, body: { ok: false, error: { code: 'WORLD_MISMATCH', message: 'wrong world' } } }
-      }
-      return { body: { ok: true, state: sampleState(state.self, state.inventory) } }
     }
-    if (parsed.pathname === '/api/world/observe') {
-      return { body: { ok: true, changed: true, observation: sampleState(state.self, state.inventory) } }
+
+    if (path === '/api/controllers') {
+      state.controllerClaimRequests += 1
+      return error(403, 'ACCOUNT_REQUIRED', 'Account actors must use account login.')
     }
-    if (parsed.pathname.startsWith('/api/actors/') && parsed.pathname.endsWith('/commands')) {
-      if (!controller || !state.controllerValid) {
-        return { status: 401, body: { ok: false, error: { code: 'UNAUTHORIZED', message: 'bad controller' } } }
+
+    if (path === '/api/world' && request.method === 'GET') {
+      if (!isHost) return error(401, 'UNAUTHORIZED', 'bad host token')
+      return {
+        body: {
+          ok: true,
+          world: {
+            worldId: WORLD_ID,
+            worldName: 'mock world',
+            actors: visibleActors(),
+          },
+        },
       }
+    }
+
+    if (path === '/api/world/view' && request.method === 'GET') {
+      if (isHost) return error(403, 'FORBIDDEN', 'This route requires a controller token.')
+      const account = accountForToken(request.authorization)
+      if (!account) return error(401, 'UNAUTHORIZED', 'Missing or invalid token.')
       if (request.worldHeader && request.worldHeader !== WORLD_ID) {
-        return { status: 409, body: { ok: false, error: { code: 'WORLD_MISMATCH', message: 'wrong world' } } }
+        return error(409, 'WORLD_MISMATCH', 'wrong world')
       }
-      if (request.body.action === 'move') {
-        state.self = {
-          ...state.self,
-          x: state.self.x + request.body.dx * (request.body.steps || 1),
-          y: state.self.y + request.body.dy * (request.body.steps || 1),
-        }
+      if (!account.online) {
+        return error(409, 'ACCOUNT_OFFLINE', 'Account actor is offline; login, resume, or heartbeat first.')
+      }
+      const center = parsed.searchParams.get('center')
+      if (center !== account.actor.actorId) {
+        return error(403, 'FORBIDDEN', 'A controller may view only its own actor.')
+      }
+      touchPresence(account)
+      return { body: { ok: true, state: stateFor(account) } }
+    }
+
+    if (path === '/api/world/observe' && request.method === 'GET') {
+      const waitMs = Number(parsed.searchParams.get('waitMs') || 0)
+      if (Number.isFinite(waitMs) && waitMs > 0) {
+        // Mimic the server's long poll (shortened) so the watcher does not spin.
+        await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 50)))
+      }
+      const center = parsed.searchParams.get('center')
+      const account = Array.from(state.accounts.values()).find((candidate) => candidate.actor.actorId === center)
+      if (!account || !account.online) {
         return {
           body: {
             ok: true,
-            actorId: 'ai-1',
-            action: 'move',
-            result: { moved: request.body.steps || 1, blockedBy: null, generated: 0 },
-            actor: state.self,
+            changed: true,
+            observation: {
+              worldId: WORLD_ID,
+              worldName: 'mock world',
+              seed: 'mock-seed',
+              revision: 3,
+              generatedChunks: 2,
+              selfActorId: null,
+              self: null,
+              actors: visibleActors(),
+              chat: [],
+              inventory: null,
+              entities: [],
+              creatures: [],
+              radius: 2,
+              area: null,
+            },
           },
         }
       }
-      if (request.body.action === 'say') {
-        state.self = { ...state.self, speech: request.body.text }
-        return { body: { ok: true, actorId: 'ai-1', action: 'say', text: request.body.text } }
+      return { body: { ok: true, changed: true, observation: stateFor(account) } }
+    }
+
+    if (path.startsWith('/api/actors/') && path.endsWith('/commands') && request.method === 'POST') {
+      if (isHost) return error(403, 'FORBIDDEN', 'This route requires a controller token.')
+      const account = accountForToken(request.authorization)
+      if (!account) return error(401, 'UNAUTHORIZED', 'Missing or invalid token.')
+      if (request.worldHeader && request.worldHeader !== WORLD_ID) {
+        return error(409, 'WORLD_MISMATCH', 'wrong world')
       }
-      if (request.body.action === 'interact') {
+      if (!account.online) {
+        return error(409, 'ACCOUNT_OFFLINE', 'Account actor is offline; login, resume, or heartbeat first.')
+      }
+      touchPresence(account)
+      const updateActor = (patch) => {
+        account.actor = { ...account.actor, ...patch }
+        if (state.self.actorId === account.actor.actorId) state.self = account.actor
+      }
+      if (body.action === 'move') {
+        updateActor({
+          x: account.actor.x + body.dx * (body.steps || 1),
+          y: account.actor.y + body.dy * (body.steps || 1),
+        })
+        return {
+          body: {
+            ok: true,
+            actorId: account.actor.actorId,
+            action: 'move',
+            result: { moved: body.steps || 1, blockedBy: null, generated: 0 },
+            actor: account.actor,
+          },
+        }
+      }
+      if (body.action === 'say') {
+        updateActor({ speech: body.text })
+        return { body: { ok: true, actorId: account.actor.actorId, action: 'say', text: body.text } }
+      }
+      if (body.action === 'interact') {
         state.inventory = addMockItem(state.inventory, 'flower_cluster', 1)
         return {
           body: {
             ok: true,
-            actorId: 'ai-1',
+            actorId: account.actor.actorId,
             action: 'interact',
             result: {
               collected: {
                 item: 'flower_cluster',
                 count: 1,
-                source: { kind: 'flower', x: state.self.x, y: state.self.y },
+                source: { kind: 'flower', x: account.actor.x, y: account.actor.y },
               },
             },
             revision: 4,
@@ -264,24 +533,24 @@ export function makeStatefulHandler() {
           },
         }
       }
-      if (request.body.action === 'inventory') {
+      if (body.action === 'inventory') {
         return {
           body: {
             ok: true,
-            actorId: 'ai-1',
+            actorId: account.actor.actorId,
             action: 'inventory',
             revision: 4,
             inventory: state.inventory,
           },
         }
       }
-      if (request.body.action === 'inventory_move') {
-        const outcome = moveMockStack(state.inventory, request.body)
+      if (body.action === 'inventory_move') {
+        const outcome = moveMockStack(state.inventory, body)
         state.inventory = outcome.inventory
         return {
           body: {
             ok: true,
-            actorId: 'ai-1',
+            actorId: account.actor.actorId,
             action: 'inventory_move',
             result: { moved: outcome.moved },
             revision: 5,
@@ -290,10 +559,8 @@ export function makeStatefulHandler() {
         }
       }
     }
-    if (parsed.pathname === '/api/controllers/release') {
-      return { body: { ok: true, released: true } }
-    }
-    return { status: 404, body: { ok: false, error: { code: 'NOT_FOUND', message: 'unknown' } } }
+
+    return error(404, 'NOT_FOUND', 'unknown')
   }
   return { handler, state }
 }

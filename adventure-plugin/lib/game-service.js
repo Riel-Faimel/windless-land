@@ -31,8 +31,11 @@
  * @property {(input?: { signal?: AbortSignal }) => Promise<object>} worldInfo
  * @property {(input?: { actorId: string, width?: number, height?: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<AdventureState>} getState
  * @property {(input?: { actorId: string, radius?: number, waitMs?: number, sinceRevision?: number | null, signal?: AbortSignal }) => Promise<{ observation: object, changed: boolean, longPoll: boolean }>} observe
- * @property {(input?: { kind?: string, name?: string, spawnNearActorId?: string, signal?: AbortSignal }) => Promise<object>} joinNew
- * @property {(input?: { actorId: string, kind?: string, name?: string, rename?: boolean, force?: boolean, expectedWorldId?: string, signal?: AbortSignal }) => Promise<object>} claimActor
+ * @property {(input?: { name: string, password: string, owner?: string, signal?: AbortSignal }) => Promise<object>} loginAccount
+ * @property {(input?: { joinCode: string, name: string, password: string, kind?: string, owner?: string, signal?: AbortSignal }) => Promise<object>} registerAccount
+ * @property {(input?: { resumeToken: string, owner?: string, signal?: AbortSignal }) => Promise<object>} resumeAccount
+ * @property {(input?: { owner?: string, actorId?: string, signal?: AbortSignal }) => Promise<object>} logoutAccount
+ * @property {(input?: { owner?: string, actorId?: string, expectedWorldId?: string, signal?: AbortSignal }) => Promise<object>} heartbeatAccount
  * @property {(input: { actorId: string, dx: number, dy: number, steps?: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { moved: number, blockedBy: object | null, generated: number }, state: AdventureState }>} move
  * @property {(input: { actorId: string, text: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ text: string }>} say
  * @property {(input: { actorId: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { collected: object | null, reason?: string }, inventory?: object, state: AdventureState }>} [interact]
@@ -46,8 +49,11 @@ export const ADVENTURE_SERVICE_METHODS = Object.freeze([
   'observe',
   'move',
   'say',
-  'joinNew',
-  'claimActor',
+  'registerAccount',
+  'loginAccount',
+  'resumeAccount',
+  'logoutAccount',
+  'heartbeatAccount',
 ])
 
 /**

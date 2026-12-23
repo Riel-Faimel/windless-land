@@ -2,19 +2,56 @@ import { readFile } from 'node:fs/promises'
 import { packWire, unpackWire, WIRE_CONTENT_TYPE } from './wire.js'
 
 const DEFAULT_TIMEOUT_MS = 8000
-const SUPPORTED_API_VERSIONS = new Set([4])
+const SUPPORTED_API_VERSIONS = new Set([5])
+const REQUIRED_API_VERSION = 5
 
-function controllerKey(worldId, actorId) {
-  return `${worldId}\u0000${actorId}`
+const ACCOUNT_ERROR_GUIDANCE = {
+  INVALID_JOIN_CODE: 'Check the current join code in the game\'s world manager. A join code is only for first-time registration; an existing account signs in with adventure_login without joinCode.',
+  ACCOUNT_EXISTS: 'That nickname already has an account in this world. Call adventure_login without joinCode to sign in with its password.',
+  INVALID_CREDENTIALS: 'Check the account nickname and password. Accounts are per world; call adventure_login without joinCode for an existing account.',
+  INVALID_RESUME_TOKEN: 'The resume credential is no longer valid (it may have been revoked by logout or replaced by a password login). Call adventure_login with the nickname and password.',
+  ACCOUNT_OFFLINE: 'The account character is offline. Call adventure_login to sign in again; the plugin heartbeat normally restores it automatically.',
+  ACCOUNT_REQUIRED: 'This operation needs an active account controller. Call adventure_login to sign in or register.',
+  UNAUTHORIZED: 'The controller token is no longer valid (for example after a game restart or another conversation took control). Call adventure_login to sign in again and retake control.',
+  ACTOR_NOT_FOUND: 'The bound character is not present in this world. Call adventure_login to sign in or register; the plugin never creates a new character automatically.',
+}
+
+function accountGuidance(code) {
+  return ACCOUNT_ERROR_GUIDANCE[code] || ''
+}
+
+function controllerKey(owner, worldId, actorId) {
+  return `${owner || ''}\u0000${worldId}\u0000${actorId}`
+}
+
+function sameServerInstance(grant, session) {
+  if (!grant || grant.sessionToken !== session.token) return false
+  if (grant.serverStartedAt !== null && grant.serverStartedAt !== undefined
+    && session.startedAt !== undefined && session.startedAt !== null
+    && grant.serverStartedAt !== session.startedAt) {
+    return false
+  }
+  return true
+}
+
+function controllerStaleError() {
+  const error = new Error(
+    'The Adventure game restarted after this controller was issued, so the old controller token is no longer valid. '
+    + 'Call adventure_login to sign in again (a saved account credential may also auto-resume in this conversation).',
+  )
+  error.code = 'CONTROLLER_STALE'
+  error.status = 401
+  return error
 }
 
 /**
- * Adapter for the loopback HTTP API exposed by the running Python game.
+ * Adapter for the loopback HTTP API exposed by the running Python game (API v5).
  *
- * World-level operations use the host token from the session file. Actor
- * operations use a controller token. The adapter caches controller tokens in
- * memory and transparently reclaims its AI actor after a game restart; it does
- * not create a new actor unless joinNew() is explicitly called.
+ * World reads and watcher observations use the host token from the session
+ * file. Actor operations need a controller token obtained from an account
+ * register/login/resume response. Controller grants are kept per owning
+ * DSH agent and never fall back to host-token `/api/controllers` claims: an
+ * account character can only be entered through its account.
  */
 export class AdventureHttpService {
   constructor({ sessionFile, fallbackSessionFiles = [], timeoutMs = DEFAULT_TIMEOUT_MS }) {
@@ -27,7 +64,9 @@ export class AdventureHttpService {
       ...(Array.isArray(fallbackSessionFiles) ? fallbackSessionFiles : []),
     ].filter((file) => typeof file === 'string' && file.trim() !== ''))]
     this.timeoutMs = timeoutMs
+    /** @type {Map<string, object>} */
     this._grants = new Map()
+    this._lastSessionInfo = null
   }
 
   _parseSession(text, file) {
@@ -41,7 +80,7 @@ export class AdventureHttpService {
       throw new Error(`The session file at ${file} does not belong to the Adventure game.`)
     }
     if (!SUPPORTED_API_VERSIONS.has(info.apiVersion)) {
-      throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}).`)
+      throw new Error(`The Adventure game reports an unsupported API version (${info.apiVersion}); this plugin requires API v5.`)
     }
     if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535
       || typeof info.token !== 'string' || info.token === ''
@@ -63,7 +102,18 @@ export class AdventureHttpService {
         continue
       }
       try {
-        return this._parseSession(text, file)
+        const info = this._parseSession(text, file)
+        this._lastSessionInfo = {
+          file,
+          apiVersion: info.apiVersion,
+          worldId: info.worldId,
+          worldName: info.worldName,
+          startedAt: Number.isFinite(info.startedAt) ? info.startedAt : null,
+          presenceGraceSeconds: Number.isFinite(info.presenceGraceSeconds)
+            ? info.presenceGraceSeconds
+            : null,
+        }
+        return info
       } catch (error) {
         lastError = error
       }
@@ -72,20 +122,39 @@ export class AdventureHttpService {
     throw new Error(`No running Adventure game found (missing session file ${this.sessionFile}). Open the world manager with "python -m adventure" and start a world, then try again.`)
   }
 
+  /** Non-secret session facts, refreshed whenever the session file is read. */
+  async sessionInfo() {
+    const info = await this._session()
+    return {
+      apiVersion: info.apiVersion,
+      worldId: info.worldId,
+      worldName: info.worldName,
+      startedAt: Number.isFinite(info.startedAt) ? info.startedAt : null,
+      presenceGraceSeconds: Number.isFinite(info.presenceGraceSeconds)
+        ? info.presenceGraceSeconds
+        : null,
+    }
+  }
+
+  get lastSessionInfo() {
+    return this._lastSessionInfo
+  }
+
   async _request(method, path, {
     body,
     signal,
     timeoutMs = this.timeoutMs,
     token,
     expectedWorldId,
+    anonymous = false,
   } = {}) {
     const session = await this._session()
     const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs))
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     const headers = {
       Accept: WIRE_CONTENT_TYPE,
-      Authorization: `Bearer ${token || session.token}`,
     }
+    if (!anonymous) headers.Authorization = `Bearer ${token || session.token}`
     if (body !== undefined) headers['Content-Type'] = WIRE_CONTENT_TYPE
     if (typeof expectedWorldId === 'string' && expectedWorldId !== '') {
       headers['X-Adventure-World'] = expectedWorldId
@@ -133,19 +202,228 @@ export class AdventureHttpService {
     return response.state
   }
 
-  _rememberGrant(session, actorId, response) {
-    if (!response || typeof response.token !== 'string' || response.token === '') {
-      throw new Error('The Adventure game did not issue a controller token.')
+  _decorateError(error) {
+    if (!error || typeof error !== 'object') return error
+    const guidance = accountGuidance(error.code)
+    if (guidance && typeof error.message === 'string' && !error.message.includes(guidance)) {
+      error.message = `${error.message} ${guidance}`.trim()
     }
-    this._grants.set(controllerKey(session.worldId, actorId), {
-      token: response.token,
-      controllerId: response.controllerId,
+    if (error.code === 'WORLD_MISMATCH' && typeof error.message === 'string') {
+      error.message = error.message.replace(
+        /Call adventure_join to bind the currently running world\./g,
+        'Use adventure_login to sign in or register in the currently running world. Account characters are never created automatically.',
+      )
+      if (error.message.includes('adventure_join')) {
+        error.message = error.message.replace(/adventure_join/g, 'adventure_login')
+      }
+    }
+    return error
+  }
+
+  // -------------------------------------------------------------- controller grants
+
+  /** @internal */
+  _rememberAccountGrant(owner, session, outcome) {
+    const ownerKey = owner || ''
+    const worldId = outcome.worldId
+    const actorId = outcome.actor.actorId
+    for (const [key, grant] of [...this._grants]) {
+      if (grant.owner === ownerKey
+        || (grant.worldId === worldId && grant.actorId === actorId)) {
+        this._grants.delete(key)
+      }
+    }
+    this._grants.set(controllerKey(ownerKey, worldId, actorId), {
+      owner: ownerKey,
+      worldId,
+      actorId,
+      token: outcome.token,
+      controllerId: outcome.controllerId,
+      actorName: typeof outcome.actor.name === 'string' ? outcome.actor.name : '',
+      resumeRevision: outcome.resumeRevision,
       sessionToken: session.token,
+      serverStartedAt: Number.isFinite(session.startedAt) ? session.startedAt : null,
     })
   }
 
-  _forgetGrant(session, actorId) {
-    this._grants.delete(controllerKey(session.worldId, actorId))
+  _normalizeAccountOutcome(response, session) {
+    if (!response || response.ok !== true) {
+      throw new Error('The Adventure game returned an invalid account response.')
+    }
+    if (response.apiVersion !== REQUIRED_API_VERSION) {
+      throw new Error(`The Adventure game returned an unexpected account API version (${response.apiVersion}).`)
+    }
+    const actor = response.actor
+    if (!actor || typeof actor !== 'object' || typeof actor.actorId !== 'string' || actor.actorId === '') {
+      throw new Error('The Adventure game returned an invalid account actor.')
+    }
+    if (typeof response.token !== 'string' || response.token === ''
+      || typeof response.controllerId !== 'string' || response.controllerId === ''
+      || typeof response.resumeToken !== 'string' || response.resumeToken === ''
+      || !Number.isInteger(response.resumeRevision) || response.resumeRevision < 0) {
+      throw new Error('The Adventure game returned an invalid account credential response.')
+    }
+    const worldId = typeof response.worldId === 'string' && response.worldId !== ''
+      ? response.worldId
+      : session.worldId
+    return {
+      apiVersion: response.apiVersion,
+      token: response.token,
+      controllerId: response.controllerId,
+      resumeToken: response.resumeToken,
+      resumeRevision: response.resumeRevision,
+      actor,
+      created: Boolean(response.created),
+      reclaimed: Boolean(response.reclaimed),
+      worldId,
+      worldName: typeof response.worldName === 'string' && response.worldName !== ''
+        ? response.worldName
+        : session.worldName,
+      generator: response.generator,
+      seed: response.seed,
+      revision: response.revision,
+    }
+  }
+
+  async _accountRequest(path, body, {
+    owner = '',
+    signal,
+    expectedWorldId,
+  } = {}) {
+    let response
+    try {
+      response = await this._request('POST', path, {
+        body,
+        signal,
+        anonymous: true,
+        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+          ? { expectedWorldId }
+          : {}),
+      })
+    } catch (error) {
+      throw this._decorateError(error)
+    }
+    const session = await this._session()
+    const outcome = this._normalizeAccountOutcome(response, session)
+    this._rememberAccountGrant(owner, session, outcome)
+    return outcome
+  }
+
+  /** Register the account and its sole AI character in this world. */
+  async registerAccount({
+    joinCode,
+    name,
+    password,
+    kind = 'ai',
+    owner = '',
+    signal,
+    expectedWorldId,
+  } = {}) {
+    return this._accountRequest('/api/accounts/register', {
+      joinCode,
+      name,
+      password,
+      kind,
+    }, { owner, signal, expectedWorldId })
+  }
+
+  /** Password login: the server rotates and returns the new resume token. */
+  async loginAccount({ name, password, owner = '', signal, expectedWorldId } = {}) {
+    return this._accountRequest('/api/accounts/login', { name, password }, {
+      owner,
+      signal,
+      expectedWorldId,
+    })
+  }
+
+  /** Resume with the saved token. The server keeps the token and replaces the controller. */
+  async resumeAccount({ resumeToken, owner = '', signal, expectedWorldId } = {}) {
+    return this._accountRequest('/api/accounts/resume', { resumeToken }, {
+      owner,
+      signal,
+      expectedWorldId,
+    })
+  }
+
+  _findOwnGrant(owner, actorId, worldId = null) {
+    const ownerKey = owner || ''
+    for (const grant of this._grants.values()) {
+      if (actorId && grant.actorId !== actorId) continue
+      if (worldId && grant.worldId !== worldId) continue
+      if (grant.owner === ownerKey) return grant
+    }
+    return null
+  }
+
+  _requireGrant(owner, actorId, worldId = null) {
+    const grant = this._findOwnGrant(owner, actorId, worldId)
+    if (!grant) {
+      const error = new Error('No active Adventure account controller is available for this operation. '
+        + 'Call adventure_login with the account nickname and password to sign in or register.')
+      error.code = 'ACCOUNT_REQUIRED'
+      error.status = 403
+      throw this._decorateError(error)
+    }
+    return grant
+  }
+
+  /**
+   * Public view of this service's controller grants. Used by the plugin to
+   * decide one-conversation ownership and to detect server restarts.
+   */
+  getControllerGrant(owner, actorId = null) {
+    const grant = this._findOwnGrant(owner, actorId)
+    if (!grant) return null
+    return { ...grant }
+  }
+
+  controllerOwnersFor(worldId, actorId) {
+    const owners = []
+    for (const grant of this._grants.values()) {
+      if (grant.worldId === worldId && grant.actorId === actorId) owners.push(grant.owner || '')
+    }
+    return owners
+  }
+
+  forgetControllerGrant(owner) {
+    const ownerKey = owner || ''
+    for (const [key, grant] of [...this._grants]) {
+      if (grant.owner === ownerKey) this._grants.delete(key)
+    }
+  }
+
+  forgetControllerGrantsForActor(worldId, actorId) {
+    for (const [key, grant] of [...this._grants]) {
+      if (grant.worldId === worldId && grant.actorId === actorId) this._grants.delete(key)
+    }
+  }
+
+  /**
+   * Whether this owner's controller was issued by the currently running game
+   * instance (same session file and server start). A false result can mean a
+   * game restart, a different world, or no grant.
+   */
+  async controllerIsCurrent({ owner = '', actorId, expectedWorldId } = {}) {
+    const grant = this.getControllerGrant(owner, actorId)
+    if (!grant) return false
+    const session = await this._session()
+    if (expectedWorldId && session.worldId !== expectedWorldId) return false
+    if (grant.worldId !== session.worldId) return false
+    return sameServerInstance(grant, session)
+  }
+
+  /**
+   * Whether the game server changed behind this owner's existing controller
+   * (same world, new server start/host session). This is deliberately false
+   * when the running world is different: a world switch is not an automatic
+   * resume situation.
+   */
+  async controllerServerChanged({ owner = '', actorId } = {}) {
+    const grant = this.getControllerGrant(owner, actorId)
+    if (!grant) return false
+    const session = await this._session()
+    if (grant.worldId !== session.worldId) return false
+    return !sameServerInstance(grant, session)
   }
 
   _expectedWorldError(session, expectedWorldId) {
@@ -153,7 +431,8 @@ export class AdventureHttpService {
     if (session.worldId === expectedWorldId) return null
     const failure = new Error(
       `The running world is ${session.worldName || session.worldId} (${session.worldId}), `
-      + `but this actor is bound to world ${expectedWorldId}. Call adventure_join to bind the current world.`,
+      + `but this conversation's Adventure account/binding belongs to world ${expectedWorldId}. `
+      + 'Use adventure_login to sign in or register in the current world; the plugin never creates a character automatically.',
     )
     failure.code = 'WORLD_MISMATCH'
     failure.currentWorldId = session.worldId
@@ -161,44 +440,100 @@ export class AdventureHttpService {
     return failure
   }
 
-  async _ensureController(actorId, expectedWorldId, signal) {
-    if (typeof actorId !== 'string' || actorId.trim() === '') {
-      throw new Error('A controller operation requires an actorId.')
+  async _sendHeartbeat(grant, session, signal) {
+    let response
+    try {
+      response = await this._request('POST', '/api/accounts/heartbeat', {
+        body: {},
+        signal,
+        token: grant.token,
+        ...(grant.worldId ? { expectedWorldId: grant.worldId } : {}),
+      })
+    } catch (error) {
+      throw this._decorateError(error)
     }
+    if (!response || response.ok !== true || response.heartbeat !== true) {
+      throw new Error('The Adventure game returned an invalid account heartbeat response.')
+    }
+    if (Number.isInteger(response.resumeRevision)) {
+      grant.resumeRevision = response.resumeRevision
+    }
+    return response
+  }
+
+  async heartbeatAccount({
+    owner = '',
+    actorId,
+    expectedWorldId,
+    signal,
+  } = {}) {
+    const grant = this._requireGrant(owner, actorId)
     const session = await this._session()
     const mismatch = this._expectedWorldError(session, expectedWorldId)
     if (mismatch) throw mismatch
-    const key = controllerKey(session.worldId, actorId)
-    const cached = this._grants.get(key)
-    if (cached && cached.sessionToken === session.token) return cached.token
-    this._grants.delete(key)
-    const response = await this._request('POST', '/api/controllers', {
-      body: { kind: 'ai', actorId, force: true },
-      signal,
-      token: session.token,
-      ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
-        ? { expectedWorldId }
-        : {}),
-    })
-    this._rememberGrant(session, actorId, response)
-    return response.token
+    if (grant.worldId !== session.worldId || !sameServerInstance(grant, session)) {
+      throw controllerStaleError()
+    }
+    const response = await this._sendHeartbeat(grant, session, signal)
+    return {
+      heartbeat: true,
+      actorId: response.actorId || grant.actorId,
+      actor: response.actor,
+      restored: Boolean(response.restored),
+      generated: Number.isInteger(response.generated) ? response.generated : 0,
+      resumeRevision: response.resumeRevision,
+      revision: response.revision,
+    }
   }
 
-  async _withController(actorId, expectedWorldId, action, signal) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const token = await this._ensureController(actorId, expectedWorldId, signal)
-      try {
-        return await action(token)
-      } catch (error) {
-        if (error?.status === 401 && attempt === 0) {
-          const session = await this._session()
-          this._forgetGrant(session, actorId)
-          continue
-        }
-        throw error
+  /**
+   * Explicit logout: hide the character now, revoke its controller and resume
+   * token. When this conversation does not own the controller, another local
+   * conversation's controller for the same actor is used.
+   */
+  async logoutAccount({ owner = '', actorId, expectedWorldId, signal } = {}) {
+    const session = await this._session()
+    const mismatch = this._expectedWorldError(session, expectedWorldId)
+    if (mismatch) throw mismatch
+    let grant = null
+    for (const candidate of this._grants.values()) {
+      if (actorId && candidate.actorId !== actorId) continue
+      if (candidate.worldId !== session.worldId) continue
+      if (!sameServerInstance(candidate, session)) continue
+      if ((candidate.owner || '') === (owner || '')) {
+        grant = candidate
+        break
       }
+      if (!grant) grant = candidate
     }
-    throw new Error('The controller token could not be refreshed.')
+    if (!grant) {
+      const error = new Error('No active Adventure account controller is available to log out. '
+        + 'Call adventure_login to sign in first, or the saved credential is already gone.')
+      error.code = 'ACCOUNT_REQUIRED'
+      error.status = 403
+      throw this._decorateError(error)
+    }
+    let response
+    try {
+      response = await this._request('POST', '/api/accounts/logout', {
+        body: {},
+        signal,
+        token: grant.token,
+        ...(grant.worldId ? { expectedWorldId: grant.worldId } : {}),
+      })
+    } catch (error) {
+      throw this._decorateError(error)
+    }
+    if (!response || response.ok !== true || response.loggedOut !== true) {
+      throw new Error('The Adventure game returned an invalid account logout response.')
+    }
+    this.forgetControllerGrantsForActor(session.worldId, grant.actorId)
+    return {
+      loggedOut: true,
+      actorId: response.actorId || grant.actorId,
+      resumeRevision: response.resumeRevision,
+      worldId: session.worldId,
+    }
   }
 
   async worldInfo({ signal } = {}) {
@@ -209,14 +544,39 @@ export class AdventureHttpService {
     return response.world
   }
 
+  async _withController(actorId, expectedWorldId, controllerOwner, action, signal) {
+    let heartbeatTried = false
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const grant = this._requireGrant(controllerOwner, actorId)
+      const session = await this._session()
+      const mismatch = this._expectedWorldError(session, expectedWorldId)
+      if (mismatch) throw mismatch
+      if (grant.worldId !== session.worldId || !sameServerInstance(grant, session)) {
+        throw controllerStaleError()
+      }
+      try {
+        return await action(grant.token)
+      } catch (error) {
+        if (error?.status === 409 && error.code === 'ACCOUNT_OFFLINE' && !heartbeatTried) {
+          heartbeatTried = true
+          await this._sendHeartbeat(grant, session, signal)
+          continue
+        }
+        throw this._decorateError(error)
+      }
+    }
+    throw new Error('The Adventure controller could not complete the request after restoring presence.')
+  }
+
   async getState({
     actorId,
+    controllerOwner = '',
     width = 21,
     height = 11,
     signal,
     expectedWorldId,
   } = {}) {
-    const response = await this._withController(actorId, expectedWorldId, async (token) => {
+    const response = await this._withController(actorId, expectedWorldId, controllerOwner, async (token) => {
       const query = new URLSearchParams({
         center: actorId,
         width: String(width),
@@ -255,79 +615,16 @@ export class AdventureHttpService {
     }
   }
 
-  async joinNew({ kind = 'ai', name, spawnNearActorId, signal } = {}) {
-    const session = await this._session()
-    const body = { kind }
-    if (name !== undefined) body.name = name
-    if (spawnNearActorId !== undefined) body.spawnNearActorId = spawnNearActorId
-    const response = await this._request('POST', '/api/controllers', {
-      body,
-      signal,
-      token: session.token,
-    })
-    const actor = response.actor
-    if (!actor || typeof actor.actorId !== 'string') {
-      throw new Error('The Adventure game returned an invalid actor claim.')
-    }
-    this._rememberGrant(session, actor.actorId, response)
-    return {
-      controllerId: response.controllerId,
-      token: response.token,
-      actor,
-      created: Boolean(response.created),
-      reclaimed: Boolean(response.reclaimed),
-      worldId: response.worldId,
-      worldName: response.worldName,
-    }
-  }
-
-  async claimActor({
-    actorId,
-    kind = 'ai',
-    name,
-    rename = false,
-    force = true,
-    expectedWorldId,
-    signal,
-  } = {}) {
-    const session = await this._session()
-    const mismatch = this._expectedWorldError(session, expectedWorldId)
-    if (mismatch) throw mismatch
-    const body = { kind, actorId, force, rename }
-    if (name !== undefined) body.name = name
-    const response = await this._request('POST', '/api/controllers', {
-      body,
-      signal,
-      token: session.token,
-      ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
-        ? { expectedWorldId }
-        : {}),
-    })
-    const actor = response.actor
-    if (!actor || typeof actor.actorId !== 'string') {
-      throw new Error('The Adventure game returned an invalid actor claim.')
-    }
-    this._rememberGrant(session, actor.actorId, response)
-    return {
-      controllerId: response.controllerId,
-      token: response.token,
-      actor,
-      created: Boolean(response.created),
-      reclaimed: Boolean(response.reclaimed),
-      worldId: response.worldId,
-      worldName: response.worldName,
-    }
-  }
-
   async move({
     actorId,
+    controllerOwner = '',
     dx,
     dy,
     steps,
     signal,
     expectedWorldId,
   } = {}) {
-    const response = await this._withController(actorId, expectedWorldId, (token) => {
+    const response = await this._withController(actorId, expectedWorldId, controllerOwner, (token) => {
       const body = { action: 'move', dx, dy }
       if (steps !== undefined) body.steps = steps
       return this._request('POST', `/api/actors/${encodeURIComponent(actorId)}/commands`, {
@@ -339,7 +636,7 @@ export class AdventureHttpService {
           : {}),
       })
     }, signal)
-    const state = await this.getState({ actorId, expectedWorldId, signal })
+    const state = await this.getState({ actorId, controllerOwner, expectedWorldId, signal })
     return {
       result: response.result && typeof response.result === 'object'
         ? response.result
@@ -348,58 +645,70 @@ export class AdventureHttpService {
     }
   }
 
-  async say({ actorId, text, signal, expectedWorldId } = {}) {
-    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
-      'POST',
-      `/api/actors/${encodeURIComponent(actorId)}/commands`,
-      {
-        body: { action: 'say', text },
-        signal,
-        token,
-        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
-          ? { expectedWorldId }
-          : {}),
-      },
-    ), signal)
+  async say({ actorId, controllerOwner = '', text, signal, expectedWorldId } = {}) {
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'say', text },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
     return { text: typeof response.text === 'string' ? response.text : text }
   }
 
-  async interact({ actorId, signal, expectedWorldId } = {}) {
-    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
-      'POST',
-      `/api/actors/${encodeURIComponent(actorId)}/commands`,
-      {
-        body: { action: 'interact' },
-        signal,
-        token,
-        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
-          ? { expectedWorldId }
-          : {}),
-      },
-    ), signal)
+  async interact({ actorId, controllerOwner = '', signal, expectedWorldId } = {}) {
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'interact' },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
     const result = response.result && typeof response.result === 'object'
       ? response.result
       : { collected: null }
     const inventory = response.inventory && typeof response.inventory === 'object'
       ? response.inventory
       : undefined
-    const state = await this.getState({ actorId, expectedWorldId, signal })
+    const state = await this.getState({ actorId, controllerOwner, expectedWorldId, signal })
     return { result, inventory: inventory ?? state.inventory, state }
   }
 
-  async inventory({ actorId, signal, expectedWorldId } = {}) {
-    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
-      'POST',
-      `/api/actors/${encodeURIComponent(actorId)}/commands`,
-      {
-        body: { action: 'inventory' },
-        signal,
-        token,
-        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
-          ? { expectedWorldId }
-          : {}),
-      },
-    ), signal)
+  async inventory({ actorId, controllerOwner = '', signal, expectedWorldId } = {}) {
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'inventory' },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
     if (!response.inventory || typeof response.inventory !== 'object') {
       throw new Error('The Adventure game API returned an invalid inventory response.')
     }
@@ -408,6 +717,7 @@ export class AdventureHttpService {
 
   async inventoryMove({
     actorId,
+    controllerOwner = '',
     from,
     fromIndex,
     to,
@@ -415,18 +725,22 @@ export class AdventureHttpService {
     signal,
     expectedWorldId,
   } = {}) {
-    const response = await this._withController(actorId, expectedWorldId, (token) => this._request(
-      'POST',
-      `/api/actors/${encodeURIComponent(actorId)}/commands`,
-      {
-        body: { action: 'inventory_move', from, fromIndex, to, toIndex },
-        signal,
-        token,
-        ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
-          ? { expectedWorldId }
-          : {}),
-      },
-    ), signal)
+    const response = await this._withController(
+      actorId, expectedWorldId, controllerOwner,
+      (token) => this._request(
+        'POST',
+        `/api/actors/${encodeURIComponent(actorId)}/commands`,
+        {
+          body: { action: 'inventory_move', from, fromIndex, to, toIndex },
+          signal,
+          token,
+          ...(typeof expectedWorldId === 'string' && expectedWorldId !== ''
+            ? { expectedWorldId }
+            : {}),
+        },
+      ),
+      signal,
+    )
     if (!response.inventory || typeof response.inventory !== 'object') {
       throw new Error('The Adventure game API returned an invalid inventory response.')
     }
@@ -437,70 +751,70 @@ export class AdventureHttpService {
       inventory: response.inventory,
     }
   }
-
-  async releaseController({ actorId, signal } = {}) {
-    const session = await this._session()
-    const key = controllerKey(session.worldId, actorId)
-    const cached = this._grants.get(key)
-    if (!cached) return
-    this._grants.delete(key)
-    try {
-      await this._request('POST', '/api/controllers/release', {
-        body: {},
-        signal,
-        token: cached.token,
-      })
-    } catch (error) {
-      // The server may already be gone; releasing is best-effort.
-    }
-  }
 }
 
 /**
- * Bind a service adapter to one actor. Tools, the watcher and fixed actions then
- * issue the same operations without repeating actor/world arguments.
+ * Bind a service adapter to one actor and one owning DSH agent. Tools, the
+ * watcher and fixed actions then issue the same operations without repeating
+ * actor/world arguments. Every controller operation is scoped to
+ * controllerOwner so one conversation's grant is not silently reused by
+ * another conversation after a takeover.
  */
-export function bindAdventureService(service, binding) {
+export function bindAdventureService(service, binding, { controllerOwner = '' } = {}) {
   if (!service || typeof service.getState !== 'function') {
     throw new TypeError('bindAdventureService requires an AdventureHttpService')
   }
   if (!binding || typeof binding.actorId !== 'string' || typeof binding.worldId !== 'string') {
     throw new TypeError('bindAdventureService requires an actorId and worldId')
   }
+  const actorId = binding.actorId
+  const expectedWorldId = binding.worldId
   return {
     getState: (options = {}) => service.getState({
       ...options,
-      actorId: binding.actorId,
-      expectedWorldId: binding.worldId,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
     }),
     move: (options = {}) => service.move({
       ...options,
-      actorId: binding.actorId,
-      expectedWorldId: binding.worldId,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
     }),
     say: (options = {}) => service.say({
       ...options,
-      actorId: binding.actorId,
-      expectedWorldId: binding.worldId,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
     }),
     interact: (options = {}) => service.interact({
       ...options,
-      actorId: binding.actorId,
-      expectedWorldId: binding.worldId,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
     }),
     inventory: (options = {}) => service.inventory({
       ...options,
-      actorId: binding.actorId,
-      expectedWorldId: binding.worldId,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
     }),
     inventoryMove: (options = {}) => service.inventoryMove({
       ...options,
-      actorId: binding.actorId,
-      expectedWorldId: binding.worldId,
+      actorId,
+      expectedWorldId,
+      controllerOwner,
     }),
     observe: (options = {}) => service.observe({
       ...options,
-      actorId: binding.actorId,
+      actorId,
+    }),
+    heartbeat: (options = {}) => service.heartbeatAccount({
+      ...options,
+      actorId,
+      expectedWorldId,
+      owner: controllerOwner,
     }),
   }
 }

@@ -427,7 +427,7 @@ export function formatEventNotifications(events, state) {
     lines.push(`You (${self.name || 'your actor'}, id ${self.actorId}) are at (${self.x}, ${self.y}).`)
     lines.push(...describeOtherActors(state))
   } else {
-    lines.push('Your bound actor is not present in the running world. Call adventure_join to bind a current actor.')
+    lines.push('Your bound Adventure account character is not present in the running world (it may be offline or a different world may be running). Call adventure_login to sign in again; the plugin never creates a replacement character automatically.')
   }
   lines.push(`Watch radius: ${radius}. Use adventure_get_state if you need a map; use adventure_say to speak. Respond only if it makes sense in the moment.`)
   return lines.join('\n')

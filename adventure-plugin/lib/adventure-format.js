@@ -444,7 +444,7 @@ export function formatState(state) {
 
   const self = state.self
   if (!self) {
-    lines.push('Your bound actor is not present in the running world. Call adventure_join to bind a current actor.')
+    lines.push('Your bound Adventure account character is not present in the running world (it may be offline or a different world may be running). Call adventure_login to sign in again; the plugin never creates a replacement character automatically.')
   } else {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     lines.push(...describeOthers(state))
