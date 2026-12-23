@@ -155,6 +155,7 @@ class RegionLandEstimator:
             "flow": max(0.0, min(1.0, 1.0 - land)),
             "wind_x": 0.0,
             "wind_y": 0.0,
+            "solar_energy": self._climate.solar_energy(center_x, center_y),
         }
         return RegionHabitat(terrains=tuple(sorted(set(terrains))), fields=fields)
 
