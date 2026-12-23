@@ -6,20 +6,35 @@ caller.  There is no random source, noise, or per-sample seed access.  The
 layout is a world-level configuration derived once from the existing world
 seed tree; all spatial randomness still belongs to the root plate field.
 
+Solar energy
+    ``solar_energy`` is the climatological annual-mean clear-sky daily
+    insolation in **kWh/m^2/day**.  It comes from the annual integral of the
+    existing axial-tilt / declination geometry (``adventure.solar``), depends
+    only on the latitude layout's ``y``-derived latitude, and is cached per row.
+    It is independent of the current hour, epoch and season and there is no
+    longitude term or wrap-around.
+
 Temperature
-    Latitude bands depend only on ``y`` and the supplied layout: five bands
-    (tropical, temperate, cold, polar, remote lands) are symmetric around the
-    seeded equator, hold their own plateau values and blend with smoothstep
-    across each boundary.  Elevation lapse then cools land above sea level;
-    the result is clamped to ``0..1``.  There is no longitude term and no
-    wrap-around.
+    The generation temperature is a one-way physical chain: solar energy sets
+    a radiative baseline, a static water/land thermal-moderation term lifts
+    cold water and low coastal land toward the warm end, and elevation lapse
+    cools land above sea level.  The result is clamped to ``0..1``.  The
+    moderation term is derived only from elevation (ocean / low-lying land),
+    never from humidity, and there is no feedback from the final humidity or
+    wind.  ``LatitudeLayout.temperature_at`` remains available as legacy band
+    metadata but is not used to generate the temperature field.
 
 Wind
-    The wind vector points uphill along a broad central-difference elevation
-    gradient with radius ``WIND_GRADIENT_RADIUS``: from low ocean toward high
-    land.  The local slope reduces the speed (at ``slope == 1`` the speed is
-    ``1 - WIND_BLOCKING_STRENGTH``) while leaving the direction unchanged.  A
-    zero gradient yields exactly ``(0, 0)``.
+    The wind vector points in the direction the air travels, **from warmer
+    toward colder air** (the negative temperature gradient), across a broad
+    central difference with radius ``WIND_GRADIENT_RADIUS``.  Because land
+    cools with elevation, this preserves the previous onshore/upslope sense
+    over a coast: warmer ocean/coastal air moves toward colder land.  The
+    gradient is that of the generation temperature, not of elevation (a flat
+    world still has a poleward wind away from its equator).  The local slope
+    reduces speed (at ``slope == 1`` the speed is
+    ``1 - WIND_BLOCKING_STRENGTH``) while leaving direction unchanged.  A zero
+    temperature gradient yields exactly ``(0, 0)``.
 
 Humidity
     A backward trace follows the wind direction to the ocean
@@ -46,6 +61,7 @@ import math
 from dataclasses import dataclass
 from typing import Protocol
 
+from ...solar import annual_mean_clear_sky_insolation
 from .latitude import LatitudeLayout
 
 # ---------------------------------------------------------------------------
@@ -59,11 +75,29 @@ LAPSE_MAX = 0.65
 #: (1); the saturating form keeps lapse monotonic for larger raw values too.
 LAPSE_SCALE = 1.0
 
+#: Calibration of the radiative baseline: annual insolation (kWh/m^2/day) at
+#: which the normalized solar temperature reaches 0 and 1.  These are
+#: game-scale anchors chosen around the observed geometric range (~4.14 at the
+#: poles to ~9.97 at the equator), not a fit to surface air temperature.
+SOLAR_TEMPERATURE_ZERO_ENERGY = 3.8
+SOLAR_TEMPERATURE_FULL_ENERGY = 10.0
+
+#: Strength of the static water/land thermal moderation.  Water and the lowest
+#: coastal land are pulled this fraction of the way toward the warm end
+#: (``1 - solar_temperature``), representing ocean heat capacity / regional
+#: heat transport.  It is only entered through the elevation-based water
+#: influence below, never through humidity.
+WATER_MODERATION_STRENGTH = 0.12
+#: Elevation band over which water influence fades from full at sea level to
+#: zero inland.  This only uses the already-available elevation geography and
+#: keeps the moderation continuous at the shoreline.
+WATER_MODERATION_HEIGHT = 0.12
+
 # ---------------------------------------------------------------------------
 # Wind constants
 # ---------------------------------------------------------------------------
 
-#: Radius of the broad central-difference elevation gradient, in world cells.
+#: Radius of the broad central-difference temperature gradient, in world cells.
 WIND_GRADIENT_RADIUS = 512.0
 #: Fixed world-aligned coarse lattice for the broad wind direction.  The
 #: broad gradient is smooth at this scale; interpolation keeps field sampling
@@ -137,16 +171,20 @@ class ElevationSource(Protocol):
 class ClimateSample:
     """One cell's climate.
 
-    ``temperature`` and ``humidity`` are normalised to ``0..1``.  Wind and
-    humidity coordinates are the same world coordinates as the elevation
-    field: wind points in the direction the air travels, and its components
-    stay within ``-1..1``.
+    ``temperature`` and ``humidity`` are normalised to ``0..1``.
+    ``solar_energy`` is the climatological annual-mean clear-sky daily
+    insolation in kWh/m^2/day.  Wind and humidity coordinates are the same
+    world coordinates as the elevation field: wind points in the direction
+    the air travels (from warmer toward colder), and its components stay
+    within ``-1..1``.  ``solar_energy`` defaults to zero so positional
+    construction written before it was added stays valid.
     """
 
     temperature: float
     humidity: float
     wind_x: float
     wind_y: float
+    solar_energy: float = 0.0
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -154,6 +192,7 @@ class ClimateSample:
             ("humidity", self.humidity),
             ("wind_x", self.wind_x),
             ("wind_y", self.wind_y),
+            ("solar_energy", self.solar_energy),
         ):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"climate field {name!r} must be a number")
@@ -165,6 +204,8 @@ class ClimateSample:
             raise ValueError("climate field 'humidity' must be between 0 and 1")
         if abs(self.wind_x) > 1.0 or abs(self.wind_y) > 1.0:
             raise ValueError("wind components must be between -1 and 1")
+        if self.solar_energy < 0.0:
+            raise ValueError("climate field 'solar_energy' must be non-negative")
 
 
 def _clamp01(value: float) -> float:
@@ -200,6 +241,30 @@ def _temperature_lapse(elevation: float) -> float:
     return LAPSE_MAX * elevation / (elevation + LAPSE_SCALE)
 
 
+def _solar_temperature(solar_energy: float) -> float:
+    """Map annual clear-sky insolation (kWh/m^2/day) to a 0..1 baseline."""
+
+    return _clamp01(
+        (solar_energy - SOLAR_TEMPERATURE_ZERO_ENERGY)
+        / (SOLAR_TEMPERATURE_FULL_ENERGY - SOLAR_TEMPERATURE_ZERO_ENERGY)
+    )
+
+
+def _water_influence(elevation: float) -> float:
+    """Elevation-only water/coastal moderation weight in 0..1.
+
+    Ocean and sea-level cells get full weight; the weight fades to zero at
+    ``WATER_MODERATION_HEIGHT``.  This is static land/water geography, not a
+    humidity or climate feedback.
+    """
+
+    if elevation <= 0.0:
+        return 1.0
+    if elevation >= WATER_MODERATION_HEIGHT:
+        return 0.0
+    return 1.0 - elevation / WATER_MODERATION_HEIGHT
+
+
 def _wind_speed_factor(slope: float) -> float:
     """Terrain blocking keeps direction and shrinks speed with slope."""
 
@@ -232,11 +297,12 @@ def _lattice_position(
 
 
 class ClimateField:
-    """Deterministic temperature, wind, and humidity over an elevation field."""
+    """Deterministic solar energy, temperature, wind, and humidity."""
 
     __slots__ = (
         "_elevation",
         "_latitude_layout",
+        "_solar_lattice",
         "_humidity_lattice",
         "_source_lattice",
         "_wind_lattice",
@@ -255,6 +321,7 @@ class ClimateField:
             raise TypeError("latitude_layout must be a LatitudeLayout")
         self._elevation: ElevationSource = elevation
         self._latitude_layout = latitude_layout
+        self._solar_lattice: dict[int | float, float] = {}
         self._humidity_lattice: dict[tuple[int, int], float] = {}
         self._source_lattice: dict[tuple[int, int], tuple[float, float]] = {}
         self._wind_lattice: dict[tuple[int, int], tuple[float, float] | None] = {}
@@ -263,11 +330,45 @@ class ClimateField:
     def latitude_layout(self) -> LatitudeLayout:
         return self._latitude_layout
 
-    def _temperature_value(self, y: int | float, elevation: float) -> float:
-        return _clamp01(
-            self._latitude_layout.temperature_at(y)
-            - _temperature_lapse(elevation)
+    def _solar_energy_at(self, y: int | float) -> float:
+        """Memorised annual clear-sky insolation for one world row."""
+
+        cached = self._solar_lattice.get(y)
+        if cached is not None:
+            return cached
+        latitude = self._latitude_layout.latitude_degrees_at(y)
+        value = annual_mean_clear_sky_insolation(latitude)
+        self._solar_lattice[y] = value
+        return value
+
+    def solar_energy(self, x: float, y: float) -> float:
+        """Return annual-mean clear-sky insolation in kWh/m^2/day."""
+        _normalize_coordinate(x, "x")
+        y = _normalize_coordinate(y, "y")
+        return self._solar_energy_at(y)
+
+    def _temperature_from_energy(
+        self, solar_energy: float, elevation: float
+    ) -> float:
+        """Solar baseline + static water moderation - elevation lapse."""
+
+        solar_temperature = _solar_temperature(solar_energy)
+        moderation = (
+            _water_influence(elevation)
+            * WATER_MODERATION_STRENGTH
+            * (1.0 - solar_temperature)
         )
+        return _clamp01(
+            solar_temperature + moderation - _temperature_lapse(elevation)
+        )
+
+    def _temperature_value(self, y: int | float, elevation: float) -> float:
+        return self._temperature_from_energy(
+            self._solar_energy_at(y), elevation
+        )
+
+    def _temperature_at(self, x: float, y: float) -> float:
+        return self._temperature_value(y, self._height(x, y))
 
     def temperature(self, x: float, y: float) -> float:
         """Return only temperature at one world coordinate."""
@@ -285,7 +386,8 @@ class ClimateField:
         elevation = float(local.elevation)
         slope = float(local.slope)
 
-        temperature = self._temperature_value(y, elevation)
+        solar_energy = self._solar_energy_at(y)
+        temperature = self._temperature_from_energy(solar_energy, elevation)
 
         direction = self._wind_direction(x, y)
         if direction is None:
@@ -297,7 +399,13 @@ class ClimateField:
             wind_y = max(-1.0, min(1.0, direction[1] * factor))
 
         humidity = self._humidity(x, y, elevation)
-        return ClimateSample(temperature, humidity, wind_x, wind_y)
+        return ClimateSample(
+            temperature,
+            humidity,
+            wind_x,
+            wind_y,
+            solar_energy,
+        )
 
     def humidity(self, x: float, y: float) -> float:
         """Return only humidity (the source-strength input for hydrology)."""
@@ -389,15 +497,23 @@ class ClimateField:
         return float(self._elevation.sample(x, y).elevation)
 
     def _raw_wind_direction(self, x: float, y: float) -> tuple[float, float] | None:
-        """Unit uphill gradient across a broad radius, or ``None`` if flat."""
+        """Unit direction from warmer toward colder air, or ``None`` if flat.
+
+        This is the negative broad temperature gradient: the wind blows in
+        the direction the air travels, from warm toward cold.  Over land that
+        cools with elevation it points onshore / upslope, matching the old
+        elevation-gradient sense, but it also responds to the latitude-driven
+        solar gradient and to the static water moderation.
+        """
 
         radius = WIND_GRADIENT_RADIUS
-        east = self._height(x + radius, y)
-        west = self._height(x - radius, y)
-        south = self._height(x, y + radius)
-        north = self._height(x, y - radius)
-        gradient_x = east - west
-        gradient_y = south - north
+        east = self._temperature_at(x + radius, y)
+        west = self._temperature_at(x - radius, y)
+        south = self._temperature_at(x, y + radius)
+        north = self._temperature_at(x, y - radius)
+        # Negative gradient: +x is east and +y is south in world coordinates.
+        gradient_x = west - east
+        gradient_y = north - south
         length = math.hypot(gradient_x, gradient_y)
         if length <= WIND_GRADIENT_EPSILON:
             return None
@@ -418,10 +534,11 @@ class ClimateField:
     def _wind_direction(self, x: float, y: float) -> tuple[float, float] | None:
         """Interpolated broad wind direction on a fixed world-aligned lattice.
 
-        The underlying gradient is a function of a 1024-cell broad difference;
-        evaluating it on a 64-cell lattice and interpolating its vector avoids
-        four far-field elevation samples for every integrity point.  The
-        lattice is independent of chunk boundaries and generated terrain.
+        The underlying temperature gradient is a function of a 1024-cell broad
+        difference; evaluating it on a 64-cell lattice and interpolating its
+        vector avoids four far-field temperature samples for every integrity
+        point.  The lattice is independent of chunk boundaries and generated
+        terrain.
         """
         index_x, fraction_x = _lattice_position(x, WIND_LATTICE_STEP)
         index_y, fraction_y = _lattice_position(y, WIND_LATTICE_STEP)
@@ -536,8 +653,12 @@ __all__ = [
     "LAPSE_MAX",
     "LAPSE_SCALE",
     "OCEAN_HUMIDITY",
+    "SOLAR_TEMPERATURE_FULL_ENERGY",
+    "SOLAR_TEMPERATURE_ZERO_ENERGY",
     "SOURCE_LATTICE_STEP",
     "SOURCE_TEMPERATURE_LOSS",
+    "WATER_MODERATION_HEIGHT",
+    "WATER_MODERATION_STRENGTH",
     "WIND_BLOCKING_STRENGTH",
     "WIND_GRADIENT_EPSILON",
     "WIND_GRADIENT_RADIUS",

@@ -26,10 +26,11 @@ class WorldModel:
                  \\-> LatitudeLayout -----------------> ClimateField
 
     The latitude layout is derived once, not per sample.  Climate is a
-    deterministic function of elevation and that layout, and hydrology is a
-    deterministic function of elevation plus the climate source and retention
-    callables.  All public sampling is pure; the instance LRU caches are only
-    memoisation and never read generated chunks.
+    deterministic function of elevation and that layout (solar energy depends
+    only on the row's latitude), and hydrology is a deterministic function of
+    elevation plus the climate source and retention callables.  All public
+    sampling is pure; the instance LRU caches are only memoisation and never
+    read generated chunks.
     """
 
     __slots__ = (
@@ -72,6 +73,7 @@ class WorldModel:
             flow=float(flow),
             wind_x=float(climate.wind_x),
             wind_y=float(climate.wind_y),
+            solar_energy=float(climate.solar_energy),
         )
 
 

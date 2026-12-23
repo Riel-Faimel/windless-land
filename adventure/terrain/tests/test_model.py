@@ -8,11 +8,18 @@ from adventure.seeds import seed_value
 from adventure.terrain.fields import make_world_model
 from adventure.terrain.fields.hydrology import HydrologyField
 from adventure.terrain.fields.latitude import LatitudeLayout
-from adventure.terrain.fields.sample import FIELD_NAMES
+from adventure.terrain.fields.sample import FIELD_NAMES, FieldSample
 from adventure.terrain.root.derive import SeedTree
 
 
 class WorldModelIntegrationTests(unittest.TestCase):
+    def test_field_sample_keeps_legacy_positional_construction_valid(self) -> None:
+        legacy = FieldSample(0.2, 0.1, 0.5, 0.4, 0.3, 0.1, -0.1)
+        self.assertEqual(legacy.solar_energy, 0.0)
+        self.assertEqual(legacy.value("solar_energy"), 0.0)
+        with self.assertRaises(ValueError):
+            FieldSample(0.2, 0.1, 0.5, 0.4, 0.3, 0.1, -0.1, -1.0)
+
     def test_latitude_layout_is_derived_once_and_shared_with_climate(self) -> None:
         seed_int = seed_value("latitude-wiring")
         model = make_world_model(seed_int, "terrain-v2")
@@ -34,6 +41,22 @@ class WorldModelIntegrationTests(unittest.TestCase):
         different = make_world_model(seed_value("latitude-wiring-other"), "terrain-v2")
         self.assertNotEqual(model.latitude_layout, different.latitude_layout)
 
+    def test_real_seed_solar_energy_tracks_the_seeded_latitude(self) -> None:
+        model = make_world_model(seed_value("performance"), "terrain-v2")
+        layout = model.latitude
+        equator = model.climate.solar_energy(0, layout.center)
+        polar = model.climate.solar_energy(
+            0, layout.center + layout.boundary_distances[3]
+        )
+        self.assertAlmostEqual(equator, 9.972884, places=4)
+        self.assertAlmostEqual(polar, 4.136126, places=4)
+        self.assertGreater(equator, polar)
+        row = layout.center - 1000.0
+        self.assertEqual(
+            model.climate.sample(123.5, row).solar_energy,
+            model.climate.solar_energy(-9000, row),
+        )
+
     def test_sample_is_the_composition_of_its_field_layers(self) -> None:
         model = make_world_model(seed_value("performance"), "terrain-v2")
         # A land point inside the hydrology tile around (-704, 192).  Sampling
@@ -47,14 +70,25 @@ class WorldModelIntegrationTests(unittest.TestCase):
             (float(elevation.elevation), float(elevation.slope)),
         )
         self.assertEqual(
-            (sample.temperature, sample.humidity, sample.wind_x, sample.wind_y),
+            (
+                sample.temperature,
+                sample.humidity,
+                sample.wind_x,
+                sample.wind_y,
+                sample.solar_energy,
+            ),
             (
                 float(climate.temperature),
                 float(climate.humidity),
                 float(climate.wind_x),
                 float(climate.wind_y),
+                float(climate.solar_energy),
             ),
         )
+        self.assertEqual(
+            sample.solar_energy, model.climate.solar_energy(*point)
+        )
+        self.assertIn("solar_energy", FIELD_NAMES)
         self.assertEqual(sample.flow, float(model.hydrology.sample(*point)))
         for name in FIELD_NAMES:
             with self.subTest(field=name):
