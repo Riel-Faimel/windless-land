@@ -1,9 +1,10 @@
 """Items, stacks and per-actor inventories.
 
-Every actor (human or AI) owns the same inventory: a fixed 9-slot hotbar and a
-fixed 27-slot backpack. Inventories are server-authoritative: only the world's
-command/helper code mutates them, view/observation snapshots carry the acting
-actor's inventory, and the save file persists every actor's inventory.
+Every actor (human or AI) owns the same inventory: a fixed 3-slot right hand, a
+fixed 3-slot left hand and a fixed 27-slot backpack. Inventories are
+server-authoritative: only the world's command/helper code mutates them,
+view/observation snapshots carry the acting actor's inventory, and the save
+file persists every actor's inventory.
 
 Stacks are plain JSON objects ``{"item": <item id>, "count": <int>}``; an empty
 slot is ``None``. This module is Qt-free and does not know about HTTP.
@@ -15,12 +16,17 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-#: Bottom hotbar: always visible in the desktop client.
-HOTBAR_SIZE = 9
+#: Slots in each hand. ``use_item`` addresses them with a 0-based slot index.
+HAND_SIZE = 3
 #: Backpack: opened with Tab or I in the desktop client.
 BACKPACK_SIZE = 27
-INVENTORY_CONTAINERS = ("hotbar", "backpack")
-CONTAINER_SIZES = {"hotbar": HOTBAR_SIZE, "backpack": BACKPACK_SIZE}
+HAND_SIDES = ("left", "right")
+INVENTORY_CONTAINERS = ("right_hand", "left_hand", "backpack")
+CONTAINER_SIZES = {
+    "right_hand": HAND_SIZE,
+    "left_hand": HAND_SIZE,
+    "backpack": BACKPACK_SIZE,
+}
 
 #: Default maximum stack size. Each item definition may override it.
 MAX_STACK_SIZE = 99
@@ -31,6 +37,7 @@ FLOWER_REGROWTH_SECONDS = 60.0
 
 FLOWER_ITEM_ID = "flower_cluster"
 RASPBERRY_ITEM_ID = "raspberry"
+TWIG_ITEM_ID = "twig"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +52,7 @@ class ItemDefinition:
 ITEM_DEFINITIONS: dict[str, ItemDefinition] = {
     FLOWER_ITEM_ID: ItemDefinition(FLOWER_ITEM_ID, "花簇", max_stack=MAX_STACK_SIZE),
     RASPBERRY_ITEM_ID: ItemDefinition(RASPBERRY_ITEM_ID, "树莓", max_stack=MAX_STACK_SIZE),
+    TWIG_ITEM_ID: ItemDefinition(TWIG_ITEM_ID, "枯枝", max_stack=MAX_STACK_SIZE),
 }
 
 
@@ -79,6 +87,13 @@ def normalize_container(container: Any) -> str:
     return container
 
 
+def hand_container(hand: Any) -> str:
+    """Return the container name for a hand command value (``"left"``/``"right"``)."""
+    if hand not in HAND_SIDES:
+        raise ValueError("hand must be either 'left' or 'right'")
+    return f"{hand}_hand"
+
+
 def validate_slot_index(container: str, index: Any) -> int:
     container = normalize_container(container)
     if isinstance(index, bool) or not isinstance(index, int):
@@ -105,7 +120,8 @@ def _normalize_stack(stack: Any) -> dict[str, Any] | None:
 def empty_inventory() -> dict[str, list[dict[str, Any] | None]]:
     """Return a fresh, JSON-ready empty inventory."""
     return {
-        "hotbar": [None] * HOTBAR_SIZE,
+        "right_hand": [None] * HAND_SIZE,
+        "left_hand": [None] * HAND_SIZE,
         "backpack": [None] * BACKPACK_SIZE,
     }
 
@@ -122,17 +138,19 @@ def normalize_inventory(payload: Any) -> dict[str, list[dict[str, Any] | None]] 
 
 
 class Inventory:
-    """One actor's fixed hotbar and backpack slots."""
+    """One actor's fixed right-hand, left-hand and backpack slots."""
 
     __slots__ = ("_slots",)
 
     def __init__(
         self,
-        hotbar: Any = None,
+        right_hand: Any = None,
+        left_hand: Any = None,
         backpack: Any = None,
     ) -> None:
         self._slots: dict[str, list[dict[str, Any] | None]] = {
-            "hotbar": self._normalize_slots("hotbar", hotbar),
+            "right_hand": self._normalize_slots("right_hand", right_hand),
+            "left_hand": self._normalize_slots("left_hand", left_hand),
             "backpack": self._normalize_slots("backpack", backpack),
         }
 
@@ -160,10 +178,21 @@ class Inventory:
     def from_dict(cls, payload: Any) -> "Inventory":
         if not isinstance(payload, Mapping):
             raise ValueError("inventory must be an object")
-        for key in ("hotbar", "backpack"):
-            if key not in payload:
-                raise ValueError(f"inventory is missing {key}")
-        return cls(payload["hotbar"], payload["backpack"])
+        keys = set(payload)
+        expected = set(INVENTORY_CONTAINERS)
+        if keys != expected:
+            missing = sorted(expected - keys)
+            extra = sorted(keys - expected)
+            raise ValueError(
+                "inventory fields mismatch"
+                + (f"; missing: {', '.join(missing)}" if missing else "")
+                + (f"; unknown: {', '.join(extra)}" if extra else "")
+            )
+        return cls(
+            right_hand=payload["right_hand"],
+            left_hand=payload["left_hand"],
+            backpack=payload["backpack"],
+        )
 
     # -------------------------------------------------------------- queries
 
@@ -213,7 +242,7 @@ class Inventory:
         """Add up to *count* items; return how many did not fit.
 
         Existing partial stacks are filled first, then empty slots, scanning
-        the hotbar before the backpack.
+        the right hand, the left hand and finally the backpack.
         """
         item = normalize_item_id(item)
         count = _normalize_count(count)
@@ -286,6 +315,66 @@ class Inventory:
         source_slots[from_index] = target
         return True
 
+    def remove(self, container: str, index: int, count: int = 1) -> bool:
+        """Remove exactly *count* items from one slot.
+
+        Returns ``False`` (and changes nothing) when the slot is empty or has
+        fewer than *count* items.
+        """
+        container = normalize_container(container)
+        index = validate_slot_index(container, index)
+        count = _normalize_count(count)
+        stack = self._slots[container][index]
+        if stack is None or stack["count"] < count:
+            return False
+        if stack["count"] == count:
+            self._slots[container][index] = None
+        else:
+            stack["count"] -= count
+        return True
+
+    def consume(
+        self,
+        item: str,
+        count: int = 1,
+        *,
+        prefer_container: str | None = None,
+    ) -> bool:
+        """Atomically remove *count* of *item* across the whole inventory.
+
+        Nothing is removed unless the actor carries enough in total.
+        ``prefer_container`` is drained first, then the remaining containers in
+        ``INVENTORY_CONTAINERS`` order (right hand, left hand, backpack); slots
+        are always scanned from index 0 upwards. Returns whether the whole
+        count was removed.
+        """
+        item = normalize_item_id(item)
+        count = _normalize_count(count)
+        if prefer_container is not None:
+            prefer_container = normalize_container(prefer_container)
+        if self.total(item) < count:
+            return False
+        order = (
+            [prefer_container] if prefer_container is not None else []
+        ) + [
+            container
+            for container in INVENTORY_CONTAINERS
+            if container != prefer_container
+        ]
+        remaining = count
+        for container in order:
+            for index, stack in enumerate(self._slots[container]):
+                if remaining <= 0:
+                    break
+                if stack is None or stack["item"] != item:
+                    continue
+                taken = min(stack["count"], remaining)
+                stack["count"] -= taken
+                remaining -= taken
+                if stack["count"] == 0:
+                    self._slots[container][index] = None
+        return remaining == 0
+
 
 # --------------------------------------------------------------------- store
 
@@ -328,6 +417,28 @@ class InventoryStore:
 
     def can_accept(self, actor_id: str, item: str, count: int = 1) -> bool:
         return self._inventory(actor_id).can_accept(item, count)
+
+    def stack(
+        self, actor_id: str, container: str, index: int
+    ) -> dict[str, Any] | None:
+        return self._inventory(actor_id).stack(container, index)
+
+    def remove(
+        self, actor_id: str, container: str, index: int, count: int = 1
+    ) -> bool:
+        return self._inventory(actor_id).remove(container, index, count)
+
+    def consume(
+        self,
+        actor_id: str,
+        item: str,
+        count: int = 1,
+        *,
+        prefer_container: str | None = None,
+    ) -> bool:
+        return self._inventory(actor_id).consume(
+            item, count, prefer_container=prefer_container
+        )
 
     def move(
         self,
@@ -375,15 +486,18 @@ __all__ = [
     "DEFAULT_MAX_STACK_SIZE",
     "FLOWER_ITEM_ID",
     "FLOWER_REGROWTH_SECONDS",
-    "HOTBAR_SIZE",
+    "HAND_SIZE",
+    "HAND_SIDES",
     "INVENTORY_CONTAINERS",
     "ITEM_DEFINITIONS",
     "ItemDefinition",
     "MAX_STACK_SIZE",
     "RASPBERRY_ITEM_ID",
+    "TWIG_ITEM_ID",
     "Inventory",
     "InventoryStore",
     "empty_inventory",
+    "hand_container",
     "item_name",
     "normalize_container",
     "normalize_inventory",

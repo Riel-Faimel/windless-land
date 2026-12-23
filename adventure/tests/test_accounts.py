@@ -366,7 +366,7 @@ class AccountApiTests(AccountTestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(
-            view["state"]["inventory"]["hotbar"][0],
+            view["state"]["inventory"]["right_hand"][0],
             {"item": FLOWER_ITEM_ID, "count": 1},
         )
 
@@ -469,7 +469,8 @@ class SaveFormatTests(unittest.TestCase):
             required = {
                 "format", "worldId", "worldName", "generator", "seed",
                 "chunkSize", "actors", "chat", "entities", "structures", "ecology",
-                "chunks", "inventories", "bodies", "flower_regrowth", "accounts",
+                "chunks", "inventories", "bodies", "flower_regrowth", "campfires",
+                "twig_cooldowns", "resting", "accounts",
                 "createdAt", "updatedAt",
             }
             self.assertTrue(required <= set(payload))

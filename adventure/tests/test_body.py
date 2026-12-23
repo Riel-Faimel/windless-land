@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from adventure.actors import Actor
@@ -194,6 +195,44 @@ class BodyStateTests(unittest.TestCase):
         self.assertGreater(full.energy, 40.0)
         self.assertGreater(weak.energy, 40.0)
         self.assertGreater(full.energy - 40.0, weak.energy - 40.0)
+
+    def test_campfire_warmth_and_rest_change_the_body_tick(self) -> None:
+        cold = BodyEnvironment.from_terrain_key("snow")
+        warm = replace(cold, warm=True)
+        store = BodyStore()
+        store.ensure(["warm", "cold"])
+        environments = {"warm": warm, "cold": cold}
+        store.advance(0.0, ["warm", "cold"], environments)
+        store.advance(DAY, ["warm", "cold"], environments)
+        warm_body = store.require("warm")
+        cold_body = store.require("cold")
+        # A nearby lit campfire cancels snow's temperature penalty, but does
+        # not change hydration loss (warmth does not dry wet clothes).
+        self.assertAlmostEqual(warm_body.body_temperature_c, 36.5)
+        self.assertLess(cold_body.body_temperature_c, 35.0)
+        self.assertGreater(warm_body.health, cold_body.health)
+        self.assertAlmostEqual(warm_body.hydration, 50.0)
+        self.assertAlmostEqual(cold_body.hydration, 50.0)
+
+        resting_store = BodyStore()
+        resting_store.ensure(["resting", "awake"])
+        for actor_id in ("resting", "awake"):
+            body = resting_store.require(actor_id)
+            body.energy = 40.0
+            body.strain = 50.0
+            body.morale = 50.0
+        mild = BodyEnvironment.from_terrain_key("grass")
+        environments = {
+            "resting": replace(mild, resting=True),
+            "awake": mild,
+        }
+        resting_store.advance(0.0, ["resting", "awake"], environments)
+        resting_store.advance(DAY, ["resting", "awake"], environments)
+        resting = resting_store.require("resting")
+        awake = resting_store.require("awake")
+        self.assertGreater(resting.energy, awake.energy)
+        self.assertLess(resting.strain, awake.strain)
+        self.assertGreater(resting.morale, awake.morale)
 
     def test_flu_phase_timing_symptoms_and_burden(self) -> None:
         store = BodyStore()

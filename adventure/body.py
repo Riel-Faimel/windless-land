@@ -89,6 +89,16 @@ WET_ENERGY_DECAY_PER_DAY = 4.0
 HYPOTHERMIA_ENERGY_DECAY_PER_DAY = 8.0
 SYMPTOMATIC_MORALE_LOSS_PER_DAY = 4.0
 
+# --- campfire warmth and rest recovery ---------------------------------------
+#: While resting (only possible next to a lit campfire, see World.rest) energy
+#: recovery is stronger and the baseline energy drain is smaller.
+REST_ENERGY_RECOVERY_MULTIPLIER = 2.0
+REST_ENERGY_DECAY_MULTIPLIER = 0.5
+#: Resting also speeds hidden-health recovery when there is no active damage.
+REST_STRAIN_RECOVERY_MULTIPLIER = 1.5
+#: Resting slightly improves morale recovery.
+REST_MORALE_RECOVERY_MULTIPLIER = 1.5
+
 # --- thermoregulation ---------------------------------------------------------
 #: Flu fever target (symptomatic phase).
 FLU_FEVER_TARGET_C = 38.8
@@ -209,12 +219,19 @@ class BodyEnvironment:
 
     There is no climate field dependency: snow/tundra are cold, water-sided
     terrain is wet and snow is additionally snowy.  Other terrain is temperate.
+    The world may additionally flag the actor as next to a lit campfire
+    (``warm``) and/or resting (``resting``); both default to false and only
+    change the body tick, never the shape of a public body payload.
     """
 
     terrain_key: str = ""
     cold: bool = False
     wet: bool = False
     snow: bool = False
+    #: Next to a lit campfire: cold/wet exposure is cancelled for this tick.
+    warm: bool = False
+    #: Resting at that campfire: stronger energy/health recovery this tick.
+    resting: bool = False
 
     @classmethod
     def from_terrain_key(cls, terrain_key: str | None) -> "BodyEnvironment":
@@ -563,7 +580,11 @@ def _advance_chunk(
     phase: str | None,
 ) -> None:
     days = seconds / GAME_DAY_SECONDS
-    cold_exposure = environment.cold or environment.snow
+    # A lit campfire shelters the actor from cold and wet exposure for the
+    # tick; being wet still costs hydration (warmth does not dry clothes).
+    cold_exposure = (environment.cold or environment.snow) and not environment.warm
+    wet_exposure = environment.wet and not environment.warm
+    resting = environment.resting
 
     # Thermoregulation: drift towards a target at a bounded daily rate.
     target = NORMAL_BODY_TEMPERATURE_C
@@ -573,12 +594,13 @@ def _advance_chunk(
         target = FLU_FEVER_TARGET_C
     elif phase == "recovering":
         target = FLU_RECOVERING_TARGET_C
-    if environment.cold:
-        target -= COLD_TEMPERATURE_PENALTY_C
-    if environment.snow:
-        target -= SNOW_TEMPERATURE_PENALTY_C
-    if environment.wet:
-        target -= WET_TEMPERATURE_PENALTY_C
+    if not environment.warm:
+        if environment.cold:
+            target -= COLD_TEMPERATURE_PENALTY_C
+        if environment.snow:
+            target -= SNOW_TEMPERATURE_PENALTY_C
+        if environment.wet:
+            target -= WET_TEMPERATURE_PENALTY_C
     temperature_delta = target - body.body_temperature_c
     if temperature_delta > 0:
         temperature_delta = min(
@@ -615,10 +637,12 @@ def _advance_chunk(
     energy_rate = -ENERGY_DECAY_PER_DAY
     if cold_exposure:
         energy_rate -= COLD_ENERGY_DECAY_PER_DAY
-    if environment.wet:
+    if wet_exposure:
         energy_rate -= WET_ENERGY_DECAY_PER_DAY
     if body.body_temperature_c < HYPOTHERMIA_THRESHOLD_C:
         energy_rate -= HYPOTHERMIA_ENERGY_DECAY_PER_DAY
+    if resting:
+        energy_rate *= REST_ENERGY_DECAY_MULTIPLIER
     recovery = 0.0
     if body.hydration >= COMFORT_THRESHOLD and body.nutrition >= COMFORT_THRESHOLD:
         recovery = ENERGY_RECOVERY_PER_DAY * (0.25 + 0.75 * body.health / 100.0)
@@ -628,6 +652,8 @@ def _advance_chunk(
             recovery = 0.0
         elif phase == "recovering":
             recovery *= 0.5
+        if resting:
+            recovery *= REST_ENERGY_RECOVERY_MULTIPLIER
     body.energy = _clamp(
         body.energy + (energy_rate + recovery) * days, 0.0, ENERGY_MAX
     )
@@ -639,7 +665,7 @@ def _advance_chunk(
         or body.body_temperature_c > HYPERTHERMIA_THRESHOLD_C
         or phase is not None
         or cold_exposure
-        or environment.wet
+        or wet_exposure
     )
     if stress:
         loss = MORALE_DECAY_PER_DAY
@@ -647,9 +673,10 @@ def _advance_chunk(
             loss += SYMPTOMATIC_MORALE_LOSS_PER_DAY
         body.morale = _clamp(body.morale - loss * days, 0.0, MORALE_MAX)
     else:
-        body.morale = _clamp(
-            body.morale + MORALE_RECOVERY_PER_DAY * days, 0.0, MORALE_MAX
-        )
+        morale_recovery = MORALE_RECOVERY_PER_DAY
+        if resting:
+            morale_recovery *= REST_MORALE_RECOVERY_MULTIPLIER
+        body.morale = _clamp(body.morale + morale_recovery * days, 0.0, MORALE_MAX)
 
     damage = 0.0
     if body.hydration < DEFICIT_THRESHOLD:
@@ -679,8 +706,11 @@ def _advance_chunk(
     if damage > 0:
         body.strain = _clamp(body.strain + damage * days, 0.0, 100.0)
     else:
+        strain_recovery = STRAIN_RECOVERY_PER_DAY
+        if resting:
+            strain_recovery *= REST_STRAIN_RECOVERY_MULTIPLIER
         body.strain = _clamp(
-            body.strain - STRAIN_RECOVERY_PER_DAY * days, 0.0, 100.0
+            body.strain - strain_recovery * days, 0.0, 100.0
         )
 
 
@@ -692,11 +722,11 @@ def accumulate_susceptibility(
         return
     days = seconds / GAME_DAY_SECONDS
     risk = 0.0
-    if environment.cold:
+    if environment.cold and not environment.warm:
         risk += COLD_SUSCEPTIBILITY_PER_DAY
-    if environment.snow:
+    if environment.snow and not environment.warm:
         risk += SNOW_SUSCEPTIBILITY_PER_DAY
-    if environment.wet:
+    if environment.wet and not environment.warm:
         risk += WET_SUSCEPTIBILITY_PER_DAY
     if body.energy < FATIGUE_THRESHOLD:
         risk += FATIGUE_SUSCEPTIBILITY_PER_DAY
@@ -1081,6 +1111,10 @@ __all__ = [
     "HYDRATION_MAX",
     "NEED_KEYS",
     "NORMAL_BODY_TEMPERATURE_C",
+    "REST_ENERGY_DECAY_MULTIPLIER",
+    "REST_ENERGY_RECOVERY_MULTIPLIER",
+    "REST_MORALE_RECOVERY_MULTIPLIER",
+    "REST_STRAIN_RECOVERY_MULTIPLIER",
     "SNOW_TERRAIN_KEYS",
     "WET_TERRAIN_KEYS",
     "advance_body_state",
