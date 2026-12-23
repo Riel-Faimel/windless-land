@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .body import SLEEP_MIN_GAME_HOURS
 from .client import (
     MAX_CHAT_MESSAGES,
     MAP_VIEW_MAX_HEIGHT,
@@ -98,8 +99,9 @@ _STRUCTURE_MAP_MARKERS = {
 WINDOW_TITLE = "冒险世界"
 HINT_TEXT = (
     "方向键 / WASD 移动 · E 采集 · F / Ctrl+F 使用 · 1-3 / Ctrl+1-3 选槽 · "
-    "R 休息 · Ctrl+R 睡眠 · H 身体 · Tab / I 背包 · Enter 聊天 · M 地图 · "
-    "C 区块边界 · F1 帮助"
+    "R 休息（篝火旁） · Ctrl+R 睡眠（至少 4 游戏小时，4 分钟；"
+    "睡满后按 Ctrl+R 醒来，精力恢复强） · H 身体 · Tab / I 背包 · "
+    "Enter 聊天 · M 地图 · C 区块边界 · F1 帮助"
 )
 INVENTORY_SLOT_SIZE = 42
 INVENTORY_SLOT_GAP = 5
@@ -724,6 +726,34 @@ def _sleep_quality_label(value: object) -> str | None:
     return "差"
 
 
+def _sleep_progress_text(
+    sleep_elapsed: object = None,
+    sleep_can_wake: object = None,
+) -> str:
+    """Return the visible sleep-progress fragment for the status strip.
+
+    A boolean server ``sleepCanWake`` is authoritative.  Legacy/partial
+    watcher states without that field fall back to comparing the elapsed game
+    hours against the server's minimum sleep duration.
+    """
+    if isinstance(sleep_can_wake, bool):
+        can_wake = sleep_can_wake
+    else:
+        elapsed_value = _finite_body_number(sleep_elapsed)
+        can_wake = (
+            elapsed_value is not None
+            and elapsed_value >= SLEEP_MIN_GAME_HOURS
+        )
+    if can_wake:
+        return "已睡满，可按 Ctrl+R 醒来"
+    elapsed_value = _finite_body_number(sleep_elapsed)
+    if elapsed_value is None or elapsed_value < 0.0:
+        elapsed_value = 0.0
+    return (
+        f"已睡 {elapsed_value:.1f}/{SLEEP_MIN_GAME_HOURS:.1f} 游戏小时"
+    )
+
+
 def _body_field(body: object, name: str, default=None):
     """Read one body field from a namespace or a plain mapping."""
     if body is None:
@@ -747,7 +777,9 @@ class BodyStatusPanel(QFrame):
     """Compact top-left body overlay.
 
     While collapsed it paints exactly one line: the current readable symptoms,
-    the visible sleep state (``睡眠中 · 质量 好/一般/差``), or the neutral
+    the visible sleep state with quality and min-sleep progress
+    (``睡眠中 · 质量 好 · 已睡 1.2/4.0 游戏小时`` or
+    ``睡眠中 · 质量 好 · 已睡满，可按 Ctrl+R 醒来``), or the neutral
     ``状态尚可`` when there are none.  Expanding (H) adds the five public needs
     and active conditions.  The hidden health aggregate is never part of the
     public payload and is never drawn here.
@@ -834,6 +866,8 @@ class BodyStatusPanel(QFrame):
         resting: bool = False,
         sleeping: bool = False,
         sleep_quality: object = None,
+        sleep_elapsed: object = None,
+        sleep_can_wake: object = None,
     ) -> None:
         raw_needs = _body_field(body, "needs", None)
         if not isinstance(raw_needs, dict):
@@ -857,9 +891,13 @@ class BodyStatusPanel(QFrame):
         symptom_list = "、".join(symptoms)
         if sleeping:
             quality_label = _sleep_quality_label(sleep_quality)
-            sleep_text = (
-                "睡眠中" if quality_label is None else f"睡眠中 · 质量 {quality_label}"
+            sleep_parts = ["睡眠中"]
+            if quality_label is not None:
+                sleep_parts.append(f"质量 {quality_label}")
+            sleep_parts.append(
+                _sleep_progress_text(sleep_elapsed, sleep_can_wake)
             )
+            sleep_text = " · ".join(sleep_parts)
             if symptoms:
                 symptom_text = sleep_text + " · 症状：" + symptom_list
                 symptom_accessible = (
@@ -4486,6 +4524,8 @@ class MainWindow(QMainWindow):
         self._chat_signature_value: object | None = None
         self._chat_status_source: str | None = None
         self._account_logged_out = False
+        #: Target of the latest async sleep command (None when none in flight).
+        self._sleep_command_target: bool | None = None
         self.logout_button: QPushButton | None = None
 
         central = QWidget(self)
@@ -5409,27 +5449,49 @@ class MainWindow(QMainWindow):
             return
         if action == "sleep":
             sleeping = result.get("sleeping")
+            reason = result.get("reason")
+            if reason is not None:
+                if reason == "downed":
+                    self._show_hint("无法睡眠：当前状态无法行动")
+                else:
+                    self._show_hint("无法睡眠：服务端未接受睡眠请求")
+                return
             if isinstance(sleeping, bool):
                 # The command result is authoritative for the next Ctrl+R
                 # toggle, so apply it before the next view refresh arrives.
                 self.world.sleeping = sleeping
-                self.world.sleep_quality = (
-                    _finite_body_number(result.get("sleepQuality"))
-                    if sleeping
-                    else None
-                )
                 if sleeping:
                     # Sleeping and resting are mutually exclusive server-side.
                     self.world.resting = False
+                    self.world.sleep_quality = _finite_body_number(
+                        result.get("sleepQuality")
+                    )
+                    elapsed = _finite_body_number(result.get("sleepElapsed"))
+                    self.world.sleep_elapsed = (
+                        elapsed
+                        if elapsed is not None and elapsed >= 0.0
+                        else 0.0
+                    )
+                    raw_can_wake = result.get("sleepCanWake")
+                    self.world.sleep_can_wake = (
+                        raw_can_wake
+                        if isinstance(raw_can_wake, bool)
+                        else self.world.sleep_elapsed >= SLEEP_MIN_GAME_HOURS
+                    )
+                else:
+                    self.world.sleep_quality = None
+                    self.world.sleep_elapsed = 0.0
+                    self.world.sleep_can_wake = False
                 self._refresh_body_panel()
             if sleeping is True:
                 quality_label = _sleep_quality_label(result.get("sleepQuality"))
-                hint = "开始睡眠"
+                hint = (
+                    f"开始睡眠：至少 {SLEEP_MIN_GAME_HOURS:.1f} 游戏小时"
+                    "（4 分钟），睡满后按 Ctrl+R 醒来"
+                )
                 if quality_label is not None:
                     hint += f" · 质量 {quality_label}"
                 self._show_hint(hint, color="#a9e6bf")
-            elif result.get("reason") == "downed":
-                self._show_hint("无法睡眠：当前状态无法行动")
             elif sleeping is False:
                 self._show_hint("已醒来", color="#a9e6bf")
             else:
@@ -5445,12 +5507,19 @@ class MainWindow(QMainWindow):
     def _on_session_command_result(self, action, payload, error) -> None:
         if error is not None:
             if action == "sleep":
-                self._show_hint(f"无法睡眠：{error}")
+                waking = self._sleep_command_target is False
+                if self._sleep_command_target is None:
+                    waking = bool(getattr(self.world, "sleeping", False))
+                self._sleep_command_target = None
+                prefix = "还不能醒来" if waking else "无法睡眠"
+                self._show_hint(f"{prefix}：{error}")
             else:
                 self._show_hint(f"操作失败：{error}")
             if action == "say":
                 self._show_chat_status(f"聊天发送失败：{error}", error=True)
         else:
+            if action == "sleep":
+                self._sleep_command_target = None
             self._show_command_result(action, payload)
         self._refresh_inventory_views()
         self.canvas.update()
@@ -5568,6 +5637,7 @@ class MainWindow(QMainWindow):
             except (RuntimeError, ValueError) as error:
                 self._show_hint(f"无法睡眠：{error}")
             else:
+                self._sleep_command_target = target
                 self._show_hint(
                     "正在请求开始睡眠…" if target else "正在请求醒来…",
                     color="#cfe3d5",
@@ -5577,7 +5647,10 @@ class MainWindow(QMainWindow):
         try:
             response = self.world.command(command)
         except (WorldError, OSError) as error:
-            self._show_hint(f"无法睡眠：{error}")
+            if target is False:
+                self._show_hint(f"还不能醒来：{error}")
+            else:
+                self._show_hint(f"无法睡眠：{error}")
             self.canvas.setFocus()
             return
         self._show_command_result("sleep", response)
@@ -5748,6 +5821,8 @@ class MainWindow(QMainWindow):
             bool(getattr(self.world, "resting", False)),
             bool(getattr(self.world, "sleeping", False)),
             getattr(self.world, "sleep_quality", None),
+            sleep_elapsed=getattr(self.world, "sleep_elapsed", 0.0),
+            sleep_can_wake=getattr(self.world, "sleep_can_wake", None),
         )
         panel.set_expanded(self._body_panel_open)
         self._position_body_panel()
@@ -5927,8 +6002,12 @@ class MainWindow(QMainWindow):
             "Tab 或 I：打开/关闭 27 格背包\n"
             "1 / 2 / 3：选择右手第 1-3 格；Ctrl+1 / Ctrl+2 / Ctrl+3：选择左手第 1-3 格\n"
             "F：使用当前右手格；Ctrl+F：使用当前左手格（吃树莓/花簇，或用 3 根枯枝点燃篝火）\n"
-            "R：在篝火旁开始/停止休息；附近没有篝火时服务端会拒绝并在底部提示\n"
-            "Ctrl+R 睡眠：开始/停止睡眠（随处可睡；与休息互斥；移动、采集、使用物品、休息会先醒来；质量显示在左上角）\n"
+            "R：在篝火旁开始/停止休息（休息不是睡眠）；附近没有篝火时服务端会拒绝并在底部提示\n"
+            "Ctrl+R 睡眠：随处可睡，至少睡满 4 游戏小时（4 分钟）后可按 Ctrl+R 醒来；"
+            "睡满前无法醒来，移动、采集、使用物品、休息也会被拒绝；"
+            "睡满后这些动作会先自动醒来；开始睡眠会停止休息；质量显示在左上角\n"
+            "睡眠恢复：正常睡眠恢复精力的效果很强（约每游戏小时 30 × 睡眠质量，不受健康拖累）；"
+            "精力不足时别只靠篝火休息\n"
             "H：展开/收起左上角身体状态（水分、饱食、体温 °C、精力、精神及流感等状况；不显示隐藏生命）\n"
             "点击物品格：先点来源格再点目标格，整堆移动（可在右手、左手、背包间互移）；同物品合并到堆叠上限，不同物品交换\n"
             f"M：打开/关闭本地地图（以玩家为中心显示 {MAP_VIEW_MAX_WIDTH}×{MAP_VIEW_MAX_HEIGHT} 格，"

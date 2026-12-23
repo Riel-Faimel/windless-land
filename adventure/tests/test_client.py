@@ -20,6 +20,7 @@ from adventure.client import (
     RemoteWorldError,
     _parse_body,
     _parse_campfires,
+    _parse_sleep_elapsed,
     _parse_sleep_quality,
     _request_wire,
     account_error_text,
@@ -772,17 +773,23 @@ class RemoteWorldTests(unittest.TestCase):
         remote = RemoteWorld(self.session_file)
         self.assertFalse(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
         remote.join_as_human()
         actor_id = remote.actor_id
         assert actor_id is not None
         remote.refresh_view(21, 11)
         self.assertFalse(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
 
         response = remote.command({"action": "sleep", "sleeping": True})
         self.assertEqual(response["action"], "sleep")
         self.assertIs(response["result"]["sleeping"], True)
         self.assertIsInstance(response["result"]["sleepQuality"], float)
+        self.assertEqual(response["result"]["sleepElapsed"], 0.0)
+        self.assertIs(response["result"]["sleepCanWake"], False)
         # The command result only updates inventory/revision; the view is
         # refreshed on the next request, which is what carries sleep state.
         self.assertFalse(remote.sleeping)
@@ -795,37 +802,100 @@ class RemoteWorldTests(unittest.TestCase):
         assert remote.sleep_quality is not None
         self.assertGreaterEqual(remote.sleep_quality, 0.0)
         self.assertLessEqual(remote.sleep_quality, 1.0)
+        self.assertEqual(remote.sleep_elapsed, view["sleepElapsed"])
+        self.assertIs(remote.sleep_can_wake, view["sleepCanWake"])
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
 
         observation = self.world.observation_snapshot(actor_id, 2)
         self.assertTrue(observation["sleeping"])
         self.assertIsInstance(observation["sleepQuality"], float)
+        self.assertEqual(observation["sleepElapsed"], 0.0)
+        self.assertIs(observation["sleepCanWake"], False)
         remote.sleeping = False
         remote.sleep_quality = None
+        remote.sleep_elapsed = 9.0
+        remote.sleep_can_wake = True
         remote._apply_survival_fields(observation)
         self.assertTrue(remote.sleeping)
         self.assertAlmostEqual(
             remote.sleep_quality, observation["sleepQuality"]
         )
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
+
+        # An early wake fails and leaves the actor asleep; the refreshed view
+        # still reports progress.
+        with self.assertRaises(RemoteWorldError) as error:
+            remote.command({"action": "sleep", "sleeping": False})
+        self.assertIn("睡眠至少需要 4.0 游戏小时", str(error.exception))
+        remote.refresh_view(21, 11)
+        self.assertTrue(remote.sleeping)
+        self.assertFalse(remote.sleep_can_wake)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+
+        # Progress is carried by every view while sleeping.
+        body = self.world._bodies.require(actor_id)
+        body.sleep_elapsed = 1.2
+        remote.refresh_view(21, 11)
+        view = self.world.view_snapshot(actor_id, 5, 5)
+        self.assertEqual(view["sleepElapsed"], 1.2)
+        self.assertIs(view["sleepCanWake"], False)
+        self.assertAlmostEqual(remote.sleep_elapsed, 1.2)
+        self.assertFalse(remote.sleep_can_wake)
+
+        body.sleep_elapsed = 4.0
+        remote.refresh_view(21, 11)
+        view = self.world.view_snapshot(actor_id, 5, 5)
+        self.assertEqual(view["sleepElapsed"], 4.0)
+        self.assertIs(view["sleepCanWake"], True)
+        self.assertAlmostEqual(remote.sleep_elapsed, 4.0)
+        self.assertTrue(remote.sleep_can_wake)
 
         response = remote.command({"action": "sleep", "sleeping": False})
-        self.assertEqual(response["result"], {"sleeping": False})
+        self.assertEqual(
+            response["result"],
+            {"sleeping": False, "sleepElapsed": 0.0, "sleepCanWake": False},
+        )
         remote.refresh_view(21, 11)
         self.assertFalse(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
         observation = self.world.observation_snapshot(actor_id, 2)
         self.assertFalse(observation["sleeping"])
         self.assertIsNone(observation["sleepQuality"])
+        self.assertEqual(observation["sleepElapsed"], 0.0)
+        self.assertIs(observation["sleepCanWake"], False)
         remote.sleeping = True
         remote.sleep_quality = 0.9
+        remote.sleep_elapsed = 2.0
+        remote.sleep_can_wake = False
         remote._apply_survival_fields(observation)
         self.assertFalse(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
 
         self.assertEqual(_parse_sleep_quality(0.0), 0.0)
         self.assertEqual(_parse_sleep_quality(1), 1.0)
         self.assertEqual(_parse_sleep_quality(0.75), 0.75)
         for invalid in (None, True, "0.5", -0.1, 1.01, float("nan"), float("inf")):
             self.assertIsNone(_parse_sleep_quality(invalid))
+        self.assertEqual(_parse_sleep_elapsed(0.0), 0.0)
+        self.assertEqual(_parse_sleep_elapsed(2), 2.0)
+        self.assertEqual(_parse_sleep_elapsed(1.25), 1.25)
+        for invalid in (
+            None,
+            True,
+            "1.5",
+            -0.1,
+            float("nan"),
+            float("inf"),
+            [],
+            {},
+        ):
+            self.assertEqual(_parse_sleep_elapsed(invalid), 0.0)
 
     def test_survival_parsers_degrade_safely_when_fields_are_missing_or_bad(self) -> None:
         self.assertIsNone(_parse_body(None))
@@ -911,6 +981,8 @@ class RemoteWorldTests(unittest.TestCase):
         bad["resting"] = "true"
         bad["sleeping"] = "yes"
         bad["sleepQuality"] = 1.5
+        bad["sleepElapsed"] = "1.5"
+        bad["sleepCanWake"] = "yes"
         remote._apply_state(bad)
         self.assertIsNotNone(remote.body)
         self.assertIsNone(remote.body.needs["hydration"])
@@ -919,6 +991,8 @@ class RemoteWorldTests(unittest.TestCase):
         self.assertFalse(remote.resting)
         self.assertFalse(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
         self.assertEqual(remote.actor_count, self.world.actor_count)
 
         # Every malformed combination falls back to the safe awake defaults.
@@ -930,15 +1004,40 @@ class RemoteWorldTests(unittest.TestCase):
                 remote._apply_state(malformed)
                 self.assertFalse(remote.sleeping)
                 self.assertIsNone(remote.sleep_quality)
+        # Malformed progress fields are safe independently of sleeping.
+        for raw_elapsed in ("1.0", True, -0.1, float("nan"), [], {}):
+            for raw_can_wake in ("true", 1, None, [], {}):
+                malformed = copy.deepcopy(state)
+                malformed["sleepElapsed"] = raw_elapsed
+                malformed["sleepCanWake"] = raw_can_wake
+                remote._apply_state(malformed)
+                self.assertEqual(remote.sleep_elapsed, 0.0)
+                self.assertFalse(remote.sleep_can_wake)
 
         # A valid sleeping flag with an unreadable quality still parses the
         # flag and simply has no quality label to show.
         degraded = copy.deepcopy(state)
         degraded["sleeping"] = True
         degraded["sleepQuality"] = "unknown"
+        degraded["sleepElapsed"] = 1.2
+        degraded["sleepCanWake"] = False
         remote._apply_state(degraded)
         self.assertTrue(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 1.2)
+        self.assertFalse(remote.sleep_can_wake)
+
+        # A valid sleeping flag with valid elapsed still parses even when the
+        # other sleep fields are unreadable; sleepCanWake defaults to False.
+        degraded_no_wake = copy.deepcopy(state)
+        degraded_no_wake["sleeping"] = True
+        degraded_no_wake["sleepQuality"] = "unknown"
+        degraded_no_wake["sleepElapsed"] = "bad"
+        degraded_no_wake["sleepCanWake"] = "yes"
+        remote._apply_state(degraded_no_wake)
+        self.assertTrue(remote.sleeping)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
 
         none_body = copy.deepcopy(state)
         none_body["body"] = None
@@ -951,12 +1050,16 @@ class RemoteWorldTests(unittest.TestCase):
         legacy.pop("resting")
         legacy.pop("sleeping")
         legacy.pop("sleepQuality")
+        legacy.pop("sleepElapsed")
+        legacy.pop("sleepCanWake")
         remote._apply_state(legacy)
         self.assertIsNone(remote.body)
         self.assertEqual(remote.campfires, ())
         self.assertFalse(remote.resting)
         self.assertFalse(remote.sleeping)
         self.assertIsNone(remote.sleep_quality)
+        self.assertEqual(remote.sleep_elapsed, 0.0)
+        self.assertFalse(remote.sleep_can_wake)
         self.assertEqual(remote.actor_count, self.world.actor_count)
 
     def test_fetch_map_is_fresh_at_server_maximum_and_read_only(self) -> None:
