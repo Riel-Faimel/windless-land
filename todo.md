@@ -18,7 +18,7 @@
 - **最短睡眠**（`6f5cf46`，`sleep-core-v12`）：`SLEEP_MIN_GAME_HOURS=4.0`（4 现实分钟）；持久化 `sleepElapsed`（旧 format8 缺省0）；未满前 `sleep:false` / 物理动作被拒（`WorldError` 中文剩余时间），满后按 Ctrl+R 醒，无自动醒；`sleepElapsed`/`sleepCanWake` 顶层公开字段；`SAVE_FORMAT=8`、`API_VERSION=6` 不变；`sleep:true` 幂等不重置。
 - **强睡眠恢复**：`SLEEP_ENERGY_RECOVERY_PER_HOUR=30.0`，睡眠 = `30×sleepQuality`/小时，**不乘隐藏健康系数**；满质量约 4h 回满，雪地+火 quality .7 约 4.8h；仍受水分/饱食≥30、流感期因子和睡眠债 penalty/ceiling。`R` 火边休息保留（清醒的短休息精力恢复仍按健康系数 ×2.0；与睡眠是两套）。
 - **UI/插件**（`36b1515`、`ec21ca2`，`sleep-ui-v12`、`sleep-plugin-v12`）：显示“睡眠中 · 质量 · 已睡 X/4.0 游戏小时/已睡满可按 Ctrl+R 醒”；提前醒提示“还不能醒来…”且不乐观清除睡眠；help/底部提示4h；插件状态文本含 elapsed/remaining/canWake、prompt/工具说明/README 更新。合并 `c625b02`。
-- **验证（少测试）**：core `test_body`41+hands20+world25，UI client29+inventory_ui18+6 targeted，plugin165；lead 合并后只检查 `git diff --check`，未再跑全量。文档更新后 commit/push 待记录。
+- **验证（少测试）**：core `test_body`41+hands20+world25，UI client29+inventory_ui18+6 targeted，plugin165；lead 合并后只检查 `git diff --check`，未再跑全量。文档在 `36d1fb9` 已提交并推送。
 
 ## 2026-12-24 生存版 v1（已合入本地 main）
 
