@@ -7,12 +7,9 @@ PyInstaller onedir builds agree), validates the complete required inventory,
 and loads and scales each image once to the requested cell pixel size.  The Qt
 widgets keep the resulting pixmaps in memory; paint events never touch disk.
 
-The checked-in 60x60 PNGs are the final static art: Kenney CC0 Roguelike/RPG
-pack tiles and motifs regraded into Windless Land's muted palette, then
-supersampled and softened into rounded, anti-aliased shapes.  They are shipped
-as 60x60 sprites and drawn with ``DEFAULT_SAMPLING = "smooth"``.  Source tiles,
-palettes and the rebuild script are documented in
-``adventure/assets/README.md``.
+The checked-in PNGs are temporary placeholders exported from the former
+procedural painters.  They are not final art.  Replacing them later only means
+dropping new square RGBA PNGs with the same names into the same directories.
 """
 
 from __future__ import annotations
@@ -44,14 +41,14 @@ from .terrain import (
     get_generator_appearance,
 )
 
-#: The shipped sprites are rounded, anti-aliased 60x60 art, so ``"smooth"``
-#: (Qt SmoothTransformation) keeps edges clean at both 30px (DPR 1) and 60px
-#: (DPR 2).  ``"nearest"`` remains available as an explicit opt-in.
+#: ``"smooth"`` fits the painted placeholder art; ``"nearest"`` keeps hard
+#: pixel edges for pixel-art replacements.  Switch ``DEFAULT_SAMPLING`` (or pass
+#: ``sampling="nearest"`` to the loaders) when the chosen art needs it.
 SamplingMode = Literal["smooth", "nearest"]
 SAMPLING_MODES: tuple[SamplingMode, ...] = ("smooth", "nearest")
 DEFAULT_SAMPLING: SamplingMode = "smooth"
 
-#: Smallest accepted source edge; the shipped art is 60x60.
+#: Smallest accepted source edge; 64/128/256 px art is typical.
 MIN_SOURCE_PIXELS = 16
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
