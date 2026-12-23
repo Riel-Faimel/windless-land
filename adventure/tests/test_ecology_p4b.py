@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import copy
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.actors import Actor
 from adventure.ecology import (
     DEFAULT_BEHAVIOR_MODULES,
@@ -179,7 +179,7 @@ class _P4bTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
     def _world(
         self,
@@ -259,7 +259,7 @@ class P4bScaleAndWebTests(_P4bTestCase):
         )
 
         first.save()
-        payload = json.loads(first_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(first_path)
         self.assertEqual(payload["ecology"]["version"], 5)
         self.assertNotIn("creatures", payload)
         self.assertIn("foodWeb", payload["ecology"]["local"][0])
@@ -289,7 +289,7 @@ class P4bScaleAndWebTests(_P4bTestCase):
         base_key = RegionKey.local(0, 0)
         base.ecology.region_state(base_key, now=1000.0)
         base.save()
-        original_payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        original_payload = read_save_payload(self.save_path)
         original_local = {
             (entry["x"], entry["y"]): entry
             for entry in _local_entries(original_payload)
@@ -430,68 +430,30 @@ class P4bScaleAndWebTests(_P4bTestCase):
 
 
 class P4bPersistenceTests(_P4bTestCase):
-    def test_old_p2_v1_regions_load_without_resampling_or_losing_state(self) -> None:
+    def test_legacy_v1_regions_are_rejected(self) -> None:
         world = self._world()
         local_key = RegionKey.local(0, 0)
         macro_key = RegionKey.macro(0, 0)
         world.ecology.region_state(local_key, now=1000.0)
         world.ecology.region_state(macro_key, now=1000.0)
         world.save()
-        original = json.loads(self.save_path.read_text(encoding="utf-8"))
+        original = read_save_payload(self.save_path)
         legacy = copy.deepcopy(original)
         legacy["ecology"]["version"] = 1
         for entry in legacy["ecology"]["local"] + legacy["ecology"]["macro"]:
             entry.pop("foodWeb", None)
-        self.save_path.write_text(json.dumps(legacy), encoding="utf-8")
+        write_save_payload(self.save_path, legacy)
 
-        loaded = World.load(self.save_path)
-        loaded_payload = loaded.ecology.to_payload()
-        self.assertEqual(loaded_payload["version"], 5)
-        self.assertEqual(
-            _strip_web(loaded_payload["local"][0]),
-            _strip_web(_local_entries(original)[0]),
-        )
-        self.assertEqual(
-            _strip_web(loaded_payload["macro"][0]),
-            _strip_web(_macro_entries(original)[0]),
-        )
-        self.assertIsNone(loaded.ecology.region_state(local_key).food_web)
-        with mock.patch(
-            "adventure.ecology.manager.sample_food_web",
-            side_effect=AssertionError("legacy v1 region must not resample"),
-        ):
-            loaded.ecology.region_state(local_key)
-            loaded.ecology.region_state(macro_key)
-            loaded.ecology.carrying_capacity(local_key, "rabbit")
-            loaded.register_interest_rect(0, 0, 0, 0, now=1000.0)
-            loaded.tick(1000.5)
-
-        # A legacy region keeps its state and is saved missing the web field.
-        loaded.save()
-        saved = json.loads(self.save_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["ecology"]["version"], 5)
-        self.assertNotIn("creatures", saved)
-        self.assertNotIn("foodWeb", saved["ecology"]["local"][0])
-
-    def test_old_save_without_ecology_generates_new_web_on_demand(self) -> None:
-        world = self._world()
-        world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
-        payload.pop("ecology")
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
-        loaded = World.load(self.save_path)
-        self.assertEqual(loaded.ecology.to_payload()["local"], [])
-        state = loaded.ecology.region_state(RegionKey.local(0, 0), now=1000.0)
-        self.assertIsNotNone(state.food_web)
-        self.assertIn("rabbit", state.food_web.species)
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
 
     def test_malformed_food_web_payload_is_rejected(self) -> None:
         world = self._world()
         world.ecology.region_state(RegionKey.local(0, 0), now=1000.0)
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload["ecology"]["local"][0]["foodWeb"]["version"] = 999
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 

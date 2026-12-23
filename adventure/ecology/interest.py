@@ -190,34 +190,40 @@ class InterestTracker:
     def restore_payload(
         self, payload: object, *, now: float | None = None
     ) -> tuple[RegionKey, ...]:
-        """Restore saved records and cap; optionally prune at *now*.
-
-        Old ecology versions have no interest object and therefore start empty.
-        Invalid structures raise ``ValueError`` for the enclosing SaveError path.
-        """
+        """Restore saved records and cap; optionally prune at *now*."""
         if not isinstance(payload, dict):
             raise ValueError("interest payload must be an object")
-        raw_ttl = payload.get("ttlSeconds")
-        raw_max = payload.get("maxActiveLocalRegions")
-        if raw_ttl is not None:
-            self._ttl_seconds = _positive_finite(raw_ttl, "interest ttlSeconds")
-        if raw_max is not None:
-            self._max_active = self._validate_max(raw_max)
-        raw_sequence = payload.get("sequence", 0)
+        required = {
+            "ttlSeconds",
+            "maxActiveLocalRegions",
+            "sequence",
+            "evictions",
+            "records",
+        }
+        missing = sorted(required - set(payload))
+        if missing:
+            raise ValueError(
+                f"interest payload missing fields: {', '.join(missing)}"
+            )
+        self._ttl_seconds = _positive_finite(
+            payload["ttlSeconds"], "interest ttlSeconds"
+        )
+        self._max_active = self._validate_max(payload["maxActiveLocalRegions"])
+        raw_sequence = payload["sequence"]
         if (
             isinstance(raw_sequence, bool)
             or not isinstance(raw_sequence, int)
             or raw_sequence < 0
         ):
             raise ValueError("interest sequence must be a non-negative integer")
-        raw_evictions = payload.get("evictions", 0)
+        raw_evictions = payload["evictions"]
         if (
             isinstance(raw_evictions, bool)
             or not isinstance(raw_evictions, int)
             or raw_evictions < 0
         ):
             raise ValueError("interest evictions must be a non-negative integer")
-        raw_records = payload.get("records", [])
+        raw_records = payload["records"]
         if not isinstance(raw_records, list):
             raise ValueError("interest records must be a list")
         records: dict[RegionKey, InterestRecord] = {}

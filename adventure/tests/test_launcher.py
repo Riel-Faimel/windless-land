@@ -1,7 +1,9 @@
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 # Keep UI tests headless while still using the installed Windows fonts.
@@ -10,12 +12,14 @@ if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
     os.environ["QT_QPA_FONTDIR"] = r"C:\Windows\Fonts"
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox
 
-from adventure.launcher import NewWorldDialog, WorldListWindow
+from adventure.client import ACCOUNT_ERROR_TEXT, RemoteWorldError
+from adventure.launcher import JoinRemoteDialog, NewWorldDialog, WorldListWindow
 from adventure.processes import SessionState
+from adventure.tests._wire_http import write_session_file
 from adventure.ui import apply_dark_theme
-from adventure.world import World
+from adventure.world import WORLD_SAVE_FILENAME, World
 from adventure.world_store import WorldCatalog, WorldSummary
 
 WORLD_ITEM_ROLE = int(Qt.ItemDataRole.UserRole)
@@ -54,6 +58,166 @@ class FakeSession:
 
     def read_log(self, which: str = "server") -> str:
         return f"{which} log"
+
+
+class FakeAccountWorld:
+    def __init__(self) -> None:
+        self.account_name: str | None = "爱丽丝"
+        self.resume_token: str | None = "resume-token"
+        self.logged_out = False
+        self.login_calls: list[tuple[str, str]] = []
+        self.register_calls: list[tuple[str, str, str, str]] = []
+        self.resume_calls: list[str] = []
+
+    def login_account(self, name: str, password: str) -> dict:
+        self.login_calls.append((name, password))
+        return {}
+
+    def register_account(
+        self,
+        join_code: str,
+        name: str,
+        password: str,
+        kind: str = "human",
+    ) -> dict:
+        self.register_calls.append((join_code, name, password, kind))
+        return {}
+
+    def resume_account(self, token: str) -> dict:
+        self.resume_calls.append(token)
+        return {}
+
+
+class JoinRemoteDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        apply_dark_theme(cls.app)
+
+    def setUp(self) -> None:
+        self.dialog = JoinRemoteDialog()
+        self.addCleanup(self.dialog.deleteLater)
+
+    def _fill(
+        self,
+        dialog: JoinRemoteDialog,
+        *,
+        address: str = "192.168.1.20:8765",
+        name: str = " 爱丽丝 ",
+        password: str = "秘密pw",
+        join_code: str = "",
+    ) -> None:
+        dialog.address_edit.setText(address)
+        dialog.name_edit.setText(name)
+        dialog.password_edit.setText(password)
+        dialog.join_code_edit.setText(join_code)
+
+    def test_password_is_masked_and_fields_validate_before_network(self) -> None:
+        dialog = self.dialog
+        self.assertEqual(
+            dialog.password_edit.echoMode(), QLineEdit.EchoMode.Password
+        )
+        self.assertEqual(dialog.password_edit.text(), "")
+        self.assertTrue(dialog.error_label.isHidden())
+
+        dialog._attempt(False)
+        self.assertEqual(dialog.result(), int(QDialog.DialogCode.Rejected))
+        self.assertIn("服务器地址", dialog.error_label.text())
+
+        dialog.address_edit.setText("192.168.1.20:8765")
+        dialog._attempt(False)
+        self.assertIn("昵称", dialog.error_label.text())
+
+        dialog.name_edit.setText("   ")
+        dialog._attempt(False)
+        self.assertIn("昵称", dialog.error_label.text())
+
+        dialog.name_edit.setText("  爱丽丝  ")
+        dialog._attempt(False)
+        self.assertIn("密码", dialog.error_label.text())
+
+        dialog.password_edit.setText("秘密pw")
+        self.assertEqual(dialog.password_edit.text(), "秘密pw")
+        dialog._attempt(True)
+        self.assertIn("加入码", dialog.error_label.text())
+        self.assertFalse(dialog.error_label.isHidden())
+
+    def test_login_needs_no_join_code_and_uses_the_controller_session(self) -> None:
+        world = FakeAccountWorld()
+        self._fill(self.dialog)
+        with mock.patch(
+            "adventure.launcher.RemoteWorld.for_address", return_value=world
+        ) as factory:
+            self.dialog._attempt(False)
+        self.assertEqual(self.dialog.result(), int(QDialog.DialogCode.Accepted))
+        factory.assert_called_once_with("192.168.1.20:8765")
+        self.assertEqual(world.login_calls, [("爱丽丝", "秘密pw")])
+        self.assertEqual(self.dialog.mode, "login")
+        self.assertIs(self.dialog.world, world)
+        self.assertTrue(self.dialog.error_label.isHidden())
+
+    def test_register_sends_join_code_and_human_kind(self) -> None:
+        world = FakeAccountWorld()
+        self._fill(self.dialog, join_code="  JOIN-42  ")
+        with mock.patch(
+            "adventure.launcher.RemoteWorld.for_address", return_value=world
+        ) as factory:
+            self.dialog._attempt(True)
+        self.assertEqual(self.dialog.result(), int(QDialog.DialogCode.Accepted))
+        factory.assert_called_once_with("192.168.1.20:8765")
+        self.assertEqual(
+            world.register_calls,
+            [("JOIN-42", "爱丽丝", "秘密pw", "human")],
+        )
+        self.assertEqual(self.dialog.mode, "register")
+        self.assertIs(self.dialog.world, world)
+
+    def test_error_is_human_readable_and_password_can_be_corrected(self) -> None:
+        world = mock.Mock()
+        world.login_account.side_effect = RemoteWorldError(
+            "Invalid account name or password.",
+            code="INVALID_CREDENTIALS",
+            status=401,
+        )
+        self._fill(self.dialog)
+        with mock.patch(
+            "adventure.launcher.RemoteWorld.for_address", return_value=world
+        ):
+            self.dialog._attempt(False)
+        self.assertEqual(self.dialog.result(), int(QDialog.DialogCode.Rejected))
+        self.assertFalse(self.dialog.error_label.isHidden())
+        self.assertEqual(
+            self.dialog.error_label.text(),
+            ACCOUNT_ERROR_TEXT["INVALID_CREDENTIALS"],
+        )
+        self.assertNotIn("Invalid account", self.dialog.error_label.text())
+        self.assertEqual(self.dialog.password_edit.selectedText(), "秘密pw")
+
+    def test_resume_button_uses_the_saved_token_and_cancel_closes(self) -> None:
+        dialog = JoinRemoteDialog(
+            saved_remote={
+                "address": "192.168.1.20:8765",
+                "name": "爱丽丝",
+                "resumeToken": "resume-abc",
+            }
+        )
+        self.addCleanup(dialog.deleteLater)
+        self.assertIsNotNone(dialog.resume_button)
+        world = FakeAccountWorld()
+        with mock.patch(
+            "adventure.launcher.RemoteWorld.for_address", return_value=world
+        ):
+            dialog.resume_button.click()
+        self.assertEqual(dialog.result(), int(QDialog.DialogCode.Accepted))
+        self.assertEqual(world.resume_calls, ["resume-abc"])
+        self.assertEqual(dialog.mode, "resume")
+
+        cancel = self.dialog
+        self._fill(cancel)
+        cancel.cancel_button.click()
+        self.assertEqual(cancel.result(), int(QDialog.DialogCode.Rejected))
+        self.assertIsNone(cancel.world)
 
 
 class LauncherUiTests(unittest.TestCase):
@@ -119,7 +283,7 @@ class LauncherUiTests(unittest.TestCase):
     def test_empty_and_corrupt_worlds_disable_start(self) -> None:
         broken_dir = self.saves_dir / "worlds" / "broken"
         broken_dir.mkdir(parents=True)
-        (broken_dir / "world.json").write_text("{broken", encoding="utf-8")
+        (broken_dir / WORLD_SAVE_FILENAME).write_bytes(b"broken")
         self.window.refresh_worlds(select_id="broken")
         self.app.processEvents()
         self.assertEqual(self.window.detail_title.text(), "broken（无法读取）")
@@ -177,7 +341,11 @@ class LauncherUiTests(unittest.TestCase):
         self.assertEqual(self.window.world_list.count(), 3)
         self.assertEqual(self.window.detail_title.text(), "第三个世界")
         self.assertIn("third-seed", self.window.detail_seed.text())
-        created = World.load(self.catalog.worlds_dir / self.window.selected_summary().id / "world.json")
+        created = World.load(
+            self.catalog.worlds_dir
+            / self.window.selected_summary().id
+            / WORLD_SAVE_FILENAME
+        )
         self.assertEqual(created.name, "第三个世界")
 
     def test_delete_action_removes_the_selected_world(self) -> None:
@@ -237,6 +405,95 @@ class LauncherUiTests(unittest.TestCase):
         self.assertEqual(session.clients, [None, "Alice"])
         self.window._tick()
         self.assertIn("客户端 2/2 个运行中", self.window.status_label.text())
+
+    def test_remote_join_saves_resume_and_opens_an_account_window(self) -> None:
+        world = FakeAccountWorld()
+
+        class FakeDialog:
+            def __init__(self, parent=None, *, saved_remote=None) -> None:
+                self.saved_remote = saved_remote
+                self.address_edit = SimpleNamespace(text=lambda: "192.168.1.20:8765")
+                self.name_edit = SimpleNamespace(text=lambda: "爱丽丝")
+                self.world = world
+
+            def exec(self) -> int:
+                return int(QDialog.DialogCode.Accepted)
+
+        with mock.patch(
+            "adventure.launcher.JoinRemoteDialog", FakeDialog
+        ), mock.patch("adventure.launcher.run_account_client") as run:
+            self.window._open_join_remote_dialog()
+        run.assert_called_once_with(world)
+        saved = json.loads(self.window.resume_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved,
+            {
+                "address": "192.168.1.20:8765",
+                "name": "爱丽丝",
+                "resumeToken": "resume-token",
+            },
+        )
+        self.assertNotIn("password", saved)
+
+    def test_explicit_remote_logout_clears_the_saved_token_and_reopens_login(self) -> None:
+        world = FakeAccountWorld()
+        dialogs = []
+
+        class FakeDialog:
+            def __init__(self, parent=None, *, saved_remote=None) -> None:
+                self.saved_remote = dict(saved_remote or {})
+                self.address_edit = SimpleNamespace(text=lambda: "192.168.1.20:8765")
+                self.name_edit = SimpleNamespace(text=lambda: "爱丽丝")
+                self.world = world
+                dialogs.append(self)
+
+            def exec(self) -> int:
+                if len(dialogs) == 1:
+                    return int(QDialog.DialogCode.Accepted)
+                return int(QDialog.DialogCode.Rejected)
+
+        def fake_run(_world):
+            _world.logged_out = True
+
+        with mock.patch(
+            "adventure.launcher.JoinRemoteDialog", FakeDialog
+        ), mock.patch(
+            "adventure.launcher.run_account_client", side_effect=fake_run
+        ) as run:
+            self.window._open_join_remote_dialog()
+        run.assert_called_once_with(world)
+        self.assertEqual(len(dialogs), 2)
+        self.assertNotIn("resumeToken", dialogs[1].saved_remote)
+        saved = json.loads(self.window.resume_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved, {"address": "192.168.1.20:8765", "name": "爱丽丝"}
+        )
+
+    def test_running_world_shows_lan_addresses_and_join_code(self) -> None:
+        with mock.patch("adventure.launcher.LocalGameSession", FakeSession):
+            self.window._start_selected()
+        write_session_file(
+            self.session_file,
+            host="0.0.0.0",
+            port=43123,
+            joinCode="JOIN-7788",
+            presenceGraceSeconds=30.0,
+        )
+        with mock.patch(
+            "adventure.launcher.local_ipv4_addresses",
+            return_value=("192.168.1.50", "10.0.0.7", "127.0.0.1"),
+        ):
+            self.window._update_detail()
+        text = self.window.network_label.text()
+        self.assertIn("192.168.1.50:43123", text)
+        self.assertIn("10.0.0.7:43123", text)
+        self.assertIn("JOIN-7788", text)
+        self.assertNotIn("127.0.0.1", text)
+        self.assertFalse(self.window.network_label.isHidden())
+
+        self.window._stop_session()
+        self.assertFalse(self.window.network_label.isVisible())
+        self.assertEqual(self.window.network_label.text(), "")
 
 
 if __name__ == "__main__":

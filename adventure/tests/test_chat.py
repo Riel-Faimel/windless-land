@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
 import tempfile
 import unittest
 from pathlib import Path
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.actors import Actor
 from adventure.api import GameApiServer
 from adventure.chat import (
@@ -27,7 +27,7 @@ class _ChatTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
     def _world(self, actors=None, *, seed: str = "performance") -> World:
         if actors is None:
@@ -245,12 +245,12 @@ class ChatWorldTests(_ChatTestCase):
         loaded.apply_command("speaker", {"action": "say", "text": "after load"})
         self.assertEqual(loaded.chat[-1].id, CHAT_HISTORY_LIMIT + 7)
 
-    def test_old_save_without_chat_and_id_continuity(self) -> None:
+    def test_chat_round_trip_and_id_continuity(self) -> None:
         world = self._world()
         world.observation_snapshot("speaker", 1)
         world.apply_command("speaker", {"action": "say", "text": "one"})
         world.apply_command("speaker", {"action": "say", "text": "two"})
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertIn("chat", payload)
         self.assertEqual(len(payload["chat"]), 2)
@@ -265,45 +265,28 @@ class ChatWorldTests(_ChatTestCase):
         reloaded = World.load(self.save_path)
         self.assertEqual([message.id for message in reloaded.chat], [1, 2, 3])
 
-        old_payload = json.loads(self.save_path.read_text(encoding="utf-8"))
-        old_payload.pop("chat")
-        self.save_path.write_text(json.dumps(old_payload), encoding="utf-8")
-        old_loaded = World.load(self.save_path)
-        self.assertEqual(old_loaded.chat, ())
-        self.assertEqual(old_loaded.chunks, reloaded.chunks)
-        self.assertEqual(old_loaded.actors, reloaded.actors)
-        self.assertEqual(old_loaded.ecology.to_payload(), reloaded.ecology.to_payload())
-        self.assertEqual(old_loaded.entities, reloaded.entities)
-        old_loaded.apply_command("speaker", {"action": "say", "text": "fresh"})
-        self.assertEqual(old_loaded.chat[-1].id, 1)
-
-    def test_missing_audience_record_loads_sender_only(self) -> None:
+    def test_missing_audience_is_rejected(self) -> None:
         actors = [
             Actor("alice", "human", "Alice", 0, 0, 0),
             Actor("bob", "human", "Bob", 1, 0, 0),
         ]
         world = self._world(actors)
         world.apply_command("alice", {"action": "say", "text": "private fallback"})
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload["chat"][0].pop("audience")
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
-        loaded = World.load(self.save_path)
-        self.assertEqual(loaded.chat[0].audience, ("alice",))
-        self.assertEqual(
-            loaded.observation_snapshot("alice", 1)["chat"][0]["text"],
-            "private fallback",
-        )
-        self.assertEqual(loaded.observation_snapshot("bob", 1)["chat"], [])
+        write_save_payload(self.save_path, payload)
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
 
     def test_invalid_chat_payloads_raise_save_error(self) -> None:
         world = self._world()
         world.apply_command("speaker", {"action": "say", "text": "hello"})
-        base = json.loads(self.save_path.read_text(encoding="utf-8"))
+        base = read_save_payload(self.save_path)
 
         def bad_chat(mutator):
             payload = copy.deepcopy(base)
             mutator(payload)
-            self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+            write_save_payload(self.save_path, payload)
             with self.assertRaises(SaveError):
                 World.load(self.save_path)
 
@@ -344,7 +327,7 @@ class ChatWorldTests(_ChatTestCase):
         )
 
         # The original valid save still loads and other sections still work.
-        self.save_path.write_text(json.dumps(base), encoding="utf-8")
+        write_save_payload(self.save_path, base)
         loaded = World.load(self.save_path)
         self.assertEqual(loaded.chat, world.chat)
         self.assertEqual(loaded.actor_count, 1)
@@ -354,7 +337,7 @@ class ChatApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "api-world.json"
+        self.save_path = Path(self.temp.name) / "api-world.msgpack"
         self.session_path = Path(self.temp.name) / "session.json"
         self.world = World.create("chat-api-test", self.save_path)
         self.server = GameApiServer(self.world, self.session_path)

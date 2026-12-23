@@ -58,7 +58,7 @@ def main() -> int:
     # temporary world so screenshots never touch a live save.
     with tempfile.TemporaryDirectory() as temp:
         demo_root = Path(temp)
-        save_path = demo_root / "saves" / "worlds" / "demo" / "world.json"
+        save_path = demo_root / "saves" / "worlds" / "demo" / "world.msgpack"
         session_file = demo_root / "saves" / "session.json"
         world = World.create(args.seed, save_path, name="北境营地")
         server = GameApiServer(world, session_file)

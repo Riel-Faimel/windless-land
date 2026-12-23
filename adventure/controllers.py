@@ -95,6 +95,18 @@ class ControllerManager:
             self._revoke_locked(controller_id)
             return True
 
+    def release_actor(self, actor_id: str) -> int:
+        """Revoke every controller currently assigned to one actor."""
+        with self._lock:
+            controller_ids = [
+                controller.controller_id
+                for controller in self._controllers.values()
+                if controller.actor_id == actor_id
+            ]
+            for controller_id in controller_ids:
+                self._revoke_locked(controller_id)
+            return len(controller_ids)
+
     @property
     def count(self) -> int:
         with self._lock:
@@ -155,6 +167,12 @@ class ControllerManager:
                 target = world.actor(actor_id)
                 if target is None:
                     raise ControllerError(404, "ACTOR_NOT_FOUND", f"Unknown actor {actor_id!r}.")
+                if world.is_account_actor(target.actor_id):
+                    raise ControllerError(
+                        403,
+                        "ACCOUNT_REQUIRED",
+                        "Account actors must use account login.",
+                    )
                 if target.actor_kind != clean_kind:
                     raise ControllerError(
                         409,
@@ -173,6 +191,8 @@ class ControllerManager:
                     (
                         actor for actor in world.actors
                         if actor.actor_kind == clean_kind
+                        and not world.is_account_actor(actor.actor_id)
+                        and not world.is_actor_hidden(actor.actor_id)
                         and self._available_locked(actor.actor_id, now)
                     ),
                     None,
@@ -208,5 +228,43 @@ class ControllerManager:
                 controller=controller,
                 actor=target,
                 created=created,
+                reclaimed=reclaimed,
+            )
+
+    def claim_account(self, actor_id: str, kind: str) -> ClaimOutcome:
+        """Give an account login a fresh controller, always revoking the old one."""
+        clean_kind = normalize_actor_kind(kind)
+        world = self._world_provider()
+        with self._lock:
+            target = world.actor(actor_id)
+            if target is None:
+                raise ControllerError(404, "ACTOR_NOT_FOUND", f"Unknown actor {actor_id!r}.")
+            if target.actor_kind != clean_kind:
+                raise ControllerError(
+                    409,
+                    "ACTOR_KIND_MISMATCH",
+                    f"Actor {actor_id!r} is a {target.actor_kind}, not a {clean_kind}.",
+                )
+            now = self._clock()
+            previous_controller_id = self._claims.get(target.actor_id)
+            reclaimed = False
+            if previous_controller_id is not None:
+                self._revoke_locked(previous_controller_id)
+                reclaimed = True
+            controller = Controller(
+                controller_id=f"ctrl-{uuid.uuid4()}",
+                token=secrets.token_urlsafe(32),
+                actor_id=target.actor_id,
+                kind=clean_kind,
+                created_at=now,
+                last_seen=now,
+            )
+            self._controllers[controller.controller_id] = controller
+            self._tokens[controller.token] = controller.controller_id
+            self._claims[target.actor_id] = controller.controller_id
+            return ClaimOutcome(
+                controller=controller,
+                actor=target,
+                created=False,
                 reclaimed=reclaimed,
             )

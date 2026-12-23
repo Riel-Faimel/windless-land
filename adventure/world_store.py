@@ -16,7 +16,7 @@ from pathlib import Path
 from .errors import WorldError
 from .paths import default_saves_dir
 from .seeds import random_seed
-from .world import World, normalize_world_name
+from .world import WORLD_SAVE_FILENAME, World, normalize_world_name
 
 DEFAULT_SAVES_DIR = default_saves_dir()
 
@@ -60,7 +60,7 @@ class WorldCatalog:
             for child in sorted(self.worlds_dir.iterdir()):
                 if not child.is_dir():
                     continue
-                path = child / "world.json"
+                path = child / WORLD_SAVE_FILENAME
                 if path.is_file():
                     entries.append((child.name, path))
         return entries
@@ -143,7 +143,7 @@ class WorldCatalog:
         self.worlds_dir.mkdir(parents=True, exist_ok=True)
         world_id = self._new_world_id()
         world_dir = self.worlds_dir / world_id
-        path = world_dir / "world.json"
+        path = world_dir / WORLD_SAVE_FILENAME
         try:
             use_random = seed is None or (isinstance(seed, str) and seed.strip() == "")
             world = World.create(
@@ -186,6 +186,6 @@ class WorldCatalog:
         """Delete one world; files outside this catalog are rejected."""
         path = summary.path.resolve()
         worlds_root = self.worlds_dir.resolve()
-        if path.name != "world.json" or worlds_root not in path.parents:
+        if path.name != WORLD_SAVE_FILENAME or worlds_root not in path.parents:
             raise ValueError("这个存档不在当前世界目录中，拒绝删除。")
         shutil.rmtree(path.parent)

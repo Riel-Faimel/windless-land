@@ -49,7 +49,7 @@ def _normal_from_units(first: float, second: float) -> float:
 def initial_gene_values(
     seed_tree: SeedTree, species: SpeciesSpec, creature_id: str
 ) -> Mapping[str, float]:
-    """Deterministic founder/save-migration gene values around each initial."""
+    """Deterministic founder gene values around each initial."""
     if not isinstance(seed_tree, SeedTree):
         raise TypeError("seed_tree must be a SeedTree")
     if not isinstance(species, SpeciesSpec):

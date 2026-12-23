@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from adventure.world import World
+from adventure.world import WORLD_SAVE_FILENAME, World
 from adventure.world_store import WorldCatalog, WorldSummary
 
 
@@ -25,7 +25,9 @@ class WorldCatalogTests(unittest.TestCase):
         self.assertEqual(first.human_count, 1)
         self.assertEqual(first.ai_count, 0)
         self.assertTrue(first.valid)
-        self.assertEqual(first.path, self.saves_dir / "worlds" / first.id / "world.json")
+        self.assertEqual(
+            first.path, self.saves_dir / "worlds" / first.id / WORLD_SAVE_FILENAME
+        )
         self.assertTrue(first.path.is_file())
         self.assertTrue(second.seed)
         self.assertNotEqual(first.id, second.id)
@@ -38,14 +40,14 @@ class WorldCatalogTests(unittest.TestCase):
         self.assertEqual(loaded.world_id, first.world_id)
 
     def test_single_save_outside_worlds_directory_is_ignored(self) -> None:
-        World.create("stray-seed", self.saves_dir / "adventure.json", name="单文件存档")
+        World.create("stray-seed", self.saves_dir / "adventure.msgpack", name="单文件存档")
         self.assertEqual(self.catalog.list_worlds(), [])
 
     def test_corrupt_world_is_visible_without_breaking_the_list(self) -> None:
         valid = self.catalog.create_world("正常世界", "ok-seed")
         broken_dir = self.saves_dir / "worlds" / "broken"
         broken_dir.mkdir(parents=True)
-        (broken_dir / "world.json").write_text("{not json", encoding="utf-8")
+        (broken_dir / WORLD_SAVE_FILENAME).write_bytes(b"not msgpack")
 
         entries = self.catalog.list_worlds()
         self.assertEqual(len(entries), 2)
@@ -75,7 +77,7 @@ class WorldCatalogTests(unittest.TestCase):
             world_id="fake",
             name="fake",
             seed="fake",
-            path=self.saves_dir / "not-a-world.json",
+            path=self.saves_dir / "not-a-world.msgpack",
             actor_count=0,
             human_count=0,
             ai_count=0,

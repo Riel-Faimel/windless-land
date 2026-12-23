@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.actors import Actor
 from adventure.ecology import (
     DEFAULT_BEHAVIOR_MODULES,
@@ -47,7 +47,7 @@ from adventure.entities import (
 from adventure.errors import SaveError
 from adventure.terrain import CHUNK_SIZE, DEFAULT_GENERATOR_ID, get_generator
 from adventure.terrain.root.derive import SeedTree
-from adventure.world import World
+from adventure.world import SAVE_FORMAT, World
 
 
 def _spec(**overrides) -> EntitySpec:
@@ -107,7 +107,7 @@ class _EntityP3TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
     def _world(
         self,
@@ -338,7 +338,17 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
         registry = EntityRegistry((EntityModuleData(spec),))
         world = self._world(
             entities=_state(
-                [{"id": "marker:1", "kind": "marker", "x": 1, "y": 0, "variant": 1}]
+                [
+                    {
+                        "id": "marker:1",
+                        "kind": "marker",
+                        "x": 1,
+                        "y": 0,
+                        "variant": 1,
+                        "mature": True,
+                        "regrowAt": None,
+                    }
+                ]
             ),
             entity_registry=registry,
         )
@@ -558,8 +568,8 @@ class EntityPersistenceTests(_EntityP3TestCase):
             ),
         )
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["format"], 5)
+        payload = read_save_payload(self.save_path)
+        self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertEqual(payload["ecology"]["version"], 5)
         self.assertNotIn("creatures", payload)
         saved_kinds = {item["kind"] for item in payload["entities"]["list"]}
@@ -592,9 +602,9 @@ class EntityPersistenceTests(_EntityP3TestCase):
             )
         )
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload["entities"]["populatedChunks"] = ["0,0"]
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         loaded = World.load(self.save_path)
         before = {
             entity.entity_id: entity.to_dict() for entity in loaded.entities
@@ -614,20 +624,14 @@ class EntityPersistenceTests(_EntityP3TestCase):
             <= {item["kind"] for item in view["entities"]}
         )
 
-    def test_old_save_without_entities_lazily_generates_all_four_kinds(self) -> None:
+    def test_missing_entities_is_rejected(self) -> None:
         world = self._world()
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload.pop("entities")
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
-        loaded = World.load(self.save_path)
-        self.assertEqual(loaded.entities, ())
-        view = loaded.view_snapshot("actor-1", 61, 41)
-        self.assertEqual({item["kind"] for item in view["entities"]}, set(ENTITY_KINDS))
-
-        fresh = self._world(path=Path(self.temp.name) / "fresh.json")
-        fresh_view = fresh.view_snapshot("actor-1", 61, 41)
-        self.assertEqual(view["entities"], fresh_view["entities"])
+        write_save_payload(self.save_path, payload)
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
 
     def test_invalid_new_entity_payload_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -638,11 +642,11 @@ class EntityPersistenceTests(_EntityP3TestCase):
             )
         world = self._world()
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload["entities"]["list"].append(
             _rock(1, 0, "rock:bad", variant=ROCK_VARIANTS)
         )
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 

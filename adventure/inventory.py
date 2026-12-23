@@ -160,7 +160,10 @@ class Inventory:
     def from_dict(cls, payload: Any) -> "Inventory":
         if not isinstance(payload, Mapping):
             raise ValueError("inventory must be an object")
-        return cls(payload.get("hotbar"), payload.get("backpack"))
+        for key in ("hotbar", "backpack"):
+            if key not in payload:
+                raise ValueError(f"inventory is missing {key}")
+        return cls(payload["hotbar"], payload["backpack"])
 
     # -------------------------------------------------------------- queries
 
@@ -290,8 +293,7 @@ class Inventory:
 class InventoryStore:
     """Inventories for every actor, keyed by stable actor ID.
 
-    Missing actors lazily receive an empty inventory, so newly spawned actors
-    (and old saves without an ``inventories`` key) need no special setup.
+    Newly spawned actors lazily receive an empty inventory until the next save.
     """
 
     def __init__(self, inventories: Mapping[str, Inventory] | None = None) -> None:
@@ -351,26 +353,19 @@ class InventoryStore:
         payload: Any,
         actor_ids: Iterable[str],
     ) -> "InventoryStore":
-        """Load the optional ``inventories`` save key.
-
-        ``None``/missing means an old save: every actor starts with an empty
-        inventory. Entries for unknown actor IDs are ignored; malformed entries
-        for a known actor raise ``ValueError``.
-        """
+        """Load the required inventories map for the current actor IDs."""
         store = cls()
         ids = list(actor_ids)
-        if payload is None:
-            for actor_id in ids:
-                store._inventory(actor_id)
-            return store
         if not isinstance(payload, Mapping):
             raise ValueError("inventories must be an object")
+        missing = [actor_id for actor_id in ids if actor_id not in payload]
+        unknown = sorted(set(payload) - set(ids))
+        if missing:
+            raise ValueError(f"inventories missing actor entries: {', '.join(missing)}")
+        if unknown:
+            raise ValueError(f"inventories contain unknown actors: {', '.join(unknown)}")
         for actor_id in ids:
-            entry = payload.get(actor_id)
-            if entry is None:
-                store._inventory(actor_id)
-            else:
-                store._inventories[actor_id] = Inventory.from_dict(entry)
+            store._inventories[actor_id] = Inventory.from_dict(payload[actor_id])
         return store
 
 

@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.actors import Actor
 from adventure.api import GameApiServer
 from adventure.client import RemoteWorld, RemoteWorldError
@@ -64,14 +65,18 @@ def _local_state(
     forage: dict | None = None,
     updated_at: float = 0.0,
 ) -> dict:
-    return {
+    payload = {
         "x": x,
         "y": y,
         "updatedAt": updated_at,
         "forage": dict(forage or {}),
         "populations": dict(populations or {}),
         "agents": [dict(agent) for agent in agents],
+        "migrationCooldown": {},
+        "homeLocal": {},
+        "foodWeb": {"version": 1, "species": [], "links": [], "guilds": {}},
     }
+    return payload
 
 
 def _macro_state(
@@ -89,14 +94,36 @@ def _macro_state(
         "updatedAt": updated_at,
         "forage": dict(forage or {}),
         "populations": dict(populations or {}),
+        "migrationCooldown": {},
+        "homeLocal": dict(home_local or {}),
+        "foodWeb": {"version": 1, "species": [], "links": [], "guilds": {}},
     }
-    if home_local is not None:
-        payload["homeLocal"] = dict(home_local)
     return payload
 
 
-def _ecology_state(*, local: tuple[dict, ...] = (), macro: tuple[dict, ...] = ()) -> dict:
-    return {"version": 1, "local": list(local), "macro": list(macro)}
+def _ecology_state(
+    *,
+    local: tuple[dict, ...] = (),
+    macro: tuple[dict, ...] = (),
+    active: bool = True,
+) -> dict:
+    local_entries = list(local)
+    records = [
+        {"x": entry["x"], "y": entry["y"], "lastAt": 1000.0, "sequence": index + 1}
+        for index, entry in enumerate(local_entries if active else ())
+    ]
+    return {
+        "version": 5,
+        "local": local_entries,
+        "macro": list(macro),
+        "interest": {
+            "ttlSeconds": 1e12,
+            "maxActiveLocalRegions": 16,
+            "sequence": len(records),
+            "evictions": 0,
+            "records": records,
+        },
+    }
 
 
 def _state(items: list[dict], chunks: tuple[str, ...] = ("0,0",)) -> dict:
@@ -138,7 +165,7 @@ def _creature(
     sequence: int = 0,
     variant: int = 0,
 ) -> dict:
-    return {
+    payload = {
         "id": creature_id or f"{kind}:test",
         "kind": kind,
         "x": x,
@@ -147,7 +174,31 @@ def _creature(
         "facing": facing,
         "nextMoveAt": next_move_at,
         "sequence": sequence,
+        "species": kind,
+        "energy": 20.0 if kind == "fox" else 10.0,
+        "age": 2.0,
+        "genes": (
+            {"activity": 0.5, "hunting": 0.5}
+            if kind == "fox"
+            else {"activity": 0.5, "foraging": 0.5}
+        ),
+        "nextReproduceAt": 0.0,
+        "nextFeedAt": 0.0,
+        "lastUpdateAt": 0.0,
     }
+    if kind == "bird":
+        payload.update(
+            {
+                "flockId": "bird:test",
+                "homeX": x,
+                "homeY": y,
+                "perchX": x,
+                "perchY": y,
+                "state": "perched",
+                "stateUntil": 0.0,
+            }
+        )
+    return payload
 
 
 def _entity_payloads(world: World) -> list[dict]:
@@ -162,7 +213,7 @@ class _TempDirTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
 
 class EntityGenerationTests(_TempDirTestCase):
@@ -428,7 +479,7 @@ class HarvestTests(_TempDirTestCase):
         )
         world.save()
         world.harvest_for_actor("actor-1", now=100.0)
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         saved_bush = next(
             item for item in payload["entities"]["list"]
             if item["id"] == "bush:persisted"
@@ -555,7 +606,7 @@ class PersistenceTests(_TempDirTestCase):
             ),
         )
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertIn("entities", payload)
         self.assertIn("ecology", payload)
@@ -586,46 +637,16 @@ class PersistenceTests(_TempDirTestCase):
                 loaded.ecology.to_payload(), world.ecology.to_payload()
             )
 
-    def test_old_saves_without_ecology_load_and_ignore_old_creatures(self) -> None:
-        legacy_path = Path(self.temp.name) / "legacy.json"
-        _natural_world("performance", legacy_path).save()
-        payload = json.loads(legacy_path.read_text(encoding="utf-8"))
-        payload.pop("entities")
-        payload.pop("ecology")
-        payload["creatures"] = _state(
-            [_creature("rabbit", 5, 5, "rabbit:old-save")]
-        )
-        legacy_path.write_text(json.dumps(payload), encoding="utf-8")
-
-        legacy = World.load(legacy_path, ecology_clock=lambda: 1000.0)
-        self.assertEqual(legacy.entities, ())
-        self.assertEqual(legacy.creatures, ())
-        self.assertEqual(legacy.ecology.local_states(), ())
-        legacy_view = legacy.view_snapshot(legacy.actors[0].actor_id, 31, 17)
-        self.assertTrue(legacy_view["entities"])
-        self.assertTrue(legacy.creatures)
-        self.assertNotIn("rabbit:old-save", {c.creature_id for c in legacy.creatures})
-
-        fresh = _natural_world(
-            "performance", Path(self.temp.name) / "fresh.json",
-            ecology_clock=lambda: 1000.0,
-        )
-        fresh_view = fresh.view_snapshot(fresh.actors[0].actor_id, 31, 17)
-        self.assertEqual(legacy_view["entities"], fresh_view["entities"])
-        self.assertEqual(
-            legacy.ecology.to_payload(), fresh.ecology.to_payload()
-        )
-
-    def test_independent_optional_keys_are_loaded(self) -> None:
+    def test_missing_entities_or_ecology_is_rejected(self) -> None:
         for removed in ("entities", "ecology"):
             with self.subTest(removed=removed):
-                path = Path(self.temp.name) / f"only-{removed}.json"
+                path = Path(self.temp.name) / f"missing-{removed}.msgpack"
                 _natural_world("performance", path).save()
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = read_save_payload(path)
                 payload.pop(removed)
-                path.write_text(json.dumps(payload), encoding="utf-8")
-                loaded = World.load(path)
-                self.assertEqual(loaded.actors[0].name, "Human")
+                write_save_payload(path, payload)
+                with self.assertRaises(SaveError):
+                    World.load(path)
 
     def test_malformed_entity_or_ecology_state_is_rejected(self) -> None:
         world = _custom_world(
@@ -640,29 +661,29 @@ class PersistenceTests(_TempDirTestCase):
             ),
         )
         world.save()
-        original = json.loads(self.save_path.read_text(encoding="utf-8"))
+        original = read_save_payload(self.save_path)
 
         payload = json.loads(json.dumps(original))
         payload["entities"] = "not-an-object"
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 
         payload = json.loads(json.dumps(original))
         payload["ecology"]["local"][0]["agents"][0]["facing"] = "sideways"
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 
         payload = json.loads(json.dumps(original))
         payload["ecology"]["version"] = 999
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 
         payload = json.loads(json.dumps(original))
         payload["entities"]["list"].append(dict(payload["entities"]["list"][0]))
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 
@@ -720,6 +741,7 @@ class CreatureTickTests(_TempDirTestCase):
         world = _custom_world(
             self.save_path,
             ecology=_ecology_state(
+                active=False,
                 local=(
                     _local_state(
                         agents=(
@@ -861,7 +883,7 @@ class SimulationTests(_TempDirTestCase):
         self.assertEqual(len(calls), count)
 
     def test_real_server_process_enables_simulation(self) -> None:
-        save_path = Path(self.temp.name) / "server-world.json"
+        save_path = Path(self.temp.name) / "server-world.msgpack"
         session_file = Path(self.temp.name) / "server-session.json"
         world = _custom_world(
             save_path,
@@ -869,6 +891,7 @@ class SimulationTests(_TempDirTestCase):
             ecology=_ecology_state(
                 local=(
                     _local_state(
+                        updated_at=time.time(),
                         agents=(
                             _creature(
                                 "bird",

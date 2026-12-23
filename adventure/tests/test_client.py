@@ -13,13 +13,17 @@ from unittest import mock
 from adventure.api import API_VERSION, GameApiServer
 from adventure.ecology import ECOLOGY_VERSION
 from adventure.client import (
+    ACCOUNT_ERROR_TEXT,
     MAP_VIEW_MAX_HEIGHT,
     MAP_VIEW_MAX_WIDTH,
     RemoteWorld,
     RemoteWorldError,
     _request_wire,
+    account_error_text,
+    parse_server_address,
     read_session,
     request_server_shutdown,
+    run_account_client,
 )
 from adventure.processes import GameSessionError, LocalGameSession
 from adventure.tests._wire_http import write_session_file
@@ -52,6 +56,362 @@ class _RecordingOpener:
         if self.error is not None:
             raise self.error
         return _WireResponse(self.body)
+
+
+class AccountTransportTests(unittest.TestCase):
+    """Binary account endpoints and controller-only follow-up traffic."""
+
+    def account_payload(self, **overrides):
+        payload = {
+            "ok": True,
+            "apiVersion": API_VERSION,
+            "token": "controller-token",
+            "controllerId": "controller-1",
+            "resumeToken": "resume-token",
+            "resumeRevision": 4,
+            "actor": {
+                "actorId": "account:alice",
+                "kind": "human",
+                "name": "爱丽丝",
+                "x": 3,
+                "y": -2,
+                "steps": 7,
+            },
+            "created": False,
+            "reclaimed": False,
+            "worldId": "world-account",
+            "worldName": "账号测试世界",
+            "generator": "terrain-v2",
+            "seed": "seed-account",
+            "revision": 5,
+        }
+        payload.update(overrides)
+        return payload
+
+    @staticmethod
+    def request_headers(request):
+        return {key.lower(): value for key, value in request.header_items()}
+
+    def test_login_is_binary_with_no_host_token_and_keeps_controller_token(self) -> None:
+        world = RemoteWorld.for_address("http://192.168.1.20:8765/")
+        self.assertEqual(world.base_url, "http://192.168.1.20:8765")
+        self.assertEqual(world._session.token, "")
+        opener = _RecordingOpener(pack_wire(self.account_payload()))
+        world._opener = opener
+
+        world.login_account("爱丽丝", "s3cret-pw")
+
+        request, timeout = opener.requests[0]
+        headers = self.request_headers(request)
+        self.assertTrue(request.full_url.endswith("/api/accounts/login"))
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(headers["accept"], WIRE_CONTENT_TYPE)
+        self.assertEqual(headers["content-type"], WIRE_CONTENT_TYPE)
+        self.assertNotIn("authorization", headers)
+        self.assertNotIn("x-adventure-world", headers)
+        self.assertEqual(
+            unpack_wire(request.data),
+            {"name": "爱丽丝", "password": "s3cret-pw"},
+        )
+        self.assertEqual(timeout, world.timeout)
+
+        self.assertEqual(world._controller_token, "controller-token")
+        self.assertEqual(world._controller_id, "controller-1")
+        self.assertEqual(world.actor_id, "account:alice")
+        self.assertEqual(world.account_name, "爱丽丝")
+        self.assertEqual(world.resume_token, "resume-token")
+        self.assertEqual(world.resume_revision, 4)
+        self.assertEqual(world.world_id, "world-account")
+        self.assertEqual(world.name, "账号测试世界")
+        self.assertEqual(world.generator, "terrain-v2")
+        self.assertEqual(world.seed, "seed-account")
+        self.assertEqual((world.x, world.y, world.steps), (3, -2, 7))
+        self.assertEqual(world.api_version, API_VERSION)
+        self.assertEqual(world.self_actor.actor_id, "account:alice")
+        self.assertFalse(world.logged_out)
+
+        info = world.connection_info()
+        self.assertEqual(info.host_token, "")
+        self.assertEqual(info.controller_token, "controller-token")
+        self.assertEqual(info.world_id, "world-account")
+
+        opener.requests.clear()
+        opener.body = pack_wire({"ok": True, "result": {"moved": 1}})
+        world.command({"action": "move", "dx": 1, "dy": 0})
+        command_request, _timeout = opener.requests[0]
+        command_headers = self.request_headers(command_request)
+        self.assertEqual(
+            command_headers["authorization"], "Bearer controller-token"
+        )
+        self.assertEqual(command_headers["x-adventure-world"], "world-account")
+        self.assertIn("/api/actors/account%3Aalice/commands", command_request.full_url)
+
+    def test_register_and_resume_are_binary_and_do_not_send_a_bearer_token(self) -> None:
+        world = RemoteWorld.for_address("127.0.0.1:8765")
+        opener = _RecordingOpener(
+            pack_wire(
+                self.account_payload(
+                    created=True,
+                    actor={
+                        "actorId": "account:bob",
+                        "kind": "human",
+                        "name": "Bob",
+                        "x": 0,
+                        "y": 0,
+                        "steps": 0,
+                    },
+                )
+            )
+        )
+        world._opener = opener
+        world.register_account("JOIN-777", "Bob", "pw-12345")
+        request, _timeout = opener.requests[0]
+        headers = self.request_headers(request)
+        self.assertTrue(request.full_url.endswith("/api/accounts/register"))
+        self.assertNotIn("authorization", headers)
+        self.assertNotIn("x-adventure-world", headers)
+        self.assertEqual(
+            unpack_wire(request.data),
+            {
+                "joinCode": "JOIN-777",
+                "name": "Bob",
+                "password": "pw-12345",
+                "kind": "human",
+            },
+        )
+        self.assertEqual(world.account_name, "Bob")
+        self.assertEqual(world.actor_id, "account:bob")
+        self.assertEqual(world.resume_token, "resume-token")
+
+        resumed = RemoteWorld.for_address("127.0.0.1:8765")
+        resume_opener = _RecordingOpener(pack_wire(self.account_payload()))
+        resumed._opener = resume_opener
+        resumed.resume_account("resume-token")
+        resume_request, _timeout = resume_opener.requests[0]
+        self.assertTrue(resume_request.full_url.endswith("/api/accounts/resume"))
+        self.assertNotIn("authorization", self.request_headers(resume_request))
+        self.assertEqual(
+            unpack_wire(resume_request.data), {"resumeToken": "resume-token"}
+        )
+        self.assertEqual(resumed._controller_token, "controller-token")
+        self.assertEqual(resumed.account_name, "爱丽丝")
+
+    def test_account_http_errors_have_codes_and_player_readable_text(self) -> None:
+        cases = (
+            (
+                "/api/accounts/register",
+                "INVALID_JOIN_CODE",
+                403,
+                lambda world: world.register_account("wrong", "Bob", "pw-12345"),
+            ),
+            (
+                "/api/accounts/register",
+                "ACCOUNT_EXISTS",
+                409,
+                lambda world: world.register_account("JOIN-777", "Bob", "pw-12345"),
+            ),
+            (
+                "/api/accounts/login",
+                "INVALID_CREDENTIALS",
+                401,
+                lambda world: world.login_account("Bob", "wrong-password"),
+            ),
+            (
+                "/api/accounts/resume",
+                "INVALID_RESUME_TOKEN",
+                401,
+                lambda world: world.resume_account("expired-token"),
+            ),
+        )
+        for path, code, status, call in cases:
+            with self.subTest(code=code):
+                body = pack_wire(
+                    {"ok": False, "error": {"code": code, "message": "raw message"}}
+                )
+                error = urllib.error.HTTPError(
+                    f"http://example.test{path}",
+                    status,
+                    "error",
+                    {},
+                    io.BytesIO(body),
+                )
+                world = RemoteWorld.for_address("example.test:8765")
+                world._opener = _RecordingOpener(error=error)
+                with self.assertRaises(RemoteWorldError) as raised:
+                    call(world)
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(raised.exception.status, status)
+                self.assertEqual(account_error_text(raised.exception), ACCOUNT_ERROR_TEXT[code])
+                self.assertNotEqual(account_error_text(raised.exception), "raw message")
+
+        offline = RemoteWorld.for_address("example.test:8765")
+        offline._opener = _RecordingOpener(pack_wire(self.account_payload()))
+        offline.login_account("爱丽丝", "s3cret-pw")
+        offline._opener = _RecordingOpener(
+            error=urllib.error.HTTPError(
+                "http://example.test/api/world/view",
+                409,
+                "offline",
+                {},
+                io.BytesIO(
+                    pack_wire(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "ACCOUNT_OFFLINE",
+                                "message": "Account actor is offline.",
+                            },
+                        }
+                    )
+                ),
+            )
+        )
+        with self.assertRaises(RemoteWorldError) as raised:
+            offline.refresh_view(20, 10)
+        self.assertEqual(raised.exception.code, "ACCOUNT_OFFLINE")
+        self.assertEqual(
+            account_error_text(raised.exception), ACCOUNT_ERROR_TEXT["ACCOUNT_OFFLINE"]
+        )
+
+    def test_incompatible_or_malformed_account_response_is_rejected(self) -> None:
+        old_server = RemoteWorld.for_address("example.test:8765")
+        old_server._opener = _RecordingOpener(
+            pack_wire(self.account_payload(apiVersion=API_VERSION - 1))
+        )
+        with self.assertRaises(RemoteWorldError) as raised:
+            old_server.login_account("爱丽丝", "s3cret-pw")
+        self.assertEqual(raised.exception.code, "API_VERSION_MISMATCH")
+        self.assertEqual(
+            account_error_text(raised.exception),
+            ACCOUNT_ERROR_TEXT["API_VERSION_MISMATCH"],
+        )
+        self.assertIsNone(old_server._controller_token)
+
+        for payload in (
+            {"ok": True, "apiVersion": API_VERSION},
+            {"ok": True, "apiVersion": API_VERSION, "token": "t", "actor": {}},
+            {"ok": True, "apiVersion": API_VERSION, "actor": {"actorId": "a"}},
+        ):
+            with self.subTest(payload=payload):
+                world = RemoteWorld.for_address("example.test:8765")
+                world._opener = _RecordingOpener(pack_wire(payload))
+                with self.assertRaises(RemoteWorldError):
+                    world.login_account("爱丽丝", "s3cret-pw")
+                self.assertIsNone(world._controller_token)
+
+    def test_heartbeat_and_logout_use_the_controller_but_release_keeps_resume(self) -> None:
+        world = RemoteWorld.for_address("example.test:8765")
+        world._opener = _RecordingOpener(pack_wire(self.account_payload()))
+        world.login_account("爱丽丝", "s3cret-pw")
+
+        heartbeat = _RecordingOpener(
+            pack_wire(
+                {
+                    "ok": True,
+                    "heartbeat": True,
+                    "actor": {
+                        "actorId": "account:alice",
+                        "kind": "human",
+                        "name": "爱丽丝",
+                        "x": 9,
+                        "y": 8,
+                        "steps": 11,
+                    },
+                    "revision": 12,
+                    "restored": True,
+                }
+            )
+        )
+        world._opener = heartbeat
+        world.heartbeat_account()
+        request, _timeout = heartbeat.requests[0]
+        headers = self.request_headers(request)
+        self.assertTrue(request.full_url.endswith("/api/accounts/heartbeat"))
+        self.assertEqual(headers["authorization"], "Bearer controller-token")
+        self.assertEqual(unpack_wire(request.data), {})
+        self.assertEqual((world.x, world.y, world.steps, world.revision), (9, 8, 11, 12))
+
+        released = _RecordingOpener(pack_wire({"ok": True, "released": True}))
+        world._opener = released
+        world.release_controller()
+        request, _timeout = released.requests[0]
+        self.assertTrue(request.full_url.endswith("/api/controllers/release"))
+        self.assertEqual(
+            self.request_headers(request)["authorization"], "Bearer controller-token"
+        )
+        self.assertIsNone(world._controller_token)
+        self.assertEqual(world.resume_token, "resume-token")
+        self.assertEqual(world.account_name, "爱丽丝")
+        self.assertFalse(world.logged_out)
+
+        logging_out = RemoteWorld.for_address("example.test:8765")
+        logging_out._opener = _RecordingOpener(pack_wire(self.account_payload()))
+        logging_out.login_account("爱丽丝", "s3cret-pw")
+        logout = _RecordingOpener(
+            pack_wire(
+                {
+                    "ok": True,
+                    "loggedOut": True,
+                    "actorId": "account:alice",
+                    "resumeRevision": 5,
+                }
+            )
+        )
+        logging_out._opener = logout
+        logging_out.logout_account()
+        request, _timeout = logout.requests[0]
+        self.assertTrue(request.full_url.endswith("/api/accounts/logout"))
+        self.assertEqual(
+            self.request_headers(request)["authorization"], "Bearer controller-token"
+        )
+        self.assertTrue(logging_out.logged_out)
+        self.assertIsNone(logging_out._controller_token)
+        self.assertIsNone(logging_out.resume_token)
+        self.assertIsNone(logging_out.account_name)
+
+    def test_server_address_parser_and_session_metadata(self) -> None:
+        self.assertEqual(
+            parse_server_address(" 192.168.1.8:8765 "), ("192.168.1.8", 8765)
+        )
+        self.assertEqual(
+            parse_server_address("http://example.test:9000/path"),
+            ("example.test", 9000),
+        )
+        self.assertEqual(parse_server_address("[::1]:8765"), ("::1", 8765))
+        for address in (
+            "",
+            "example.test",
+            ":8765",
+            "host:0",
+            "host:70000",
+            "host:abc",
+            "http://",
+        ):
+            with self.subTest(address=address):
+                with self.assertRaises(ValueError):
+                    parse_server_address(address)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = write_session_file(
+                Path(temp) / "session.json",
+                joinCode="JOIN-AB12",
+                presenceGraceSeconds=17.5,
+            )
+            session = read_session(path)
+            self.assertEqual(session.join_code, "JOIN-AB12")
+            self.assertEqual(session.presence_grace_seconds, 17.5)
+            missing = write_session_file(Path(temp) / "old.json")
+            self.assertEqual(read_session(missing).join_code, "")
+            self.assertEqual(read_session(missing).presence_grace_seconds, 30.0)
+
+    def test_account_window_runner_does_not_claim_another_actor(self) -> None:
+        world = RemoteWorld.for_address("example.test:8765")
+        with mock.patch(
+            "adventure.client._run_client_window", return_value=0
+        ) as run:
+            self.assertEqual(run_account_client(world), 0)
+        run.assert_called_once_with(world, join=False)
+        self.assertIsNone(world._controller_token)
 
 
 class WireTransportTests(unittest.TestCase):
@@ -167,7 +527,7 @@ class RemoteWorldTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.session_file = Path(self.temp.name) / "session.json"
         self.world = World.create("performance", self.save_path, name="客户端测试世界")
         self.ai = self.world.add_actor("ai", "RemoteAI").actor
@@ -493,21 +853,21 @@ class RemoteWorldTests(unittest.TestCase):
     def test_child_commands_switch_to_modes_when_running_as_a_frozen_exe(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             session = LocalGameSession(
-                Path(temp) / "world.json",
+                Path(temp) / "world.msgpack",
                 session_file=Path(temp) / "session.json",
                 root=Path(temp),
                 log_dir=Path(temp) / "logs",
                 python="python-sentinel",
             )
-            source_server = session._mode_command("server", "--save", "world.json")
+            source_server = session._mode_command("server", "--save", "world.msgpack")
             self.assertEqual(
                 source_server,
-                ["python-sentinel", "-m", "adventure.server", "--save", "world.json"],
+                ["python-sentinel", "-m", "adventure.server", "--save", "world.msgpack"],
             )
             with mock.patch.object(sys, "frozen", True, create=True):
-                frozen_server = session._mode_command("server", "--save", "world.json")
+                frozen_server = session._mode_command("server", "--save", "world.msgpack")
                 frozen_client = session._mode_command("client", "--session", "session.json")
-            self.assertEqual(frozen_server, [sys.executable, "server", "--save", "world.json"])
+            self.assertEqual(frozen_server, [sys.executable, "server", "--save", "world.msgpack"])
             self.assertEqual(frozen_client, [sys.executable, "client", "--session", "session.json"])
 
     @unittest.skipUnless(os.name == "nt", "taskkill is Windows-specific")
@@ -537,6 +897,21 @@ class RemoteWorldTests(unittest.TestCase):
             session.start()
         self.assertFalse(session.active)
         self.assertEqual(read_session(self.session_file).port, self.server.port)
+
+    def test_managed_server_command_binds_all_interfaces(self) -> None:
+        session = LocalGameSession(
+            self.save_path,
+            session_file=self.session_file,
+            root=Path.cwd(),
+            log_dir=Path(self.temp.name) / "logs",
+        )
+        command = session._server_command()
+        self.assertIn("--save", command)
+        self.assertIn(str(self.save_path), command)
+        self.assertIn("--session-file", command)
+        self.assertIn(str(self.session_file), command)
+        host_index = command.index("--host")
+        self.assertEqual(command[host_index + 1], "0.0.0.0")
 
 
 if __name__ == "__main__":

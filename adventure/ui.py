@@ -46,7 +46,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .client import MAX_CHAT_MESSAGES, MAP_VIEW_MAX_HEIGHT, MAP_VIEW_MAX_WIDTH
+from .client import (
+    MAX_CHAT_MESSAGES,
+    MAP_VIEW_MAX_HEIGHT,
+    MAP_VIEW_MAX_WIDTH,
+    account_error_text,
+)
 from .errors import WorldError
 from .client_session import ClientSession
 from .inventory import (
@@ -4037,6 +4042,7 @@ class EcologyDebugPanel(QFrame):
 
 class MainWindow(QMainWindow):
     connectionLost = Signal(str)
+    accountLoggedOut = Signal()
 
     def __init__(
         self,
@@ -4059,6 +4065,8 @@ class MainWindow(QMainWindow):
         self._chat_active = False
         self._chat_signature_value: object | None = None
         self._chat_status_source: str | None = None
+        self._account_logged_out = False
+        self.logout_button: QPushButton | None = None
 
         central = QWidget(self)
         central.setObjectName("appRoot")
@@ -4352,6 +4360,15 @@ class MainWindow(QMainWindow):
         help_button.setDefault(False)
         help_button.clicked.connect(self._show_help)
         layout.addWidget(help_button)
+        if getattr(self.world, "account_name", None):
+            self.logout_button = QPushButton("退出角色", topbar)
+            self.logout_button.setObjectName("button")
+            self.logout_button.setAccessibleName("退出当前账号角色")
+            self.logout_button.setToolTip("退出账号角色（撤销登录凭据并隐藏角色）")
+            self.logout_button.setAutoDefault(False)
+            self.logout_button.setDefault(False)
+            self.logout_button.clicked.connect(self._logout_account)
+            layout.addWidget(self.logout_button)
         return topbar
 
     def _build_inventory_widgets(self, parent: QWidget, root: QVBoxLayout) -> None:
@@ -4989,13 +5006,14 @@ class MainWindow(QMainWindow):
         try:
             self.world.refresh_view(*self.canvas.view_size())
         except (WorldError, OSError) as error:
+            message = account_error_text(error)
             self._show_chat_status(
-                f"聊天连接失败：{error}",
+                f"聊天连接失败：{message}",
                 error=True,
                 source="connection",
             )
             self._poll_timer.stop()
-            self.connectionLost.emit(str(error))
+            self.connectionLost.emit(message)
             return
         revision = self.world.revision
         if revision != self._known_revision:
@@ -5099,6 +5117,18 @@ class MainWindow(QMainWindow):
             self.activateWindow()
             self.canvas.setFocus()
 
+    def _logout_account(self) -> None:
+        if self._account_logged_out or not getattr(self.world, "account_name", None):
+            return
+        try:
+            self.world.logout_account()
+        except (WorldError, OSError) as error:
+            QMessageBox.warning(self, "退出角色失败", account_error_text(error))
+            return
+        self._account_logged_out = True
+        self.accountLoggedOut.emit()
+        self.close()
+
     # -------------------------------------------------------------- ecology debug UI
 
     def _position_ecology_debug_panel(self) -> None:
@@ -5136,6 +5166,8 @@ class MainWindow(QMainWindow):
             "C 或顶栏“区块边界”：显示/隐藏区块边界与区块坐标\n"
             "F1 或“?”：操作说明\n\n"
             "本机多人：在世界管理界面点击“添加玩家”打开另一个客户端，每个客户端会领取一个人类角色。\n"
+            "远程账号：在世界管理界面点击“加入远程世界”，填写地址、昵称和密码登录；首次注册还需要加入码。\n"
+            "退出角色：账号角色可使用顶栏“退出角色”立即隐藏角色并吊销登录凭据；直接关闭窗口只会释放控制器。\n"
             "AI 角色：在 DSH 对话里让 AI 加入；AI 会用 adventure_* 工具读取地图、移动、采集和整理物品栏。\n"
             "所有角色都不能站在同一格；被其他角色挡住时底部会短暂提示。\n"
             "每次移动、采集、整理物品栏、AI 行动或新生成区块后，服务端都会自动保存。\n"
@@ -5195,4 +5227,13 @@ class MainWindow(QMainWindow):
         self.canvas._reset_motions()
         if self.session is not None:
             self.session.stop()
+        # Normal window close only releases the runtime controller; it must
+        # NOT call account logout, so the server can hide the character after
+        # the presence grace period instead of revoking the resume token.
+        release = getattr(self.world, "release_controller", None)
+        if callable(release):
+            try:
+                release()
+            except (WorldError, OSError):
+                pass
         super().closeEvent(event)

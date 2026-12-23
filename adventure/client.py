@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
@@ -31,6 +31,43 @@ from .wire import WIRE_CONTENT_TYPE, WireDecodeError, pack_wire, unpack_wire
 #: this generous timeout without freezing the UI.
 DEFAULT_TIMEOUT_SECONDS = 30.0
 VIEW_MARGIN = 2
+ACCOUNT_ERROR_TEXT = {
+    "INVALID_JOIN_CODE": "加入码无效，请向世界管理员确认。",
+    "ACCOUNT_EXISTS": "该昵称已被注册；请直接登录或换一个昵称。",
+    "INVALID_CREDENTIALS": "昵称或密码错误。",
+    "INVALID_RESUME_TOKEN": "保存的登录凭据已失效，请重新登录。",
+    "ACCOUNT_REQUIRED": "该角色没有账号；账号操作需要账号角色。",
+    "ACCOUNT_OFFLINE": "账号角色当前离线，请重新登录或恢复。",
+    "UNAUTHORIZED": "登录凭据无效或已过期，请重新登录。",
+    "API_VERSION_MISMATCH": "服务器协议版本不兼容，请更新客户端。",
+}
+
+
+def account_error_text(error: BaseException) -> str:
+    """Return a player-readable message for account/transport failures."""
+    code = getattr(error, "code", None)
+    if isinstance(code, str) and code in ACCOUNT_ERROR_TEXT:
+        return ACCOUNT_ERROR_TEXT[code]
+    return str(error) or error.__class__.__name__
+
+
+def parse_server_address(address: str) -> tuple[str, int]:
+    """Parse a ``host:port`` (or ``http://host:port``) remote server address."""
+    if not isinstance(address, str):
+        raise ValueError("服务器地址格式应为 host:port")
+    text = address.strip()
+    if not text:
+        raise ValueError("请输入服务器地址（host:port）")
+    parsed = urlsplit(text if "://" in text else f"//{text}")
+    host = parsed.hostname
+    port = parsed.port
+    if not host:
+        raise ValueError("服务器地址缺少主机名（host:port）")
+    if port is None or not 1 <= port <= 65535:
+        raise ValueError("服务器地址需要有效端口（host:port）")
+    return host, port
+
+
 #: Largest viewport the existing /api/world/view route accepts (no new route).
 MAP_VIEW_MAX_WIDTH = 161
 MAP_VIEW_MAX_HEIGHT = 101
@@ -56,6 +93,8 @@ class SessionInfo:
     world_name: str
     generator: str
     seed: str
+    join_code: str = ""
+    presence_grace_seconds: float = 30.0
 
 
 MAX_CHAT_MESSAGES = 50
@@ -173,10 +212,9 @@ def _request_wire(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Perform one binary MessagePack request and return its decoded envelope."""
-    headers = {
-        "Accept": WIRE_CONTENT_TYPE,
-        "Authorization": f"Bearer {token}",
-    }
+    headers = {"Accept": WIRE_CONTENT_TYPE}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if world_id:
         headers["X-Adventure-World"] = world_id
     data = None
@@ -218,7 +256,11 @@ def _request_wire(
     if payload.get("ok") is not True:
         info = payload.get("error")
         message = info.get("message") if isinstance(info, dict) else None
-        raise RemoteWorldError(message or "服务端拒绝了请求。")
+        code = info.get("code") if isinstance(info, dict) else None
+        raise RemoteWorldError(
+            message or "服务端拒绝了请求。",
+            code=code if isinstance(code, str) else None,
+        )
     return payload
 
 
@@ -256,6 +298,18 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
     world_id = payload.get("worldId")
     world_name = payload.get("worldName")
     generator = payload.get("generator")
+    join_code = payload.get("joinCode")
+    if not isinstance(join_code, str):
+        join_code = ""
+    raw_grace = payload.get("presenceGraceSeconds")
+    if (
+        isinstance(raw_grace, bool)
+        or not isinstance(raw_grace, (int, float))
+        or raw_grace < 0
+    ):
+        presence_grace_seconds = 30.0
+    else:
+        presence_grace_seconds = float(raw_grace)
     for label, value in (
         ("savePath", save_path),
         ("seed", seed),
@@ -275,6 +329,8 @@ def read_session(session_file: str | Path = DEFAULT_SESSION_FILE) -> SessionInfo
         world_name=world_name,
         generator=generator,
         seed=seed,
+        join_code=join_code,
+        presence_grace_seconds=presence_grace_seconds,
     )
 
 
@@ -286,21 +342,45 @@ class RemoteWorld:
         session_file: str | Path = DEFAULT_SESSION_FILE,
         *,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        address: str | None = None,
     ) -> None:
-        self.session_file = Path(session_file)
         self.timeout = timeout
-        self._session = read_session(self.session_file)
-        host = self._session.host
-        if host in ("0.0.0.0", "::", "[::]"):
-            host = "127.0.0.1"
-        self.base_url = f"http://{host}:{self._session.port}"
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if address is not None:
+            host, port = parse_server_address(address)
+            if host in ("0.0.0.0", "::", "[::]"):
+                host = "127.0.0.1"
+            self.session_file = Path()
+            self._session = SessionInfo(
+                session_file=Path(),
+                host=host,
+                port=port,
+                token="",
+                save_path="",
+                world_id="",
+                world_name="",
+                generator="",
+                seed="",
+            )
+            self.base_url = f"http://{host}:{port}"
+            self.name = ""
+            self.world_id = ""
+            self.generator = ""
+            self.seed = ""
+            self.save_path = Path()
+        else:
+            self.session_file = Path(session_file)
+            self._session = read_session(self.session_file)
+            host = self._session.host
+            if host in ("0.0.0.0", "::", "[::]"):
+                host = "127.0.0.1"
+            self.base_url = f"http://{host}:{self._session.port}"
+            self.name = self._session.world_name
+            self.world_id = self._session.world_id
+            self.generator = self._session.generator
+            self.seed = self._session.seed
+            self.save_path = Path(self._session.save_path)
 
-        self.name = self._session.world_name
-        self.world_id = self._session.world_id
-        self.generator = self._session.generator
-        self.seed = self._session.seed
-        self.save_path = Path(self._session.save_path)
         self.revision = -1
         self.chunk_count = 0
         self.last_view_generated = 0
@@ -325,6 +405,23 @@ class RemoteWorld:
         self._speech: dict[str, str] = {}
         self._controller_token: str | None = None
         self._controller_id: str | None = None
+        #: Account-session state (None for local host-token clients).
+        self.account_name: str | None = None
+        self.resume_token: str | None = None
+        self.resume_revision: int | None = None
+        self.api_version: int = 0
+        #: True only after this client explicitly logged the account out.
+        self.logged_out: bool = False
+
+    @classmethod
+    def for_address(
+        cls,
+        address: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> "RemoteWorld":
+        """Create a proxy for a remote server without reading a local session file."""
+        return cls(address=address, timeout=timeout)
 
     # -------------------------------------------------------------- protocol
 
@@ -362,6 +459,160 @@ class RemoteWorld:
             actor_id=self.actor_id,
             timeout=self.timeout,
         )
+
+    def _apply_account_session(
+        self,
+        payload: dict[str, Any],
+        *,
+        account_name: str | None = None,
+    ) -> None:
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise RemoteWorldError("服务端返回了无效的账号响应。")
+        if payload.get("apiVersion") != API_VERSION:
+            raise RemoteWorldError(
+                f"服务器协议版本不兼容：需要 API {API_VERSION}，收到 {payload.get('apiVersion')!r}。",
+                code="API_VERSION_MISMATCH",
+            )
+        token = payload.get("token")
+        actor = payload.get("actor")
+        if (
+            not isinstance(token, str)
+            or not token
+            or not isinstance(actor, dict)
+            or not isinstance(actor.get("actorId"), str)
+            or not actor.get("actorId")
+        ):
+            raise RemoteWorldError("服务端返回了无效的账号响应。")
+        self._controller_token = token
+        controller_id = payload.get("controllerId")
+        self._controller_id = controller_id if isinstance(controller_id, str) else None
+        self.actor_id = str(actor["actorId"])
+        if isinstance(payload.get("worldId"), str):
+            self.world_id = payload["worldId"]
+        if isinstance(payload.get("worldName"), str):
+            self.name = payload["worldName"]
+        if isinstance(payload.get("generator"), str):
+            self.generator = payload["generator"]
+        if isinstance(payload.get("seed"), str):
+            self.seed = payload["seed"]
+        revision = payload.get("revision")
+        if isinstance(revision, int) and not isinstance(revision, bool):
+            self.revision = revision
+        resume_token = payload.get("resumeToken")
+        if isinstance(resume_token, str) and resume_token:
+            self.resume_token = resume_token
+        resume_revision = payload.get("resumeRevision")
+        if isinstance(resume_revision, int) and not isinstance(resume_revision, bool):
+            self.resume_revision = resume_revision
+        if isinstance(actor.get("name"), str) and actor["name"]:
+            self.account_name = actor["name"]
+        elif account_name:
+            self.account_name = account_name
+        self.api_version = API_VERSION
+        self.logged_out = False
+        self.x = int(actor.get("x", 0))
+        self.y = int(actor.get("y", 0))
+        self.steps = int(actor.get("steps", 0))
+        self.self_actor = SimpleNamespace(
+            actor_id=self.actor_id,
+            kind=str(actor.get("kind", "human")),
+            name=str(actor.get("name") or self.account_name or ""),
+            x=self.x,
+            y=self.y,
+            steps=self.steps,
+            inventory=self.inventory,
+        )
+
+    def register_account(
+        self,
+        join_code: str,
+        name: str,
+        password: str,
+        kind: str = "human",
+    ) -> dict[str, Any]:
+        payload = self._request(
+            "POST",
+            "/api/accounts/register",
+            {
+                "joinCode": join_code,
+                "name": name,
+                "password": password,
+                "kind": kind,
+            },
+            token="",
+            expected_world=True,
+        )
+        self._apply_account_session(payload, account_name=name)
+        return payload
+
+    def login_account(self, name: str, password: str) -> dict[str, Any]:
+        payload = self._request(
+            "POST",
+            "/api/accounts/login",
+            {"name": name, "password": password},
+            token="",
+            expected_world=True,
+        )
+        self._apply_account_session(payload, account_name=name)
+        return payload
+
+    def resume_account(self, resume_token: str) -> dict[str, Any]:
+        payload = self._request(
+            "POST",
+            "/api/accounts/resume",
+            {"resumeToken": resume_token},
+            token="",
+            expected_world=True,
+        )
+        self._apply_account_session(payload)
+        return payload
+
+    # Short aliases matching the server endpoint names.
+    register = register_account
+    login = login_account
+    resume = resume_account
+
+    def logout_account(self) -> dict[str, Any]:
+        token = self._require_controller()
+        payload = self._request(
+            "POST",
+            "/api/accounts/logout",
+            {},
+            token=token,
+            expected_world=True,
+        )
+        self._controller_token = None
+        self._controller_id = None
+        self.resume_token = None
+        self.resume_revision = None
+        self.account_name = None
+        self.logged_out = True
+        return payload
+
+    logout = logout_account
+
+    def heartbeat_account(self) -> dict[str, Any]:
+        payload = self._request(
+            "POST",
+            "/api/accounts/heartbeat",
+            {},
+            token=self._require_controller(),
+            expected_world=True,
+        )
+        actor = payload.get("actor")
+        if isinstance(actor, dict):
+            try:
+                self.x = int(actor["x"])
+                self.y = int(actor["y"])
+                self.steps = int(actor.get("steps", self.steps))
+            except (KeyError, TypeError, ValueError):
+                pass
+        revision = payload.get("revision")
+        if isinstance(revision, int) and not isinstance(revision, bool):
+            self.revision = revision
+        return payload
+
+    heartbeat = heartbeat_account
 
     def _require_controller(self) -> str:
         if not self.actor_id or not self._controller_token:
@@ -690,12 +941,13 @@ def request_server_shutdown(
         return False
 
 
-def run_client(
+def _run_client_window(
     world: RemoteWorld,
     *,
     name: str | None = None,
+    join: bool = True,
 ) -> int:
-    """Run the PySide6 window against a remote world."""
+    """Create the desktop window for a joined (or account-bound) world."""
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from .ui import MainWindow, apply_dark_theme
@@ -704,14 +956,22 @@ def run_client(
     app.setApplicationName("Adventure Worldgen")
     apply_dark_theme(app)
 
+    if join:
+        try:
+            world.join_as_human(name)
+        except (WorldError, OSError) as error:
+            print(f"[adventure] 无法加入服务端：{error}", file=sys.stderr)
+            world.release_controller()
+            QMessageBox.critical(None, "无法加入世界", account_error_text(error))
+            return 2
+
     try:
-        world.join_as_human(name)
         world.refresh_view(33, 20)
         get_generator_appearance(world.generator)
     except (WorldError, OSError, AppearanceError) as error:
-        print(f"[adventure] 无法加入服务端：{error}", file=sys.stderr)
+        print(f"[adventure] 无法进入世界：{error}", file=sys.stderr)
         world.release_controller()
-        QMessageBox.critical(None, "无法加入世界", str(error))
+        QMessageBox.critical(None, "无法进入世界", account_error_text(error))
         return 2
 
     # Network traffic after the initial join/view is owned by a background
@@ -728,7 +988,7 @@ def run_client(
         window = MainWindow(world, session=session)
     except (WorldError, OSError) as error:
         world.release_controller()
-        QMessageBox.critical(None, "无法启动客户端", str(error))
+        QMessageBox.critical(None, "无法启动客户端", account_error_text(error))
         return 2
 
     def on_connection_lost(message: str) -> None:
@@ -750,6 +1010,25 @@ def run_client(
         if session is not None:
             session.stop()
         world.release_controller()
+
+
+def run_client(
+    world: RemoteWorld,
+    *,
+    name: str | None = None,
+) -> int:
+    """Run the PySide6 window for a local-session (host-token) world."""
+    return _run_client_window(world, name=name, join=True)
+
+
+def run_account_client(world: RemoteWorld) -> int:
+    """Run the PySide6 window for an account already logged in via its API.
+
+    Account sessions already carry a controller token bound to their own
+    character.  They must never claim an extra actor with the host token (which
+    an address-only world does not have anyway).
+    """
+    return _run_client_window(world, join=False)
 
 
 def main(argv: list[str] | None = None) -> int:

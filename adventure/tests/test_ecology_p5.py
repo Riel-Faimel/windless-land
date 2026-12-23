@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.actors import Actor
 from adventure.creatures import MovementTraits
 from adventure.ecology import (
     DEFAULT_BEHAVIOR_MODULES,
     DEFAULT_ECOLOGY_REGISTRY,
+    ECOLOGY_VERSION,
     EcologyConfig,
     EcologyRegistry,
     ForageTraits,
@@ -42,7 +43,7 @@ from adventure.ecology.lifecycle import (
 from adventure.errors import SaveError
 from adventure.seeds import seed_value
 from adventure.terrain.root.derive import SeedTree
-from adventure.world import World
+from adventure.world import SAVE_FORMAT, World
 
 DAY = 86400.0
 BASE = 1000.0
@@ -301,9 +302,13 @@ def _local_state(
         "forage": dict(forage or {}),
         "populations": dict(populations or {}),
         "agents": list(agents or []),
+        "updatedAt": BASE,
+        "migrationCooldown": {},
+        "homeLocal": {},
+        "foodWeb": food_web
+        if food_web is not None
+        else {"version": 1, "species": [], "links": [], "guilds": {}},
     }
-    if food_web is not None:
-        payload["foodWeb"] = food_web
     return payload
 
 
@@ -317,23 +322,44 @@ def _macro_state(*, populations=None, food_web=None, home_local=None) -> dict:
         "y": 0,
         "forage": {},
         "populations": dict(populations or {}),
+        "updatedAt": BASE,
+        "migrationCooldown": {},
+        "homeLocal": dict(home_local or {}),
+        "foodWeb": food_web
+        if food_web is not None
+        else {"version": 1, "species": [], "links": [], "guilds": {}},
     }
-    if food_web is not None:
-        payload["foodWeb"] = food_web
-    if home_local is not None:
-        payload["homeLocal"] = dict(home_local)
     return payload
 
 
 def _payload(
     local: list[dict] | None = None,
     macro: list[dict] | None = None,
-    version: int = 3,
+    version: int = ECOLOGY_VERSION,
+    *,
+    active: bool = True,
 ) -> dict:
+    local_entries = list(local or [])
+    records = [
+        {
+            "x": entry["x"],
+            "y": entry["y"],
+            "lastAt": BASE,
+            "sequence": index + 1,
+        }
+        for index, entry in enumerate(local_entries[:1] if active else ())
+    ]
     return {
         "version": version,
-        "local": list(local or []),
+        "local": local_entries,
         "macro": list(macro or []),
+        "interest": {
+            "ttlSeconds": 1e12,
+            "maxActiveLocalRegions": 16,
+            "sequence": len(records),
+            "evictions": 0,
+            "records": records,
+        },
     }
 
 
@@ -341,7 +367,7 @@ class _P5TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.clock = [BASE]
 
     def _world(
@@ -830,9 +856,9 @@ class P5MigrationPersistenceTests(_P5TestCase):
         world = self._world(self._reproduction_payload([parent_a, parent_b]))
         self._activate_and_tick(world, 1.0)
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["format"], 5)
-        self.assertEqual(payload["ecology"]["version"], 5)
+        payload = read_save_payload(self.save_path)
+        self.assertEqual(payload["format"], SAVE_FORMAT)
+        self.assertEqual(payload["ecology"]["version"], ECOLOGY_VERSION)
         self.assertNotIn("creatures", payload)
         agents = payload["ecology"]["local"][0]["agents"]
         self.assertTrue(all("energy" in a and "age" in a and "genes" in a for a in agents))
@@ -859,136 +885,6 @@ class P5MigrationPersistenceTests(_P5TestCase):
         ):
             self.assertEqual(loaded_changed[key], world_changed[key], key)
 
-    def test_v1_v2_legacy_agents_migrate_without_losing_world_state(self) -> None:
-        # Build a real v3 save, then strip new life fields and the web to
-        # emulate the two previous on-disk formats.
-        legacy_source = {
-            "id": "grazerx:0:0:0:0",
-            "kind": "rabbit",
-            "x": 5,
-            "y": 5,
-            "variant": 1,
-            "facing": "west",
-            "nextMoveAt": 1000.0,
-            "sequence": 4,
-        }
-        local = _local_state(
-            agents=[legacy_source],
-            forage={"grassx": _forge(500.0, 1000.0)},
-            populations={"grazerx": 1},
-            food_web=_web(("grassx", "grazerx"), (("grassx", "grazerx"),)),
-        )
-        original = self._world(_payload([local]))
-        original.save()
-        saved = json.loads(self.save_path.read_text(encoding="utf-8"))
-        for entry in saved["ecology"]["local"]:
-            for agent in entry["agents"]:
-                for key in (
-                    "species", "energy", "age", "genes",
-                    "nextReproduceAt", "nextFeedAt", "lastUpdateAt",
-                ):
-                    agent.pop(key, None)
-        for version in (1, 2):
-            legacy = json.loads(json.dumps(saved))
-            legacy["ecology"]["version"] = version
-            for entry in legacy["ecology"]["local"]:
-                entry.pop("foodWeb", None)
-            self.save_path.write_text(json.dumps(legacy), encoding="utf-8")
-            loaded = World.load(
-                self.save_path,
-                ecology_registry=_registry(),
-                ecology_config=EcologyConfig(
-                    interest_ttl_seconds=1e12, max_active_local_regions=16
-                ),
-            )
-            self.assertEqual(loaded.ecology.to_payload()["version"], 5)
-            state = loaded.ecology.region_state(RegionKey("local", 0, 0))
-            migrated = state.agents.get("grazerx:0:0:0:0")
-            self.assertIsNotNone(migrated)
-            self.assertEqual(migrated.species_key, "grazerx")
-            self.assertEqual((migrated.x, migrated.y), (5, 5))
-            self.assertEqual(migrated.facing, "west")
-            self.assertEqual(migrated.sequence, 4)
-            self.assertIsNotNone(migrated.energy)
-            self.assertGreater(migrated.energy, 0.0)
-            self.assertGreater(migrated.age, 0.0)
-            self.assertEqual(set(migrated.genes), {"activity", "foraging"})
-            self.assertEqual(state.populations.get("grazerx"), 1)
-            # The legacy region has no web; P5 falls back to the declared
-            # PopulationTraits link and can still tick.
-            loaded.register_interest_rect(0, 0, 0, 0, now=BASE)
-            result = loaded.tick(BASE + DAY)
-            self.assertIn("creaturesChanged", result)
-
-    def test_default_legacy_rabbit_and_fox_agents_migrate(self) -> None:
-        world = World(
-            seed="performance",
-            save_path=self.save_path,
-            actors=[Actor("actor-1", "human", "Human", 0, 0, 0)],
-            ecology_config=EcologyConfig(
-                interest_ttl_seconds=1e12, max_active_local_regions=16
-            ),
-            ecology_clock=lambda: BASE,
-        )
-        macro_key = None
-        host_key = None
-        for rx in range(-5, 6):
-            for ry in range(-5, 6):
-                candidate = RegionKey("macro", rx, ry)
-                macro = world.ecology.region_state(candidate, now=BASE)
-                if "fox" in macro.home_local:
-                    macro_key = candidate
-                    host_key = macro.home_local["fox"]
-                    break
-            if macro_key is not None:
-                break
-        self.assertIsNotNone(macro_key)
-        self.assertIsNotNone(host_key)
-        world.ecology.region_state(RegionKey("local", 0, 0), now=BASE)
-        world.ecology.region_state(host_key, now=BASE)
-        world.save()
-        saved = json.loads(self.save_path.read_text(encoding="utf-8"))
-        saved["ecology"]["version"] = 2
-        for entry in saved["ecology"]["local"]:
-            for agent in entry.get("agents", []):
-                for key in (
-                    "species", "energy", "age", "genes",
-                    "nextReproduceAt", "nextFeedAt", "lastUpdateAt",
-                ):
-                    agent.pop(key, None)
-        self.save_path.write_text(json.dumps(saved), encoding="utf-8")
-
-        loaded = World.load(
-            self.save_path,
-            ecology_config=EcologyConfig(
-                interest_ttl_seconds=1e12, max_active_local_regions=16
-            ),
-        )
-        host = loaded.ecology.region_state(host_key)
-        foxes = [c for c in host.agents.creatures if c.species_key == "fox"]
-        rabbits = [c for c in host.agents.creatures if c.species_key == "rabbit"]
-        self.assertTrue(foxes)
-        self.assertTrue(rabbits)
-        for creature in (*foxes, *rabbits):
-            self.assertIsNotNone(creature.energy)
-            self.assertGreater(creature.age, 0.0)
-            self.assertTrue(creature.genes)
-        macro = loaded.ecology.region_state(macro_key)
-        self.assertEqual(
-            macro.populations.get("fox", 0),
-            sum(
-                1
-                for c in host.agents.creatures
-                if c.species_key == "fox"
-            ),
-        )
-        loaded.register_interest_rect(
-            host_key.origin[0], host_key.origin[1],
-            host_key.origin[0], host_key.origin[1], now=BASE,
-        )
-        result = loaded.tick(BASE + DAY)
-        self.assertEqual(result["activeRegions"], 1)
-
     def test_invalid_life_payload_is_rejected(self) -> None:
         local = _local_state(
             agents=[_agent(
@@ -1010,19 +906,12 @@ class P5MigrationPersistenceTests(_P5TestCase):
         )
         world = self._world(_payload([valid_local]))
         world.save()
-        saved = json.loads(self.save_path.read_text(encoding="utf-8"))
-        saved["ecology"] = {
-            "version": 3,
-            "local": [{
-                "x": 0, "y": 0, "forage": {}, "populations": {"grazerx": 1},
-                "agents": [_agent(
-                    "grazerx", "rabbit", "bad", 5, 5, energy=5.0, age=1.0,
-                    genes={"activity": 2.0, "foraging": 0.5},
-                )],
-            }],
-            "macro": [],
+        saved = read_save_payload(self.save_path)
+        saved["ecology"]["local"][0]["agents"][0]["genes"] = {
+            "activity": 2.0,
+            "foraging": 0.5,
         }
-        self.save_path.write_text(json.dumps(saved), encoding="utf-8")
+        write_save_payload(self.save_path, saved)
         with self.assertRaises(SaveError):
             World.load(self.save_path, ecology_registry=_registry())
 

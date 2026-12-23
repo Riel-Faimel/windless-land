@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.actors import Actor
 from adventure.ecology import (
     DEFAULT_ECOLOGY_REGISTRY,
+    ECOLOGY_VERSION,
     EcologyConfig,
     ForageField,
     RegionKey,
@@ -19,6 +20,7 @@ from adventure.ecology.interest import (
     DEFAULT_INTEREST_TTL_SECONDS,
     DEFAULT_MAX_ACTIVE_LOCAL_REGIONS,
 )
+from adventure.errors import SaveError
 from adventure.world import SAVE_FORMAT, World
 
 
@@ -48,11 +50,26 @@ def _local_state(
         "forage": dict(forage or {}),
         "populations": dict(populations or {}),
         "agents": [dict(agent) for agent in agents],
+        "updatedAt": 1000.0,
+        "migrationCooldown": {},
+        "homeLocal": {},
+        "foodWeb": {"version": 1, "species": [], "links": [], "guilds": {}},
     }
 
 
 def _ecology_state(local: tuple[dict, ...] = (), macro: tuple[dict, ...] = ()) -> dict:
-    return {"version": 1, "local": list(local), "macro": list(macro)}
+    return {
+        "version": ECOLOGY_VERSION,
+        "local": list(local),
+        "macro": list(macro),
+        "interest": {
+            "ttlSeconds": 1e12,
+            "maxActiveLocalRegions": 16,
+            "sequence": 0,
+            "evictions": 0,
+            "records": [],
+        },
+    }
 
 
 def _creature(
@@ -82,7 +99,7 @@ class _P2TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
     def _world(
         self,
@@ -297,15 +314,8 @@ class P2ForageTests(_P2TestCase):
         frozen_key = RegionKey("local", 1, 0)
         ecology = _ecology_state(
             local=(
-                _local_state(
-                    agents=(_creature("bird", 5, 5, "bird:active"),),
-                    forage={"grass": _forage()},
-                ),
-                _local_state(
-                    x=1,
-                    agents=(_creature("bird", 300, 5, "bird:frozen"),),
-                    forage={"grass": _forage()},
-                ),
+                _local_state(forage={"grass": _forage()}),
+                _local_state(x=1, forage={"grass": _forage()}),
             )
         )
         world = self._world(
@@ -315,7 +325,6 @@ class P2ForageTests(_P2TestCase):
         )
         world.register_interest_rect(0, 0, 0, 0, now=1000.0)
         frozen_before = world.ecology.region_state(frozen_key).to_payload()
-        frozen_agents_before = world.creatures_at(300, 5)
 
         result = world.tick(1000.0 + 86400.0)
         self.assertEqual(result["activeRegions"], 1)
@@ -324,7 +333,6 @@ class P2ForageTests(_P2TestCase):
         active_state = world.ecology.region_state(active_key)
         self.assertAlmostEqual(active_state.forage["grass"].biomass, 550.0)
         self.assertEqual(world.ecology.region_state(frozen_key).to_payload(), frozen_before)
-        self.assertEqual(world.creatures_at(300, 5), frozen_agents_before)
 
         consumed = world.consume_forage(active_key, "grass", 100.0)
         self.assertAlmostEqual(consumed, 100.0)
@@ -444,7 +452,7 @@ class P2PersistenceTests(_P2TestCase):
         world.register_interest_rect(0, 0, 0, 0, now=1000.0)
         world.tick(1060.0)
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         for key in (
             "actors",
@@ -464,24 +472,14 @@ class P2PersistenceTests(_P2TestCase):
         self.assertEqual(loaded.creatures, world.creatures)
         self.assertEqual(loaded.chunks, world.chunks)
 
-    def test_old_save_without_ecology_generates_regions_on_demand(self) -> None:
+    def test_missing_ecology_is_rejected(self) -> None:
         world = self._world()
         world.save()
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload.pop("ecology")
-        payload["creatures"] = {
-            "populatedChunks": ["0,0"],
-            "list": [_creature("rabbit", 5, 5, "rabbit:legacy-only")],
-        }
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
-        loaded = World.load(self.save_path)
-        self.assertEqual(loaded.ecology.to_payload()["local"], [])
-        self.assertEqual(loaded.creatures, ())
-        loaded.register_interest_rect(0, 0, 0, 0, now=1000.0)
-        self.assertNotIn(
-            "rabbit:legacy-only", {creature.creature_id for creature in loaded.creatures}
-        )
-        self.assertTrue(loaded.creatures)
+        write_save_payload(self.save_path, payload)
+        with self.assertRaises(SaveError):
+            World.load(self.save_path)
 
 
 if __name__ == "__main__":
