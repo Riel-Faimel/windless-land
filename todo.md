@@ -1,7 +1,16 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9、C++20 native 加速、账号多人和经度昼夜已完成并合入 main**。旧格式兼容代码与旧存档已清除；账号/远程加入见下方“账号多人”一节。用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
+> 状态：**P0–P9、C++20 native 加速、账号多人、经度昼夜和第一版独立结构层已完成并合入 main**。旧格式兼容代码与旧存档已清除；账号/远程加入见下方“账号多人”一节。用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
 > 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
+
+## 独立结构后置层（2026-12-23）
+
+- **边界**：先按原样生成地形，再运行独立 `adventure/structures/`；结构不并入 `TerrainRegistry`，不参与地形候选、权重或仲裁，只读取已生成区块和只读字段样本。结构块的协议是 `StructureSpec` + `StructureModule.generate(ctx)`，注册表 `StructureRegistry`、惰性管理器 `StructureManager`、只读 `StructureContext`、数据化方块调色板。
+- **第一个模块**：`ruined_foundation`（荒原残垣），9×7 的残破柱廊/围墙，只放在 `grass`/`wetland` 的可走地块；每块区独立确定性 roll（`RUINED_FOUNDATION_CHANCE=0.06`，约 17 块一处的均值），内容只读/不改地形。方块：`wall`（3 变体，阻挡）、`pillar`（2 变体，阻挡）、`floor`（4 变体，可走）、`rubble`（4 变体，可走）。严格 chunk-local，尚无跨区块结构。
+- **World**：地形之后先 pop 结构再 pop 实体；实体避让全部结构格；移动和地面生物探测同时检查阻挡结构块。`World.structures`/`structures_at`/`blocking_structure_at`；view/observe 顶层新增 `structures: [{kind,x,y,variant}]`（矩形过滤、按 y/x 排序，observation 无中心角色为空；world_snapshot 不含）。`SAVE_FORMAT=7`，必需顶层 `structures`（version 1、populatedChunks、blocks），旧 format 6 直接拒绝、不迁移。
+- **客户端/UI**：`RemoteWorld.structures` 解析（缺失/畸形空列表，不破坏视图）；GameCanvas 在地形之后/景物之前按调色板绘制预渲染的 13 个石质方块变体；地图加四类结构 marker 和图例，并显示结构计数；已有 solar 夜色层仍最后叠加，原有实体/角色 marker 优先级不变。只做结构方块画面，不改现有地形/美术。
+- **AI 插件**：`formatState` 在 `state.structures` 有效时追加 `Structure blocks in view: wall N, ... Nearest: ...`，缺省/畸形不输出；提示词说明墙/柱阻挡、地板/碎石可走，结构只是遗迹，不携带任务/NPC/物品语义。
+- **验证**：核心 `test_structures` 20 tests OK + 受影响的 format-7/world/entity 定向测试 OK；客户端/UI 解析与渲染 24 tests OK（含 solar/map 回归），未跑全量 test_ui/test_world；插件全量 **153 tests pass**。主工作区 `main` 已合并三部分（核心 3734d97、插件 4fba696、UI 3ea752c/d508e74 + merge 2fb5448）。
 
 ## 经度昼夜已完成（2026-12-23）
 
