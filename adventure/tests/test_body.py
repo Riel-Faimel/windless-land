@@ -10,23 +10,90 @@ from pathlib import Path
 
 from adventure.actors import Actor
 from adventure.body import (
+    AWAKE_SLEEP_DEBT_PER_HOUR,
     BodyEnvironment,
     BodyState,
     BodyStore,
+    COLD_COOLING_C_PER_HOUR,
+    DAMP_COOLING_C_PER_HOUR,
+    FEVER_HYDRATION_LOSS_PER_C_PER_DAY,
+    FEVER_HYDRATION_THRESHOLD_C,
+    FLU_FEBRILE_CHANCE,
+    FLU_FEBRILE_SYMPTOMS,
     FLU_EXPOSURE_THRESHOLD,
+    FLU_FEVER_TARGET_C,
     FLU_INCUBATION_DAYS,
+    FLU_NAME,
+    FLU_NONFEBRILE_SYMPTOMS,
     FLU_RECOVERING_DAYS,
+    FLU_RESIDUAL_WINDOW_DAYS,
     FLU_SYMPTOMATIC_DAYS,
     GAME_DAY_SECONDS,
+    GAME_HOUR_SECONDS,
+    HYPERTHERMIA_STRAIN_THRESHOLD_C,
+    HYPOTHERMIA_MILD_LIMIT_C,
+    HYPOTHERMIA_MODERATE_LIMIT_C,
+    HYPOTHERMIA_STRAIN_PER_DAY,
+    HYPOTHERMIA_THRESHOLD_C,
+    HYDRATION_DECAY_PER_DAY,
     NEED_KEYS,
+    NORMAL_BODY_TEMPERATURE_C,
+    RESERVE_DRAIN_PER_DAY,
+    RESERVE_DRAIN_SATIETY_THRESHOLD,
+    RESERVE_MAX,
+    RESERVE_REFILL_PER_DAY,
+    RESERVE_REFILL_SATIETY_THRESHOLD,
+    SHIVERING_STOPS_C,
+    SLEEP_DEBT_CLEAR_PER_HOUR,
+    SLEEP_DEBT_DROWSY_HOURS,
+    SLEEP_DEBT_MAX_HOURS,
+    SLEEP_DEBT_SEVERE_HOURS,
+    SNOW_EXTRA_COOLING_C_PER_HOUR,
+    STARVATION_STRAIN_PER_DAY,
+    WARM_REWARM_C_PER_HOUR,
+    WET_COOLING_C_PER_HOUR,
     effective_move_steps,
+    flu_symptoms,
+    hypothermia_stage,
     move_effort_multiplier,
+    sleep_quality,
 )
 from adventure.errors import SaveError, WorldError
 from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.world import SAVE_FORMAT, World
 
 DAY = GAME_DAY_SECONDS
+HOUR = GAME_HOUR_SECONDS
+
+
+def _store(seed: str = "body-test") -> BodyStore:
+    """BodyStore whose infection rolls never develop into flu."""
+    store = BodyStore(seed=seed, rng_factory=lambda key: _NoInfectionRandom())
+    store.ensure(["a"])
+    return store
+
+
+def _anchor(store: BodyStore, actor_id: str, environment: BodyEnvironment, clock: float = 0.0) -> float:
+    store.advance(clock, [actor_id], {actor_id: environment})
+    return clock
+
+
+def _run_hours(
+    store: BodyStore,
+    actor_id: str,
+    clock: float,
+    hours: int,
+    environment: BodyEnvironment,
+    *,
+    each_hour=None,
+) -> float:
+    """Advance one game hour at a time from an already established anchor."""
+    for _ in range(hours):
+        if each_hour is not None:
+            each_hour(store.require(actor_id))
+        clock += HOUR
+        store.advance(clock, [actor_id], {actor_id: environment})
+    return clock
 
 
 def _contains_key(value: object, key: str) -> bool:
@@ -132,31 +199,469 @@ class BodyStateTests(unittest.TestCase):
 
     def test_snow_tundra_and_wet_terrain_change_the_body(self) -> None:
         store = BodyStore()
-        ids = ("mild", "snow", "tundra", "wet")
+        ids = ("mild", "snow", "tundra", "wet", "damp", "bank")
         store.ensure(ids)
         environments = {
             "mild": BodyEnvironment.from_terrain_key("grass"),
             "snow": BodyEnvironment.from_terrain_key("snow"),
             "tundra": BodyEnvironment.from_terrain_key("tundra"),
-            "wet": BodyEnvironment.from_terrain_key("riverbank"),
+            "wet": BodyEnvironment.from_terrain_key("stream"),
+            "damp": BodyEnvironment.from_terrain_key("wetland"),
+            "bank": BodyEnvironment.from_terrain_key("riverbank"),
         }
         self.assertTrue(environments["snow"].cold and environments["snow"].snow)
         self.assertTrue(environments["tundra"].cold and not environments["tundra"].snow)
         self.assertTrue(environments["wet"].wet)
+        # v1.1 tightened wet tagging: riverbank is dry, wetland only damp.
+        self.assertFalse(environments["bank"].wet or environments["bank"].damp)
+        self.assertFalse(environments["damp"].wet)
+        self.assertTrue(environments["damp"].damp)
         self.assertFalse(environments["mild"].cold or environments["mild"].wet)
         store.advance(0.0, ids, environments)
-        self.assertEqual(store.advance(DAY, ids, environments), 4)
+        self.assertEqual(store.advance(DAY, ids, environments), 6)
         mild = store.require("mild")
         snow = store.require("snow")
         tundra = store.require("tundra")
         wet = store.require("wet")
+        damp = store.require("damp")
+        bank = store.require("bank")
         self.assertAlmostEqual(mild.body_temperature_c, 36.5)
         self.assertLess(snow.body_temperature_c, 35.0)  # hypothermia range
         self.assertLess(tundra.body_temperature_c, mild.body_temperature_c)
         self.assertGreater(tundra.body_temperature_c, snow.body_temperature_c)
+        self.assertLess(wet.body_temperature_c, tundra.body_temperature_c)
+        self.assertLess(damp.body_temperature_c, mild.body_temperature_c)
         self.assertLess(snow.health, mild.health)
         self.assertLess(wet.hydration, mild.hydration)
+        self.assertLess(damp.hydration, mild.hydration)
+        self.assertGreater(damp.hydration, wet.hydration)
+        self.assertEqual(bank.hydration, mild.hydration)
         self.assertEqual(mild.health, 100.0)
+
+    def test_hunger_two_layer_timeline_satiety_fast_reserve_slow(self) -> None:
+        store = _store("hunger-timeline")
+        body = store.require("a")
+        mild = BodyEnvironment.from_terrain_key("grass")
+        clock = _anchor(store, "a", mild)
+        marks: dict[str, object] = {}
+        while not body.downed and clock < 60.0 * DAY:
+            body.hydration = 100.0  # drink water freely, never eat
+            clock += HOUR
+            store.advance(clock, ["a"], {"a": mild})
+            day = clock / DAY
+            if "day2" not in marks and day >= 2.0 - 1e-9:
+                marks["day2"] = (body.nutrition, body.reserve, body.health)
+            if "day4" not in marks and day >= 4.0 - 1e-9:
+                marks["day4"] = (body.nutrition, body.reserve, body.health)
+            if "day10" not in marks and day >= 10.0 - 1e-9:
+                marks["day10"] = body.health
+            if "half_reserve_day" not in marks and body.reserve <= 50.0:
+                marks["half_reserve_day"] = day
+            if "first_strain" not in marks and body.strain > 0.0:
+                marks["first_strain"] = (day, body.reserve, body.health)
+        downed_day = clock / DAY
+
+        day2 = marks["day2"]
+        self.assertAlmostEqual(day2[0], 50.0, delta=0.5)  # satiety falls in days
+        self.assertEqual(day2[1], RESERVE_MAX)  # reserve has not started
+        self.assertEqual(day2[2], 100.0)
+        day4 = marks["day4"]
+        self.assertEqual(day4[0], 0.0)
+        self.assertLess(day4[1], RESERVE_MAX)
+        self.assertGreater(day4[1], 85.0)
+        self.assertEqual(day4[2], 100.0)  # hungry but not yet harmed
+        self.assertEqual(marks["day10"], 100.0)
+        self.assertGreater(marks["half_reserve_day"], 10.0)
+        self.assertLess(marks["half_reserve_day"], 25.0)
+        first_day, first_reserve, first_health = marks["first_strain"]
+        self.assertEqual(first_reserve, 0.0)  # strain only once reserve is gone
+        self.assertGreater(first_health, 95.0)
+        self.assertGreater(first_day, 25.0)
+        self.assertGreaterEqual(downed_day, 28.0)  # 4 game weeks
+        self.assertLessEqual(downed_day, 42.0)  # 6 game weeks
+        self.assertTrue(body.downed)
+
+    def test_reserve_refills_only_from_surplus_and_drains_only_when_low(self) -> None:
+        mild = BodyEnvironment.from_terrain_key("grass")
+        store = _store("reserve-refill")
+        body = store.require("a")
+        body.reserve = 40.0
+        clock = _anchor(store, "a", mild)
+
+        def keep_full(target: BodyState) -> None:
+            target.hydration = 100.0
+            target.nutrition = 100.0
+
+        clock = _run_hours(store, "a", clock, 24, mild, each_hour=keep_full)
+        self.assertAlmostEqual(
+            body.reserve, 40.0 + RESERVE_REFILL_PER_DAY, delta=0.1
+        )
+
+        def keep_middle(target: BodyState) -> None:
+            target.hydration = 100.0
+            target.nutrition = 45.0
+
+        reserve_before = body.reserve
+        clock = _run_hours(store, "a", clock, 24, mild, each_hour=keep_middle)
+        self.assertAlmostEqual(body.reserve, reserve_before, delta=0.05)
+
+        def keep_low(target: BodyState) -> None:
+            target.hydration = 100.0
+            target.nutrition = 10.0
+
+        reserve_before = body.reserve
+        clock = _run_hours(store, "a", clock, 24, mild, each_hour=keep_low)
+        self.assertAlmostEqual(
+            body.reserve, reserve_before - RESERVE_DRAIN_PER_DAY, delta=0.1
+        )
+        self.assertLess(
+            RESERVE_DRAIN_SATIETY_THRESHOLD, RESERVE_REFILL_SATIETY_THRESHOLD
+        )
+
+    def test_low_satiety_alone_does_not_damage_health_until_reserve_depleted(self) -> None:
+        mild = BodyEnvironment.from_terrain_key("grass")
+        store = _store("starvation-threshold")
+        body = store.require("a")
+        body.nutrition = 0.0
+        body.reserve = 50.0
+        clock = _anchor(store, "a", mild)
+        clock += DAY
+        store.advance(clock, ["a"], {"a": mild})
+        self.assertEqual(body.health, 100.0)
+        self.assertEqual(body.strain, 0.0)
+        self.assertAlmostEqual(
+            body.reserve, 50.0 - RESERVE_DRAIN_PER_DAY, delta=0.1
+        )
+        self.assertEqual(body.nutrition, 0.0)
+
+        body.reserve = 0.0
+        body.hydration = 100.0
+        clock += DAY
+        store.advance(clock, ["a"], {"a": mild})
+        self.assertAlmostEqual(body.strain, STARVATION_STRAIN_PER_DAY, delta=0.01)
+        self.assertLess(body.health, 100.0)
+
+    def test_sleep_quality_is_computed_from_the_environment(self) -> None:
+        grass = BodyEnvironment.from_terrain_key("grass")
+        riverbank = BodyEnvironment.from_terrain_key("riverbank")
+        wetland = BodyEnvironment.from_terrain_key("wetland")
+        snow = BodyEnvironment.from_terrain_key("snow")
+        tundra = BodyEnvironment.from_terrain_key("tundra")
+        stream = BodyEnvironment.from_terrain_key("stream")
+        self.assertFalse(riverbank.wet or riverbank.damp or riverbank.snow)
+        self.assertFalse(wetland.wet)
+        self.assertTrue(wetland.damp)
+        self.assertTrue(stream.wet and not stream.damp)
+        self.assertAlmostEqual(sleep_quality(grass), 1.0)
+        self.assertAlmostEqual(sleep_quality(riverbank), 1.0)
+        self.assertLess(sleep_quality(wetland), sleep_quality(riverbank))
+        self.assertLess(sleep_quality(tundra), 1.0)
+        self.assertLess(sleep_quality(snow), sleep_quality(tundra))
+        self.assertLess(sleep_quality(stream), sleep_quality(tundra))
+        self.assertGreater(
+            sleep_quality(replace(snow, warm=True)), sleep_quality(snow)
+        )
+        self.assertAlmostEqual(sleep_quality(replace(grass, warm=True)), 1.0)
+
+    def test_sleep_debt_grows_awake_and_clears_by_quality(self) -> None:
+        mild = BodyEnvironment.from_terrain_key("grass")
+        snow = BodyEnvironment.from_terrain_key("snow")
+        store = _store("sleep-debt")
+        body = store.require("a")
+        clock = _anchor(store, "a", mild)
+        clock = _run_hours(store, "a", clock, 16, mild)
+        self.assertAlmostEqual(body.sleep_debt, 8.0, delta=0.02)
+        self.assertAlmostEqual(
+            body.sleep_debt, 16.0 * AWAKE_SLEEP_DEBT_PER_HOUR
+        )
+        # More awake time caps debt at 24 h.
+        clock = _run_hours(store, "a", clock, 40, mild)
+        self.assertEqual(body.sleep_debt, SLEEP_DEBT_MAX_HOURS)
+
+        # Good-quality sleep clears the typical 16h-awake debt in 8 hours.
+        body.hydration = 100.0
+        body.sleep_debt = 8.0
+        body.sleeping = True
+        clock = _run_hours(store, "a", clock, 8, mild)
+        self.assertAlmostEqual(body.sleep_debt, 0.0, places=3)
+        self.assertAlmostEqual(
+            body.sleep_debt, 8.0 - 8.0 * SLEEP_DEBT_CLEAR_PER_HOUR
+        )
+        # Sleeping itself does not pause the body tick.
+        self.assertLess(body.hydration, 100.0)
+
+        # Snow (quality 0.30) clears much more slowly and keeps cooling.
+        body.hydration = 100.0
+        body.body_temperature_c = NORMAL_BODY_TEMPERATURE_C
+        body.sleep_debt = 8.0
+        body.sleeping = True
+        clock = _run_hours(store, "a", clock, 8, snow)
+        self.assertAlmostEqual(
+            body.sleep_debt,
+            8.0 - 8.0 * sleep_quality(snow),
+            delta=0.05,
+        )
+        self.assertGreater(body.sleep_debt, 5.0)
+        self.assertLess(body.body_temperature_c, NORMAL_BODY_TEMPERATURE_C)
+
+    def test_high_sleep_debt_drowsiness_and_lower_energy_recovery(self) -> None:
+        mild = BodyEnvironment.from_terrain_key("grass")
+        fresh = BodyState()
+        tired = BodyState(sleep_debt=SLEEP_DEBT_DROWSY_HOURS)
+        self.assertNotIn("困倦", fresh.symptoms())
+        self.assertIn("困倦", tired.symptoms())
+        self.assertNotIn("昏昏欲睡", tired.symptoms())
+        tired.sleep_debt = SLEEP_DEBT_SEVERE_HOURS
+        self.assertIn("昏昏欲睡", tired.symptoms())
+        self.assertFalse(hasattr(fresh, "attention"))
+
+        store = BodyStore()
+        store.ensure(["fresh", "tired"])
+        for actor_id in ("fresh", "tired"):
+            body = store.require(actor_id)
+            body.energy = 50.0
+            body.sleep_debt = 24.0 if actor_id == "tired" else 0.0
+        environments = {"fresh": mild, "tired": mild}
+        store.advance(0.0, ["fresh", "tired"], environments)
+        store.advance(HOUR, ["fresh", "tired"], environments)
+        fresh_body = store.require("fresh")
+        tired_body = store.require("tired")
+        self.assertGreater(fresh_body.energy, tired_body.energy)
+
+        # A fully tired actor's recovery ceiling is 100 - 25 = 75, so energy
+        # already above that ceiling cannot recover upward.
+        for actor_id in ("fresh", "tired"):
+            store.require(actor_id).energy = 90.0
+        store.advance(2.0 * HOUR, ["fresh", "tired"], environments)
+        self.assertAlmostEqual(tired_body.energy, 90.0, places=3)
+        self.assertGreater(fresh_body.energy, 90.0)
+
+    def test_cold_exposure_cools_core_temperature_directionally(self) -> None:
+        expected_drop = {
+            "grass": 0.0,
+            "tundra": COLD_COOLING_C_PER_HOUR,
+            "snow": COLD_COOLING_C_PER_HOUR + SNOW_EXTRA_COOLING_C_PER_HOUR,
+            "stream": WET_COOLING_C_PER_HOUR,
+            "wetland": DAMP_COOLING_C_PER_HOUR,
+        }
+        environments = {
+            key: BodyEnvironment.from_terrain_key(
+                "grass" if key == "grass" else key
+            )
+            for key in expected_drop
+        }
+        store = BodyStore()
+        ids = tuple(expected_drop)
+        store.ensure(ids)
+        store.advance(0.0, ids, environments)
+        store.advance(HOUR, ids, environments)
+        for key, drop in expected_drop.items():
+            with self.subTest(terrain=key):
+                self.assertAlmostEqual(
+                    store.require(key).body_temperature_c,
+                    NORMAL_BODY_TEMPERATURE_C - drop,
+                    places=3,
+                )
+        tundra = store.require("tundra")
+        snow = store.require("snow")
+        stream = store.require("stream")
+        wetland = store.require("wetland")
+        self.assertLess(snow.body_temperature_c, tundra.body_temperature_c)
+        self.assertLess(stream.body_temperature_c, tundra.body_temperature_c)
+        self.assertGreater(wetland.body_temperature_c, tundra.body_temperature_c)
+
+    def test_hypothermia_stages_symptoms_and_penalty_escalation(self) -> None:
+        self.assertIsNone(hypothermia_stage(HYPOTHERMIA_THRESHOLD_C))
+        self.assertEqual(hypothermia_stage(34.9), "mild")
+        self.assertEqual(hypothermia_stage(HYPOTHERMIA_MILD_LIMIT_C), "moderate")
+        self.assertEqual(hypothermia_stage(HYPOTHERMIA_MODERATE_LIMIT_C), "moderate")
+        self.assertEqual(hypothermia_stage(27.99), "severe")
+
+        mild_symptoms = BodyState(body_temperature_c=34.0).symptoms()
+        self.assertIn("体温过低", mild_symptoms)
+        self.assertIn("寒战", mild_symptoms)
+        moderate = BodyState(body_temperature_c=30.0).symptoms()
+        self.assertIn("四肢僵硬", moderate)
+        self.assertIn("停止颤抖", moderate)
+        self.assertNotIn("寒战", moderate)
+        self.assertNotIn("呼吸微弱", moderate)
+        shivering = BodyState(body_temperature_c=31.5).symptoms()
+        self.assertIn("寒战", shivering)
+        self.assertNotIn("停止颤抖", shivering)
+        severe = BodyState(body_temperature_c=27.0).symptoms()
+        self.assertIn("意识模糊", severe)
+        self.assertIn("呼吸微弱", severe)
+
+        grass = BodyEnvironment.from_terrain_key("grass")
+        temperatures = {
+            "normal": NORMAL_BODY_TEMPERATURE_C,
+            "mild": 34.0,
+            "moderate": 30.0,
+            "severe": 27.0,
+        }
+        store = BodyStore()
+        ids = tuple(temperatures)
+        store.ensure(ids)
+        for actor_id, temperature in temperatures.items():
+            body = store.require(actor_id)
+            body.body_temperature_c = temperature
+            body.energy = 50.0
+        environments = {key: grass for key in ids}
+        store.advance(0.0, ids, environments)
+        store.advance(HOUR, ids, environments)
+        strain = {key: store.require(key).strain for key in ids}
+        self.assertEqual(strain["normal"], 0.0)
+        self.assertAlmostEqual(
+            strain["mild"], HYPOTHERMIA_STRAIN_PER_DAY["mild"] / 24.0, delta=0.01
+        )
+        self.assertAlmostEqual(
+            strain["moderate"],
+            HYPOTHERMIA_STRAIN_PER_DAY["moderate"] / 24.0,
+            delta=0.01,
+        )
+        self.assertAlmostEqual(
+            strain["severe"],
+            HYPOTHERMIA_STRAIN_PER_DAY["severe"] / 24.0,
+            delta=0.01,
+        )
+        energy = {key: store.require(key).energy for key in ids}
+        self.assertGreater(energy["normal"], energy["mild"])
+        self.assertGreater(energy["mild"], energy["moderate"])
+        self.assertGreater(energy["moderate"], energy["severe"])
+
+    def test_campfire_rewarms_fast_and_self_rewarming_stops_below_31(self) -> None:
+        grass = BodyEnvironment.from_terrain_key("grass")
+        snow = BodyEnvironment.from_terrain_key("snow")
+        warm_grass = replace(grass, warm=True)
+        warm_snow = replace(snow, warm=True)
+
+        def one_hour(environment: BodyEnvironment, temperature: float) -> BodyState:
+            store = BodyStore()
+            store.ensure(["a"])
+            body = store.require("a")
+            body.body_temperature_c = temperature
+            body.energy = 50.0
+            store.advance(0.0, ["a"], {"a": environment})
+            store.advance(HOUR, ["a"], {"a": environment})
+            return body
+
+        warmed = one_hour(warm_snow, 34.0)
+        self.assertAlmostEqual(
+            warmed.body_temperature_c, 34.0 + WARM_REWARM_C_PER_HOUR, places=3
+        )
+        self.assertGreaterEqual(WARM_REWARM_C_PER_HOUR, 0.5)
+        self.assertLessEqual(WARM_REWARM_C_PER_HOUR, 1.0)
+        # External warmth works even at severe hypothermia (< 31 C).
+        severe_warmed = one_hour(warm_grass, 30.0)
+        self.assertAlmostEqual(
+            severe_warmed.body_temperature_c,
+            30.0 + WARM_REWARM_C_PER_HOUR,
+            places=3,
+        )
+        # In neutral weather above 31 C shivering slowly self-rewarms ...
+        mid = one_hour(grass, 33.0)
+        self.assertGreater(mid.body_temperature_c, 33.0)
+        self.assertLess(mid.body_temperature_c, NORMAL_BODY_TEMPERATURE_C)
+        # ... but below 31 C self-rewarming is ineffective.
+        stuck = one_hour(grass, SHIVERING_STOPS_C - 1.0)
+        self.assertEqual(stuck.body_temperature_c, SHIVERING_STOPS_C - 1.0)
+        # In snow below 31 C core temperature keeps falling.
+        cold_snow = one_hour(snow, SHIVERING_STOPS_C - 1.0)
+        self.assertLess(cold_snow.body_temperature_c, SHIVERING_STOPS_C - 1.0)
+
+    def test_thirst_signs_surface_early_while_serious_risk_stays_low_hydration(self) -> None:
+        body = BodyState()
+        self.assertNotIn("口渴", body.symptoms())
+        body.hydration = 79.0
+        self.assertIn("口渴", body.symptoms())
+        self.assertNotIn("口干", body.symptoms())
+        body.hydration = 59.0
+        self.assertIn("口渴", body.symptoms())
+        self.assertIn("口干", body.symptoms())
+        self.assertNotIn("脱水", body.symptoms())
+        body.hydration = 29.0
+        for label in ("口渴", "口干", "脱水"):
+            self.assertIn(label, body.symptoms())
+
+        mild = BodyEnvironment.from_terrain_key("grass")
+        store = _store("thirst")
+        body = store.require("a")
+        body.hydration = 59.0
+        clock = _anchor(store, "a", mild) + HOUR
+        store.advance(clock, ["a"], {"a": mild})
+        self.assertEqual(body.health, 100.0)  # early thirst does not hurt health
+        body.hydration = 25.0
+        clock += HOUR
+        store.advance(clock, ["a"], {"a": mild})
+        self.assertGreater(body.strain, 0.0)
+        self.assertLess(body.health, 100.0)
+
+    def test_fever_above_37_5_adds_proportional_hydration_loss(self) -> None:
+        mild = BodyEnvironment.from_terrain_key("grass")
+        store = _store("fever-388")
+        body = store.require("a")
+        self.assertTrue(
+            store.force_flu(
+                "a",
+                incubation_seconds=1.0,
+                symptomatic_seconds=10.0 * DAY,
+                recovering_seconds=10.0 * DAY,
+                febrile=True,
+            )
+        )
+        body.flu.phase = "symptomatic"
+        body.flu.phase_elapsed = 0.0
+        body.body_temperature_c = FLU_FEVER_TARGET_C
+        clock = _anchor(store, "a", mild) + HOUR
+        store.advance(clock, ["a"], {"a": mild})
+        self.assertAlmostEqual(body.body_temperature_c, FLU_FEVER_TARGET_C)
+        expected = (
+            HYDRATION_DECAY_PER_DAY
+            + FEVER_HYDRATION_LOSS_PER_C_PER_DAY
+            * (FLU_FEVER_TARGET_C - NORMAL_BODY_TEMPERATURE_C)
+        ) / 24.0
+        self.assertAlmostEqual(body.hydration, 100.0 - expected, places=3)
+        self.assertGreater(FLU_FEVER_TARGET_C, FEVER_HYDRATION_THRESHOLD_C)
+
+        # Lower fever loses proportionally less water.
+        lower = _store("fever-380")
+        lower_body = lower.require("a")
+        lower.force_flu(
+            "a",
+            incubation_seconds=1.0,
+            symptomatic_seconds=10.0 * DAY,
+            recovering_seconds=10.0 * DAY,
+            febrile=True,
+        )
+        lower_body.flu.phase = "symptomatic"
+        lower_body.flu.phase_elapsed = 0.0
+        lower_body.body_temperature_c = 38.0
+        lower.advance(0.0, ["a"], {"a": mild})
+        lower.advance(HOUR, ["a"], {"a": mild})
+        self.assertAlmostEqual(lower_body.body_temperature_c, 38.25, places=3)
+        lower_expected = (
+            HYDRATION_DECAY_PER_DAY
+            + FEVER_HYDRATION_LOSS_PER_C_PER_DAY
+            * (lower_body.body_temperature_c - NORMAL_BODY_TEMPERATURE_C)
+        ) / 24.0
+        self.assertAlmostEqual(
+            lower_body.hydration, 100.0 - lower_expected, places=3
+        )
+        # 38.8 C loses more water than 38.25 C (proportional to degrees).
+        self.assertLess(body.hydration, lower_body.hydration)
+
+        # Below the 37.5 C threshold there is no fever-driven extra loss.
+        below = _store("fever-below")
+        below_body = below.require("a")
+        below_body.body_temperature_c = 37.4
+        below.advance(0.0, ["a"], {"a": mild})
+        below.advance(HOUR, ["a"], {"a": mild})
+        self.assertAlmostEqual(below_body.body_temperature_c, 37.2, places=3)
+        self.assertAlmostEqual(
+            below_body.hydration,
+            100.0 - HYDRATION_DECAY_PER_DAY / 24.0,
+            places=3,
+        )
 
     def test_low_health_costs_more_effort_and_limits_steps(self) -> None:
         self.assertEqual(effective_move_steps(8, 100.0), 8)
@@ -192,8 +697,9 @@ class BodyStateTests(unittest.TestCase):
         store.advance(DAY, ["full", "weak"])
         full = store.require("full")
         weak = store.require("weak")
-        self.assertGreater(full.energy, 40.0)
-        self.assertGreater(weak.energy, 40.0)
+        # One awake game day grows sleep debt too, so the low-health actor may
+        # end below its starting energy; the relative recovery is what matters.
+        self.assertGreater(full.energy, weak.energy)
         self.assertGreater(full.energy - 40.0, weak.energy - 40.0)
 
     def test_campfire_warmth_and_rest_change_the_body_tick(self) -> None:
@@ -235,8 +741,7 @@ class BodyStateTests(unittest.TestCase):
         self.assertGreater(resting.morale, awake.morale)
 
     def test_flu_phase_timing_symptoms_and_burden(self) -> None:
-        store = BodyStore()
-        store.ensure(["a"])
+        store = _store("flu-phases")
         self.assertTrue(
             store.force_flu(
                 "a",
@@ -248,8 +753,9 @@ class BodyStateTests(unittest.TestCase):
         self.assertFalse(store.force_flu("a"))
         self.assertEqual(
             store.public_snapshot("a")["conditions"],
-            [{"key": "flu", "name": "感冒", "phase": "incubating"}],
+            [{"key": "flu", "name": "流感", "phase": "incubating"}],
         )
+        self.assertEqual(FLU_NAME, "流感")
         store.advance(0.0, ["a"])
         store.advance(99.0, ["a"])
         payload = store.public_snapshot("a")
@@ -258,7 +764,9 @@ class BodyStateTests(unittest.TestCase):
         store.advance(100.0, ["a"])  # incubation ends at 100 s
         payload = store.public_snapshot("a")
         self.assertEqual(payload["conditions"][0]["phase"], "symptomatic")
-        for label in ("发热", "畏寒", "乏力", "食欲不振", "咳嗽"):
+        for label in FLU_FEBRILE_SYMPTOMS:
+            self.assertIn(label, payload["symptoms"])
+        for label in ("咽痛", "鼻塞流涕", "肌肉酸痛", "头痛"):
             self.assertIn(label, payload["symptoms"])
         self.assertLess(store.health("a"), 100.0)
         store.advance(300.0, ["a"])  # symptomatic ends at 300 s
@@ -277,13 +785,143 @@ class BodyStateTests(unittest.TestCase):
         store = BodyStore()
         store.ensure(["a"])
         store.force_flu("a")
-        durations = store.require("a").flu.durations
+        flu = store.require("a").flu
+        durations = flu.durations
         self.assertGreaterEqual(durations["incubating"], FLU_INCUBATION_DAYS[0] * DAY)
         self.assertLessEqual(durations["incubating"], FLU_INCUBATION_DAYS[1] * DAY)
         self.assertGreaterEqual(durations["symptomatic"], FLU_SYMPTOMATIC_DAYS[0] * DAY)
         self.assertLessEqual(durations["symptomatic"], FLU_SYMPTOMATIC_DAYS[1] * DAY)
         self.assertGreaterEqual(durations["recovering"], FLU_RECOVERING_DAYS[0] * DAY)
         self.assertLessEqual(durations["recovering"], FLU_RECOVERING_DAYS[1] * DAY)
+        # The forced default covers the full 14-day post-onset window.
+        self.assertAlmostEqual(sum(durations.values()), FLU_RESIDUAL_WINDOW_DAYS * DAY)
+        self.assertTrue(flu.febrile)  # deterministic helper defaults to typical fever
+        self.assertEqual(flu_symptoms("symptomatic", True), FLU_FEBRILE_SYMPTOMS)
+        self.assertEqual(flu_symptoms("symptomatic", False), FLU_NONFEBRILE_SYMPTOMS)
+
+    def test_flu_path_is_chosen_by_seeded_rng_and_mild_path_has_no_fever(self) -> None:
+        class SeqRandom:
+            def __init__(self, rolls: list[float]) -> None:
+                self.rolls = list(rolls)
+                self.index = 0
+
+            def random(self) -> float:
+                value = self.rolls[self.index]
+                self.index += 1
+                return value
+
+            def uniform(self, low: float, high: float) -> float:
+                return 2.0
+
+            def getrandbits(self, bits: int) -> int:
+                return 77
+
+        def infected_with(rolls: list[float]) -> BodyState:
+            store = BodyStore(seed="path", rng_factory=lambda key: SeqRandom(rolls))
+            store.ensure(["a"])
+            store.advance(0.0, ["a"])
+            store.require("a").susceptibility = FLU_EXPOSURE_THRESHOLD
+            store.advance(
+                1.0, ["a"], {"a": BodyEnvironment.from_terrain_key("snow")}
+            )
+            body = store.require("a")
+            self.assertIsNotNone(body.flu)
+            return body
+
+        febrile = infected_with([0.0, FLU_FEBRILE_CHANCE - 0.01])
+        mild = infected_with([0.0, FLU_FEBRILE_CHANCE + 0.01])
+        self.assertTrue(febrile.flu.febrile)
+        self.assertFalse(mild.flu.febrile)
+        # uniform() = 2 days: incubation 2 + symptomatic 2 + recovering 10 = 14.
+        self.assertAlmostEqual(sum(febrile.flu.durations.values()), 14.0 * DAY)
+        self.assertAlmostEqual(
+            febrile.flu.durations["recovering"], 10.0 * DAY
+        )
+        # Same seed/situation => same path.
+        self.assertEqual(
+            infected_with([0.0, FLU_FEBRILE_CHANCE + 0.01]).to_payload(),
+            infected_with([0.0, FLU_FEBRILE_CHANCE + 0.01]).to_payload(),
+        )
+
+        fever_symptoms = set(flu_symptoms("symptomatic", True))
+        mild_symptoms = set(flu_symptoms("symptomatic", False))
+        self.assertIn("发热", fever_symptoms)
+        self.assertIn("畏寒", fever_symptoms)
+        self.assertNotIn("发热", mild_symptoms)
+        self.assertNotIn("畏寒", mild_symptoms)
+        for label in ("咽痛", "鼻塞流涕", "肌肉酸痛", "头痛", "咳嗽", "乏力", "食欲不振"):
+            self.assertIn(label, mild_symptoms)
+            self.assertIn(label, fever_symptoms)
+
+        # The mild path never drives a fever: temperature stays normal.
+        store = _store("mild-flu")
+        body = store.require("a")
+        store.force_flu(
+            "a",
+            incubation_seconds=1.0,
+            symptomatic_seconds=DAY,
+            recovering_seconds=DAY,
+            febrile=False,
+        )
+        body.flu.phase = "symptomatic"
+        body.flu.phase_elapsed = 0.0
+        mild_env = BodyEnvironment.from_terrain_key("grass")
+        store.advance(0.0, ["a"], {"a": mild_env})
+        store.advance(HOUR, ["a"], {"a": mild_env})
+        self.assertAlmostEqual(body.body_temperature_c, NORMAL_BODY_TEMPERATURE_C)
+        self.assertNotIn("发热", body.symptoms())
+        self.assertNotIn("畏寒", body.symptoms())
+        self.assertIn("咽痛", body.symptoms())
+
+        # The febrile path raises core temperature and lists fever/chills.
+        fever_store = _store("febrile-flu")
+        fever_body = fever_store.require("a")
+        fever_store.force_flu(
+            "a",
+            incubation_seconds=1.0,
+            symptomatic_seconds=DAY,
+            recovering_seconds=DAY,
+            febrile=True,
+        )
+        fever_body.flu.phase = "symptomatic"
+        fever_body.flu.phase_elapsed = 0.0
+        fever_store.advance(0.0, ["a"], {"a": mild_env})
+        fever_store.advance(HOUR, ["a"], {"a": mild_env})
+        self.assertGreater(fever_body.body_temperature_c, NORMAL_BODY_TEMPERATURE_C)
+        self.assertIn("发热", fever_body.symptoms())
+        self.assertIn("畏寒", fever_body.symptoms())
+
+    def test_flu_residual_window_does_not_extend_severe_disability(self) -> None:
+        store = _store("flu-residual")
+        body = store.require("a")
+        store.force_flu("a")  # 2.5 + 5 + 6.5 = 14 days by default
+        self.assertAlmostEqual(
+            sum(body.flu.durations.values()), FLU_RESIDUAL_WINDOW_DAYS * DAY
+        )
+        mild = BodyEnvironment.from_terrain_key("grass")
+        store.advance(0.0, ["a"], {"a": mild})
+        clock = 0.0
+        # 8.5 days in (drinking water, no food): the fever has defervesced and
+        # the recovering phase is residual cough/fatigue only.
+        while clock < 8.5 * DAY - 1e-6:
+            body.hydration = 100.0
+            clock += HOUR
+            store.advance(clock, ["a"], {"a": mild})
+        self.assertEqual(body.flu.phase, "recovering")
+        self.assertEqual(
+            [label for label in body.symptoms() if label in ("发热", "畏寒")], []
+        )
+        self.assertIn("咳嗽", body.symptoms())
+        self.assertIn("乏力", body.symptoms())
+        self.assertGreater(body.health, 50.0)
+        # 14 days after onset the residual window is over.
+        while clock < 14.0 * DAY - 1e-6:
+            body.hydration = 100.0
+            clock += HOUR
+            store.advance(clock, ["a"], {"a": mild})
+        self.assertIsNone(body.flu)
+        self.assertNotIn("咳嗽", body.symptoms())
+        self.assertLess(body.strain, 50.0)
 
     def test_susceptibility_infection_roll_is_deterministic_and_injectable(self) -> None:
         class FixedRandom:
@@ -343,16 +981,48 @@ class BodyStateTests(unittest.TestCase):
         body.strain = 22.5
         body.susceptibility = 0.5
         body.flu_checks = 3
-        store.force_flu("a", incubation_seconds=10.0, symptomatic_seconds=20.0, recovering_seconds=5.0)
+        body.reserve = 42.5
+        body.sleep_debt = 7.5
+        body.sleeping = True
+        store.force_flu(
+            "a",
+            incubation_seconds=10.0,
+            symptomatic_seconds=20.0,
+            recovering_seconds=5.0,
+            febrile=False,
+        )
         body.flu.phase_elapsed = 4.0
         payload = store.to_payload(["a"])
         self.assertEqual(
             set(payload["a"]),
-            {"needs", "conditions", "strain", "susceptibility", "fluChecks"},
+            {
+                "needs",
+                "conditions",
+                "strain",
+                "susceptibility",
+                "fluChecks",
+                "reserve",
+                "sleepDebt",
+                "sleeping",
+            },
         )
+        self.assertFalse(payload["a"]["conditions"][0]["febrile"])
         restored = BodyStore.from_payload(payload, ["a"], seed="s")
         self.assertEqual(restored.require("a").to_payload(), payload["a"])
         self.assertIsNone(restored.require("a").anchor)
+
+        # Older format-8 bodies lack the v1.1 fields and old flu payloads lack
+        # ``febrile``: they must still load, with sensible defaults.
+        legacy = copy.deepcopy(payload)
+        for key in ("reserve", "sleepDebt", "sleeping"):
+            legacy["a"].pop(key)
+        legacy["a"]["conditions"][0].pop("febrile")
+        legacy_store = BodyStore.from_payload(legacy, ["a"], seed="s")
+        legacy_body = legacy_store.require("a")
+        self.assertEqual(legacy_body.reserve, RESERVE_MAX)
+        self.assertEqual(legacy_body.sleep_debt, 0.0)
+        self.assertFalse(legacy_body.sleeping)
+        self.assertTrue(legacy_body.flu.febrile)
 
         def bad(mutate) -> None:
             broken = copy.deepcopy(payload)
@@ -367,6 +1037,12 @@ class BodyStateTests(unittest.TestCase):
         bad(lambda item: item["a"].update({"conditions": [{"key": "wound", "phase": "x"}]}))
         bad(lambda item: item["a"].update({"susceptibility": 2.0}))
         bad(lambda item: item["a"].update({"fluChecks": -1}))
+        bad(lambda item: item["a"].update({"reserve": 101.0}))
+        bad(lambda item: item["a"].update({"reserve": -1.0}))
+        bad(lambda item: item["a"].update({"sleepDebt": 25.0}))
+        bad(lambda item: item["a"].update({"sleepDebt": -0.1}))
+        bad(lambda item: item["a"].update({"sleeping": 1}))
+        bad(lambda item: item["a"]["conditions"][0].update({"febrile": "yes"}))
         with self.assertRaises(ValueError):
             BodyStore.from_payload(payload, ["a", "b"], seed="s")
         extra = copy.deepcopy(payload)
@@ -401,17 +1077,29 @@ class WorldBodyTests(unittest.TestCase):
         self.assertEqual(body["conditions"], [])
         self.assertFalse(_contains_key(body, "health"))
         self.assertFalse(_contains_key(view, "health"))
+        self.assertFalse(_contains_key(view, "reserve"))
+        self.assertFalse(_contains_key(view, "sleepDebt"))
         self.assertFalse(_contains_key(world.world_snapshot(), "health"))
         self.assertTrue(all("body" not in actor for actor in view["actors"]))
+        self.assertFalse(view["sleeping"])
+        self.assertIsNone(view["sleepQuality"])
 
         observation = world.observation_snapshot("a", 1)
         self.assertEqual(observation["body"], body)
+        self.assertFalse(observation["sleeping"])
+        self.assertIsNone(observation["sleepQuality"])
         self.assertIsNone(world.observation_snapshot("missing", 1)["body"])
+        missing = world.observation_snapshot("missing", 1)
+        self.assertFalse(missing["sleeping"])
+        self.assertIsNone(missing["sleepQuality"])
         self.assertEqual(world.body_snapshot("a"), body)
         status = world.body_status("a")
         self.assertEqual(status["health"], 100.0)
         self.assertFalse(status["downed"])
         self.assertEqual(status["needs"], body["needs"])
+        self.assertEqual(status["reserve"], RESERVE_MAX)
+        self.assertEqual(status["sleepDebt"], 0.0)
+        self.assertFalse(status["sleeping"])
         self.assertNotIn("body", world.world_snapshot())
 
     def test_tick_advances_body_marks_dirty_and_save_round_trips(self) -> None:
@@ -486,6 +1174,115 @@ class WorldBodyTests(unittest.TestCase):
         with self.assertRaises(WorldError):
             world.apply_body_effect("missing", hydration=1)
 
+    def test_sleep_command_is_persisted_snapshotted_and_validated(self) -> None:
+        world = self._world()
+        world.save()
+        view = world.view_snapshot("a", 5, 5)
+        self.assertFalse(view["sleeping"])
+        self.assertIsNone(view["sleepQuality"])
+
+        slept = world.apply_command("a", {"action": "sleep", "sleeping": True})
+        self.assertTrue(slept["result"]["sleeping"])
+        self.assertIn("sleepQuality", slept["result"])
+        view = world.view_snapshot("a", 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertIsInstance(view["sleepQuality"], float)
+        self.assertGreaterEqual(view["sleepQuality"], 0.0)
+        self.assertLessEqual(view["sleepQuality"], 1.0)
+        observation = world.observation_snapshot("a", 1)
+        self.assertTrue(observation["sleeping"])
+        self.assertEqual(observation["sleepQuality"], view["sleepQuality"])
+        self.assertFalse(_contains_key(view, "sleepDebt"))
+        self.assertFalse(_contains_key(view, "reserve"))
+
+        payload = read_save_payload(self.path)
+        self.assertEqual(payload["format"], 8)
+        self.assertIs(payload["bodies"]["a"]["sleeping"], True)
+        self.assertIn("reserve", payload["bodies"]["a"])
+        self.assertIn("sleepDebt", payload["bodies"]["a"])
+
+        loaded = World.load(self.path)
+        self.assertTrue(loaded.view_snapshot("a", 5, 5)["sleeping"])
+        woke = loaded.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertEqual(woke["result"], {"sleeping": False})
+        self.assertFalse(loaded.view_snapshot("a", 5, 5)["sleeping"])
+        self.assertIsNone(loaded.view_snapshot("a", 5, 5)["sleepQuality"])
+        revision = loaded.revision
+        again = loaded.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertEqual(again["revision"], revision)
+
+        for command in (
+            {"action": "sleep"},
+            {"action": "sleep", "sleeping": 1},
+            {"action": "sleep", "sleeping": "true"},
+            {"action": "sleep", "sleeping": True, "x": 1},
+        ):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                loaded.apply_command("a", command)
+
+    def test_ordinary_actions_wake_a_sleeping_actor(self) -> None:
+        world = self._world()
+        # Non-physical commands execute while asleep and do not wake.
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        world.apply_command("a", {"action": "say", "text": "zzz"})
+        self.assertTrue(world.view_snapshot("a", 3, 3)["sleeping"])
+        world.apply_command("a", {"action": "inventory"})
+        self.assertTrue(world.view_snapshot("a", 3, 3)["sleeping"])
+        # Physical / rest commands wake first and then execute normally.
+        for command in (
+            {"action": "move", "dx": 1, "dy": 0},
+            {"action": "interact"},
+            {"action": "use_item", "hand": "right", "slot": 0},
+            {"action": "rest", "resting": False},
+        ):
+            world.apply_command("a", {"action": "sleep", "sleeping": True})
+            self.assertTrue(world.view_snapshot("a", 3, 3)["sleeping"])
+            with self.subTest(command=command):
+                world.apply_command("a", command)
+                self.assertFalse(world.view_snapshot("a", 3, 3)["sleeping"])
+                self.assertIsNone(world.view_snapshot("a", 3, 3)["sleepQuality"])
+
+    def test_downed_actor_is_woken_by_the_next_tick(self) -> None:
+        world = self._world()
+        world.tick(1000.0)
+        world.apply_body_effect("a", hydration=-100)
+        body = world._bodies.require("a")
+        body.strain = 100.0
+        body.sleeping = True
+        outcome = world.tick(1001.0)
+        self.assertEqual(outcome["sleepingCleared"], 1)
+        self.assertTrue(world.body_status("a")["downed"])
+        self.assertFalse(body.sleeping)
+        view = world.view_snapshot("a", 3, 3)
+        self.assertFalse(view["sleeping"])
+        self.assertIsNone(view["sleepQuality"])
+
+    def test_legacy_format_8_body_and_flu_payloads_load_as_v11(self) -> None:
+        world = self._world()
+        world.force_flu(
+            "a",
+            incubation_seconds=100.0,
+            symptomatic_seconds=200.0,
+            recovering_seconds=50.0,
+        )
+        world.save()
+        payload = read_save_payload(self.path)
+        self.assertEqual(payload["format"], 8)
+        body_payload = payload["bodies"]["a"]
+        for key in ("reserve", "sleepDebt", "sleeping"):
+            body_payload.pop(key)
+        body_payload["conditions"][0].pop("febrile")
+        write_save_payload(self.path, payload)
+
+        loaded = World.load(self.path)
+        body = loaded._bodies.require("a")
+        self.assertEqual(body.reserve, RESERVE_MAX)
+        self.assertEqual(body.sleep_debt, 0.0)
+        self.assertFalse(body.sleeping)
+        self.assertTrue(body.flu.febrile)
+        self.assertEqual(body.flu.name, "流感")
+        self.assertFalse(loaded.view_snapshot("a", 3, 3)["sleeping"])
+
     def test_zero_health_downs_actor_and_blocks_commands_then_recovers(self) -> None:
         # The injected RNG always fails the opportunistic flu roll, so this
         # test isolates the health recovery path from a concurrent flu.
@@ -506,7 +1303,12 @@ class WorldBodyTests(unittest.TestCase):
         status = world.body_status("a")
         self.assertLess(status["health"], 100.0)
         self.assertFalse(status["downed"])
+        # v1.1: visible satiety / fatigue no longer wound health directly;
+        # hydration at zero still does, so the third day is the downed one.
         world.tick(500.0 + 2.0 * DAY)
+        status = world.body_status("a")
+        self.assertFalse(status["downed"])
+        world.tick(500.0 + 3.0 * DAY)
         status = world.body_status("a")
         self.assertEqual(status["health"], 0.0)
         self.assertTrue(status["downed"])
@@ -521,6 +1323,7 @@ class WorldBodyTests(unittest.TestCase):
             {"action": "say", "text": "help"},
             {"action": "interact"},
             {"action": "inventory"},
+            {"action": "sleep", "sleeping": True},
         ):
             with self.subTest(command=command):
                 with self.assertRaises(WorldError):
@@ -531,7 +1334,7 @@ class WorldBodyTests(unittest.TestCase):
         world.apply_body_effect(
             "a", hydration=100, nutrition=100, energy=100, morale=100
         )
-        world.tick(500.0 + 3.0 * DAY)
+        world.tick(500.0 + 4.0 * DAY)
         status = world.body_status("a")
         self.assertGreater(status["health"], 0.0)
         self.assertFalse(status["downed"])
@@ -630,7 +1433,16 @@ class WorldBodyTests(unittest.TestCase):
         self.assertIn("bodies", payload)
         self.assertEqual(
             set(payload["bodies"]["a"]),
-            {"needs", "conditions", "strain", "susceptibility", "fluChecks"},
+            {
+                "needs",
+                "conditions",
+                "strain",
+                "susceptibility",
+                "fluChecks",
+                "reserve",
+                "sleepDebt",
+                "sleeping",
+            },
         )
 
         def rejected(mutate) -> None:
@@ -645,6 +1457,10 @@ class WorldBodyTests(unittest.TestCase):
         rejected(lambda item: item["bodies"].update({"ghost": copy.deepcopy(item["bodies"]["a"])}))
         rejected(lambda item: item["bodies"]["a"]["needs"].update({"hydration": 101.0}))
         rejected(lambda item: item["bodies"]["a"].pop("strain"))
+        rejected(lambda item: item["bodies"]["a"].update({"extra": 1}))
+        rejected(lambda item: item["bodies"]["a"].update({"reserve": 101.0}))
+        rejected(lambda item: item["bodies"]["a"].update({"sleepDebt": 25.0}))
+        rejected(lambda item: item["bodies"]["a"].update({"sleeping": "yes"}))
         rejected(lambda item: item.update({"format": 7}))
         rejected(lambda item: item.update({"format": 7, "bodies": {}}))
         rejected(lambda item: item["bodies"]["a"].update({"conditions": [{"key": "wound"}]}))

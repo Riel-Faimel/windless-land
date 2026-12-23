@@ -715,7 +715,7 @@ class RemoteWorldTests(unittest.TestCase):
         condition = remote.body.conditions[0]
         self.assertEqual(
             (condition.key, condition.name, condition.phase),
-            ("flu", "感冒", "incubating"),
+            ("flu", "流感", "incubating"),
         )
 
         # Build a campfire through the real command, then rest next to it.

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from adventure.actors import Actor
+from adventure.body import GAME_DAY_SECONDS
 from adventure.errors import SaveError, WorldError
 from adventure.inventory import (
     BACKPACK_SIZE,
@@ -31,6 +32,9 @@ from adventure.world import (
     TWIG_COOLDOWN_SECONDS,
     World,
 )
+
+HOUR = GAME_DAY_SECONDS / 24.0
+
 
 class MutableClock:
     """Deterministic world epoch used by the ecology clock and interact timers."""
@@ -566,6 +570,122 @@ class UseItemTests(SurvivalHandsTestCase):
 
 
 class RestAndBodyIntegrationTests(SurvivalHandsTestCase):
+    def test_sleep_needs_no_campfire_and_is_exclusive_with_rest(self) -> None:
+        world = self._world()
+        self._plain_ground(world)
+        view = world.view_snapshot("a", 5, 5)
+        self.assertFalse(view["sleeping"])
+        self.assertIsNone(view["sleepQuality"])
+
+        # Anywhere: sleeping does not require a campfire.
+        slept = world.apply_command("a", {"action": "sleep", "sleeping": True})
+        self.assertEqual(slept["result"]["sleeping"], True)
+        view = world.view_snapshot("a", 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertGreaterEqual(view["sleepQuality"], 0.0)
+        self.assertLessEqual(view["sleepQuality"], 1.0)
+        self.assertFalse(view["resting"])
+        self.assertTrue(world.observation_snapshot("a", 2)["sleeping"])
+        self.assertEqual(
+            world.observation_snapshot("a", 2)["sleepQuality"], view["sleepQuality"]
+        )
+
+        # ``rest`` wakes first and then runs normally: without a fire it is
+        # denied, but the actor is awake.
+        denied = world.apply_command("a", {"action": "rest", "resting": True})
+        self.assertEqual(
+            denied["result"], {"resting": False, "reason": "campfire_required"}
+        )
+        self.assertFalse(world.view_snapshot("a", 5, 5)["sleeping"])
+        self.assertIsNone(world.view_snapshot("a", 5, 5)["sleepQuality"])
+
+        # With a fire: rest then sleep switches cleanly (mutually exclusive).
+        self._build_campfire(world)
+        rested = world.apply_command("a", {"action": "rest", "resting": True})
+        self.assertTrue(rested["result"]["resting"])
+        self.assertTrue(world.view_snapshot("a", 5, 5)["resting"])
+        self.assertFalse(world.view_snapshot("a", 5, 5)["sleeping"])
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        view = world.view_snapshot("a", 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertFalse(view["resting"])
+        # Waking again does not resume resting.
+        world.apply_command("a", {"action": "sleep", "sleeping": False})
+        view = world.view_snapshot("a", 5, 5)
+        self.assertFalse(view["sleeping"])
+        self.assertFalse(view["resting"])
+        self.assertIsNone(view["sleepQuality"])
+
+        invalid = [
+            {"action": "sleep"},
+            {"action": "sleep", "sleeping": 1},
+            {"action": "sleep", "sleeping": "true"},
+            {"action": "sleep", "sleeping": True, "x": 1},
+        ]
+        for command in invalid:
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                world.apply_command("a", command)
+
+    def test_sleeping_in_cold_without_fire_cools_and_campfire_warmth_holds(self) -> None:
+        world = self._world(
+            actors=[
+                Actor("a", "human", "A", 0, 0, 0),
+                Actor("b", "human", "B", 3, 0, 0),
+            ]
+        )
+        self._plain_ground(world)
+        for dx in (-1, 0, 1):
+            world.set_tile_code(3 + dx, 0, 0)
+        self._build_campfire(world)  # a's fire at (0, -1); b is out of warm range
+        world.set_tile_code(0, 0, terrain_code(world, "snow"))
+        world.set_tile_code(3, 0, terrain_code(world, "snow"))
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        world.apply_command("b", {"action": "sleep", "sleeping": True})
+        world.save()
+        start = self.clock.value
+        world.tick(start)  # anchor
+        world.tick(start + 6.0 * HOUR)  # 360 s = 6 game hours
+
+        view_a = world.view_snapshot("a", 7, 7)
+        view_b = world.view_snapshot("b", 7, 7)
+        self.assertTrue(view_a["sleeping"])
+        self.assertTrue(view_b["sleeping"])
+        self.assertAlmostEqual(
+            view_a["body"]["needs"]["bodyTemperatureC"], 36.5
+        )
+        self.assertLess(view_b["body"]["needs"]["bodyTemperatureC"], 35.0)
+        self.assertAlmostEqual(
+            view_b["body"]["needs"]["bodyTemperatureC"],
+            36.5 - 0.30 * 6.0,
+            places=1,
+        )
+        self.assertGreater(view_a["sleepQuality"], view_b["sleepQuality"])
+        self.assertLess(view_b["sleepQuality"], 0.5)
+        self.assertGreater(view_a["body"]["needs"]["bodyTemperatureC"],
+                           view_b["body"]["needs"]["bodyTemperatureC"])
+
+        # Sleeping under snow without fire keeps cooling and hurts health;
+        # the campfire keeps a warm and healthy.
+        world.tick(start + 7.0 * HOUR)
+        view_a = world.view_snapshot("a", 7, 7)
+        view_b = world.view_snapshot("b", 7, 7)
+        self.assertAlmostEqual(
+            view_a["body"]["needs"]["bodyTemperatureC"], 36.5
+        )
+        self.assertLess(view_b["body"]["needs"]["bodyTemperatureC"], 35.0)
+        self.assertLess(
+            world.body_status("b")["health"], world.body_status("a")["health"]
+        )
+
+        # Campfire expiry clears resting but never sleeping; the sleeper in
+        # snow now has the cold quality as well.
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        outcome = world.tick(start + CAMPFIRE_BURN_SECONDS)
+        self.assertGreaterEqual(outcome["campfiresExpired"], 1)
+        view_a = world.view_snapshot("a", 7, 7)
+        self.assertTrue(view_a["sleeping"])
+        self.assertLess(view_a["sleepQuality"], 1.0)
+
     def test_rest_requires_a_lit_campfire_within_chebyshev_two(self) -> None:
         world = self._world(
             actors=[

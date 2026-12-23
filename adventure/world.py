@@ -44,7 +44,7 @@ from .accounts import (
     AccountStore,
     validate_password,
 )
-from .body import BodyEnvironment, BodyStore
+from .body import BodyEnvironment, BodyStore, sleep_quality
 from . import chat as chat_module
 from .chat import ChatLog, ChatMessage
 from .creatures import Creature
@@ -1929,6 +1929,56 @@ class World:
             "revision": self.revision,
         }
 
+    def _sleep_command(
+        self, actor_id: str, command: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Handle ``{"action": "sleep", "sleeping": true|false}``.
+
+        Anyone not downed may sleep anywhere: no campfire is required.  The
+        sleeping flag lives in the persistent body state.  Starting to sleep
+        clears ``resting`` (the two are mutually exclusive); waking never
+        changes the campfire ``resting`` flag.
+        """
+        allowed = {"action", "sleeping"}
+        unknown = set(command) - allowed
+        if unknown:
+            raise ValueError(
+                f"unknown sleep fields: {', '.join(sorted(unknown))}"
+            )
+        if "sleeping" not in command:
+            raise ValueError("sleep missing fields: sleeping")
+        sleeping = command["sleeping"]
+        if not isinstance(sleeping, bool):
+            raise ValueError("sleep.sleeping must be a boolean")
+        actor = self._actor_manager.require(actor_id)
+        body = self._bodies.require(actor.actor_id)
+        changed = False
+        if sleeping:
+            if actor.actor_id in self._resting:
+                self._resting.discard(actor.actor_id)
+                changed = True
+            if not body.sleeping:
+                body.sleeping = True
+                changed = True
+        elif body.sleeping:
+            body.sleeping = False
+            changed = True
+        if changed:
+            self._bump_revision(1)
+            self._dirty = True
+            self.save()
+        result: dict[str, Any] = {"sleeping": body.sleeping}
+        if body.sleeping:
+            result["sleepQuality"] = round(
+                self._sleep_quality_for(actor), 3
+            )
+        return {
+            "actorId": actor.actor_id,
+            "action": "sleep",
+            "result": result,
+            "revision": self.revision,
+        }
+
     # -------------------------------------------------------------- entities / creatures
 
     def entities_at(self, x: int, y: int) -> tuple[Entity, ...]:
@@ -2098,6 +2148,23 @@ class World:
             )
         )
 
+    def _sleep_quality_for(self, actor: Actor) -> float:
+        """Current environmental sleep quality for *actor* (lock held)."""
+        environment = self._body_environment(actor)
+        if self._campfire_near(actor.x, actor.y, CAMPFIRE_RADIUS) is not None:
+            environment = replace(environment, warm=True)
+        return sleep_quality(environment)
+
+    def _wake_actor(self, actor_id: str) -> bool:
+        """Clear a sleeping body (lock held); bump revision when it changed."""
+        body = self._bodies.get(actor_id)
+        if body is None or not body.sleeping:
+            return False
+        body.sleeping = False
+        self._bump_revision(1)
+        self._dirty = True
+        return True
+
     def body_snapshot(self, actor_id: str) -> dict[str, Any]:
         """Player-safe body payload for one actor (no hidden ``health``)."""
         with self._lock:
@@ -2156,8 +2223,13 @@ class World:
         incubation_seconds: float | None = None,
         symptomatic_seconds: float | None = None,
         recovering_seconds: float | None = None,
+        febrile: bool | None = None,
     ) -> bool:
-        """Start the flu condition deterministically (server/testing helper)."""
+        """Start the flu condition deterministically (server/testing helper).
+
+        *febrile* defaults to the typical-fever path (what old saves imply);
+        pass False to force the mild / non-febrile path.
+        """
         with self._lock:
             actor = self._actor_manager.require(actor_id)
             changed = self._bodies.force_flu(
@@ -2165,6 +2237,7 @@ class World:
                 incubation_seconds=incubation_seconds,
                 symptomatic_seconds=symptomatic_seconds,
                 recovering_seconds=recovering_seconds,
+                febrile=febrile,
             )
             if changed:
                 self._bump_revision(1)
@@ -2259,6 +2332,17 @@ class World:
             )
             if body_changes:
                 self._bump_revision(body_changes)
+            # A downed (terminal) actor cannot keep sleeping: the next tick
+            # clears the persistent flag.  Sleeping itself never pauses the
+            # body tick above.
+            sleeping_cleared = 0
+            for actor in visible_actors:
+                body = self._bodies.get(actor.actor_id)
+                if body is not None and body.sleeping and body.downed:
+                    body.sleeping = False
+                    sleeping_cleared += 1
+            if sleeping_cleared:
+                self._bump_revision(sleeping_cleared)
             if (
                 regrown
                 or outcome.creatures_changed
@@ -2268,6 +2352,7 @@ class World:
                 or body_changes
                 or expired_campfires
                 or cleared_resting
+                or sleeping_cleared
             ):
                 self._dirty = True
             listener_changes = 0
@@ -2290,6 +2375,7 @@ class World:
                 "bodyChanges": body_changes,
                 "campfiresExpired": len(expired_campfires),
                 "restingCleared": cleared_resting,
+                "sleepingCleared": sleeping_cleared,
                 "activeRegions": outcome.active_regions,
                 "ecologyRegionsAdvanced": outcome.regions_advanced,
                 "forageChanged": outcome.forage_changed,
@@ -2340,10 +2426,17 @@ class World:
 
         Supported commands are ``move`` (dx/dy, optional steps), ``say``
         (text, optional duration), ``interact`` (harvest/drink one nearby
-        target), ``use_item`` (hand/slot), ``rest`` (resting), ``inventory``
+        target), ``use_item`` (hand/slot), ``rest`` (resting at a campfire),
+        ``sleep`` (sleeping=true|false, anywhere), ``inventory``
         (read the actor's inventory) and ``inventory_move``
         (from/fromIndex/to/toIndex). The command envelope is the same for every
         actor kind and every controller.
+
+        Sleeping never blocks an ordinary action: ``move``, ``interact``,
+        ``use_item`` and ``rest`` first wake the actor (clearing the persistent
+        sleeping flag) and then execute normally.  ``say``, ``inventory`` and
+        ``inventory_move`` leave the sleeping flag untouched.  A downed actor
+        may not act at all (the usual downed guard below).
         """
         if not isinstance(command, Mapping):
             raise ValueError("command must be an object")
@@ -2358,6 +2451,10 @@ class World:
                 raise WorldError(
                     f"Actor {actor_id!r} is downed and cannot act."
                 )
+            # Ordinary physical actions wake a sleeping actor before they run.
+            if action in ("move", "interact", "use_item", "rest"):
+                if self._wake_actor(actor_id):
+                    self.save()
             if action == "move":
                 allowed = {"action", "dx", "dy", "steps"}
                 unknown = set(command) - allowed
@@ -2443,6 +2540,8 @@ class World:
                 return self._use_item_command(actor_id, command)
             if action == "rest":
                 return self._rest_command(actor_id, command)
+            if action == "sleep":
+                return self._sleep_command(actor_id, command)
             if action == "inventory":
                 unknown = set(command) - {"action"}
                 if unknown:
@@ -2583,6 +2682,11 @@ class World:
                 self._dirty = True
                 self.save()
             tiles, walkable = self._rect_tiles(x0, y0, view_width, view_height)
+            center_body = self._bodies.require(center.actor_id)
+            sleeping = bool(center_body.sleeping)
+            sleep_quality_value = (
+                round(self._sleep_quality_for(center), 3) if sleeping else None
+            )
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -2601,6 +2705,8 @@ class World:
                 "inventory": self._inventories.snapshot(center.actor_id),
                 "body": self._bodies.public_snapshot(center.actor_id),
                 "resting": center.actor_id in self._resting,
+                "sleeping": sleeping,
+                "sleepQuality": sleep_quality_value,
                 "campfires": self._campfires_payload(x0, y0, x1, y1),
                 "entities": [
                     entity.to_dict()
@@ -2656,6 +2762,8 @@ class World:
             creatures_payload: list[dict[str, Any]] = []
             campfires_payload: list[dict[str, Any]] = []
             resting = False
+            sleeping = False
+            sleep_quality_value: float | None = None
             if center is not None:
                 width = radius * 2 + 1
                 x0 = center.x - radius
@@ -2691,6 +2799,12 @@ class World:
                 ]
                 campfires_payload = self._campfires_payload(x0, y0, x1, y1)
                 resting = center.actor_id in self._resting
+                center_body = self._bodies.get(center.actor_id)
+                sleeping = bool(center_body is not None and center_body.sleeping)
+                if sleeping:
+                    sleep_quality_value = round(
+                        self._sleep_quality_for(center), 3
+                    )
             return {
                 "worldId": self.world_id,
                 "worldName": self.name,
@@ -2724,6 +2838,8 @@ class World:
                 "resting": (
                     resting if center is not None else None
                 ),
+                "sleeping": sleeping,
+                "sleepQuality": sleep_quality_value,
                 "campfires": campfires_payload,
                 "entities": entities_payload,
                 "structures": structures_payload,
