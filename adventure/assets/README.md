@@ -13,7 +13,10 @@ Windless Land's darker moss/teal, muted tundra and cool blue-grey snow palette,
 and composited with a few matching hand-drawn pixel details (ripples, pebbles,
 tufts, drifts, cracks, moss). Kenney's rounded shapes, shadows and tiny
 highlights are kept; the sprites are not raw pack tiles. The full Kenney sheet
-and all unrelated pack assets are **not** shipped in this repository.
+and all unrelated pack assets are **not** shipped in this repository. The
+16×16 authoring art is then supersampled and softened into rounded,
+anti-aliased 60×60 sprites (see *Softening pass* below); this revision keeps
+the same motifs, palettes, daylight brightness and gameplay semantics.
 
 ## Inventory
 
@@ -43,21 +46,42 @@ Gameplay semantics are unchanged:
 
 ## Image rules and sampling
 
-- Every file is a 60×60 RGBA PNG. Sprites were authored on a 16×16 pixel grid
-  and scaled with nearest-neighbour only (16 → 30 → 60 px), so the game's
-  display sizes are exact: 30 px at DPR 1 (60 → 30 is an exact nearest
-  downscale) and 60 px at DPR 2.
+- Every file is a 60×60 RGBA PNG rendered from a 16×16 authoring grid by the
+  softening pass below (not hard nearest-neighbour pixels).
 - The loader pre-scales each source image **once** to
   `30 px × ceil(devicePixelRatio)` (30 px at DPR 1, 60 px at DPR 2) and caches
   the scaled pixmaps; paint events never read files. `sprites.DEFAULT_SAMPLING`
-  is `"nearest"` (`Qt.TransformationMode.FastTransformation`) for this pixel
-  art. `"smooth"` remains available only as an explicit opt-in for tests or
-  other art.
+  is `"smooth"` (`Qt.TransformationMode.SmoothTransformation`), which keeps the
+  anti-aliased edges clean at both target sizes. `"nearest"` remains available
+  only as an explicit opt-in for tests or other art.
 - Terrain tiles are fully opaque so the grid has no gaps. Structure blocks keep
-  transparent corners/edges and are drawn over the terrain cell.
+  transparent corners/edges (with anti-aliased partial alpha) and are drawn
+  over the terrain cell.
 - Every required file is validated when the canvas loads. A missing,
   unreadable, non-PNG, non-square, undersized or alpha-less image raises
   `SpriteAssetError`; there is no procedural fallback.
+
+## Softening pass
+
+The first C1 cut nearest-scaled the 16×16 grid and read as blocky pixel art, so
+the shipped pass keeps every tile, ramp and motif but renders it rounder:
+
+1. The 16×16 authoring tile is nearest-upscaled 30× to 480×480 (`SUPERSAMPLE`).
+2. Terrain is filtered over a wrapped 3×3 tiling so the 16 px border stays
+   seamlessly tileable; structures are filtered premultiplied (`RGBa`) with no
+   wrap so transparent corners and edges stay clean.
+3. Gaussian blur rounds the hard corners (terrain radius 0.40 source px,
+   structures 0.30), then a light UnsharpMask restores local contrast
+   (terrain 70%, structures 100%, radius 1.5× the blur radius).
+4. Lanczos downsamples the result to the shipped 60×60 RGBA PNG. Terrain alpha
+   stays fully opaque; structure edges gain partial alpha.
+5. `sprites.DEFAULT_SAMPLING = "smooth"` is used by the loader, so the 60→30
+   (DPR 1) and 60→60 (DPR 2) draws stay clean. Tunables are
+   `SUPERSAMPLE`, `TERRAIN_SOFTEN` and `STRUCTURE_SOFTEN` in the generator.
+
+Softening does not change the calibrated mean colours: for all nine terrain
+styles the mean daylight luminance before and after the pass differs by less
+than 0.6 (see *Daylight calibration*).
 
 ## Source tile map (Kenney sheet `col,row`)
 
@@ -105,6 +129,7 @@ wetland ≈ 90, grass ≈ 84, great_river ≈ 78, ocean ≈ 64, tundra ≈ 114,
 riverbank ≈ 125. The dark night look is produced only by the existing solar
 tint layer over these base tiles; do not regrade the sprites from a night
 screenshot. The four variants are also bumped +2 RGB per index (as before).
+After the softening pass these means are unchanged to within 0.6 luminance.
 
 ## Rebuilding the art
 
@@ -119,9 +144,10 @@ python scripts/build-kenney-art.py --sheet path\to\extracted\Spritesheet\rogueli
 
 The script checks for the 968×526 RGBA sheet, crops only the tiles/motifs in
 the table above, applies the fixed palettes, writes `terrain/` and
-`structures/`, and self-checks size, alpha and variant uniqueness. Without the
-external sheet it stops with the download URL; no original sheet is committed.
-Changing the palette ramps in the script regenerates the same 49 clean names.
+`structures/`, and self-checks size, opaque terrain, anti-aliased structure
+alpha and variant uniqueness. Without the external sheet it stops with the
+download URL; no original sheet is committed. Changing the palette ramps or
+soften settings in the script regenerates the same 49 clean names.
 
 ## Packaging
 

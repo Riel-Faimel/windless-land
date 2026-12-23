@@ -8,10 +8,11 @@ and loads and scales each image once to the requested cell pixel size.  The Qt
 widgets keep the resulting pixmaps in memory; paint events never touch disk.
 
 The checked-in 60x60 PNGs are the final static art: Kenney CC0 Roguelike/RPG
-pack tiles and motifs regraded into Windless Land's muted palette.  They are
-authored on a 16x16 pixel grid and upscaled with nearest-neighbour only;
-``DEFAULT_SAMPLING`` is therefore ``"nearest"``.  Source tiles, palettes and
-the rebuild script are documented in ``adventure/assets/README.md``.
+pack tiles and motifs regraded into Windless Land's muted palette, then
+supersampled and softened into rounded, anti-aliased shapes.  They are shipped
+as 60x60 sprites and drawn with ``DEFAULT_SAMPLING = "smooth"``.  Source tiles,
+palettes and the rebuild script are documented in
+``adventure/assets/README.md``.
 """
 
 from __future__ import annotations
@@ -43,12 +44,12 @@ from .terrain import (
     get_generator_appearance,
 )
 
-#: The shipped sprites are pixel art, so ``"nearest"`` (Qt FastTransformation)
-#: keeps their hard edges.  ``"smooth"`` remains available as an explicit
-#: opt-in for tests or any future non-pixel art.
+#: The shipped sprites are rounded, anti-aliased 60x60 art, so ``"smooth"``
+#: (Qt SmoothTransformation) keeps edges clean at both 30px (DPR 1) and 60px
+#: (DPR 2).  ``"nearest"`` remains available as an explicit opt-in.
 SamplingMode = Literal["smooth", "nearest"]
 SAMPLING_MODES: tuple[SamplingMode, ...] = ("smooth", "nearest")
-DEFAULT_SAMPLING: SamplingMode = "nearest"
+DEFAULT_SAMPLING: SamplingMode = "smooth"
 
 #: Smallest accepted source edge; the shipped art is 60x60.
 MIN_SOURCE_PIXELS = 16

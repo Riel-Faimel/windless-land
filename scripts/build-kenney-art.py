@@ -7,9 +7,12 @@ Download page: https://kenney.nl/assets/roguelike-rpg-pack
 The original sheet is *not* shipped.  This generator reads the fetched sheet,
 crops individual tiles / motifs, regrades them into Windless Land's muted
 palette, adds small matching pixel details (ripples, pebbles, cracks, moss) and
-writes 60x60 RGBA PNGs.  Every sprite is authored on a 16x16 pixel grid and
-scaled with nearest-neighbour (16 -> 30 -> 60) so DPR 1 (30px) and DPR 2 (60px)
-display exact pixels.
+writes 60x60 RGBA PNGs.  Every sprite is authored on a 16x16 source grid, then
+supersampled 30x (to 480px), gently blurred + unsharp-masked to round corners
+and keep contrast, and downsampled with Lanczos to a smooth 60x60 sprite.
+Terrain is filtered on a wrapped 3x3 tiling so edges stay seamless; structures
+are filtered premultiplied so transparent edges stay clean.  The game loads
+these softened sprites with smooth sampling.
 
 Run from the repository root:
 
@@ -24,7 +27,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SHEET = (
@@ -39,8 +42,15 @@ DEFAULT_OUT = ROOT / "adventure" / "assets"
 
 TILE = 16
 PITCH = 17
-DPR1_SIZE = 30
 FINAL_SIZE = 60
+#: 16 px authoring grid -> 480 px working canvas before filtering/downsampling.
+SUPERSAMPLE = 30
+
+#: Rounded-soften settings.  ``radius`` is a Gaussian radius in source pixels
+#: (applied at 480 px), ``unsharp`` is Pillow's UnsharpMask percent used to
+#: restore local contrast before the Lanczos downsample to 60 px.
+TERRAIN_SOFTEN = {"radius": 0.40, "unsharp": 70, "unsharp_factor": 1.5}
+STRUCTURE_SOFTEN = {"radius": 0.30, "unsharp": 100, "unsharp_factor": 1.5}
 
 Colour = tuple[int, int, int]
 RGBA = tuple[int, int, int, int]
@@ -1099,19 +1109,56 @@ def build_structure(sheet: Sheet, kind: str, variant: int) -> np.ndarray:
 # --------------------------------------------------------------------------- output
 
 
-def upscale(tile: np.ndarray) -> Image.Image:
-    """16 -> 30 -> 60 with nearest neighbour (exact for DPR 1 and DPR 2)."""
-    image = Image.fromarray(tile, "RGBA")
-    if image.size != (TILE, TILE):
-        raise ValueError(f"expected 16x16 art, got {image.size}")
-    dpr1 = image.resize((DPR1_SIZE, DPR1_SIZE), Image.NEAREST)
-    final = dpr1.resize((FINAL_SIZE, FINAL_SIZE), Image.NEAREST)
-    return final
+def _wrap_3x3(image: Image.Image) -> Image.Image:
+    pixels = np.asarray(image.convert("RGBA"))
+    return Image.fromarray(np.tile(pixels, (3, 3, 1)), "RGBA")
 
 
-def save_art(tile: np.ndarray, path: Path) -> None:
+def _crop_center(image: Image.Image, size: int) -> Image.Image:
+    left = (image.width - size) // 2
+    top = (image.height - size) // 2
+    return image.crop((left, top, left + size, top + size))
+
+
+def soften(tile: np.ndarray, *, terrain: bool, size: int = FINAL_SIZE) -> Image.Image:
+    """Return the rounded, anti-aliased version of one 16x16 authoring tile.
+
+    The tile is nearest-upscaled 30x to 480 px, blurred by a fraction of a
+    source pixel to round hard pixel corners, lightly unsharp-masked to keep
+    local contrast, then downsampled with Lanczos to the shipped size.
+    Terrain is filtered over a wrapped 3x3 tiling so the tile border stays
+    seamless.  Structures are filtered premultiplied (``RGBa``) so transparent
+    corners never pick up dark halos.
+    """
+    source = Image.fromarray(tile, "RGBA")
+    if source.size != (TILE, TILE):
+        raise ValueError(f"expected 16x16 art, got {source.size}")
+    settings = TERRAIN_SOFTEN if terrain else STRUCTURE_SOFTEN
+    radius = float(settings["radius"])
+    work = source if terrain else source.convert("RGBa")
+    if terrain:
+        work = _wrap_3x3(work)
+    work = work.resize(
+        (work.width * SUPERSAMPLE, work.height * SUPERSAMPLE),
+        Image.Resampling.NEAREST,
+    )
+    work = work.filter(ImageFilter.GaussianBlur(radius * SUPERSAMPLE))
+    work = work.filter(
+        ImageFilter.UnsharpMask(
+            radius=radius * SUPERSAMPLE * float(settings["unsharp_factor"]),
+            percent=int(settings["unsharp"]),
+            threshold=0,
+        )
+    )
+    if terrain:
+        work = _crop_center(work, TILE * SUPERSAMPLE)
+    final = work.resize((size, size), Image.Resampling.LANCZOS)
+    return final.convert("RGBA")
+
+
+def save_art(tile: np.ndarray, path: Path, *, terrain: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    upscale(tile).save(path, "PNG")
+    soften(tile, terrain=terrain).save(path, "PNG")
 
 
 STYLES = ("grass", "river", "wetland", "stream", "great_river", "ocean", "tundra", "snow", "riverbank")
@@ -1151,6 +1198,10 @@ def self_check(out: Path) -> None:
             assert (data[..., 3] == 255).all(), f"{relative} has transparent terrain pixels"
         else:
             assert data[0, 0, 3] < 255, f"{relative} has an opaque corner"
+            alpha = data[..., 3]
+            assert ((alpha > 0) & (alpha < 255)).any(), (
+                f"{relative} has hard binary edges instead of anti-aliased ones"
+            )
     # Every terrain variant must be visually distinct from its siblings.
     for style in STYLES:
         seen = {
@@ -1175,13 +1226,18 @@ def main() -> int:
     out = args.out_dir
     for style in STYLES:
         for variant in range(4):
-            save_art(terrain_art(sheet, style, variant), out / "terrain" / f"{style}_{variant}.png")
+            save_art(
+                terrain_art(sheet, style, variant),
+                out / "terrain" / f"{style}_{variant}.png",
+                terrain=True,
+            )
     if not args.only_terrain:
         for kind, count in STRUCTURE_KINDS:
             for variant in range(count):
                 save_art(
                     build_structure(sheet, kind, variant),
                     out / "structures" / f"{kind}_{variant}.png",
+                    terrain=False,
                 )
         self_check(out)
     print(f"wrote 49 sprites to {out}")
