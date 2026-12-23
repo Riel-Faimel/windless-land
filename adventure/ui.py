@@ -63,6 +63,7 @@ from .inventory import (
     item_name,
     normalize_inventory,
 )
+from .solar import SolarSnapshot
 from .terrain import CHUNK_SIZE, VARIANTS_PER_TERRAIN, get_generator_appearance
 
 if TYPE_CHECKING:
@@ -94,6 +95,106 @@ CHUNK_LINE_COLOR = QColor(170, 220, 190, 55)
 CHUNK_LABEL_BACKGROUND = QColor(7, 14, 10, 190)
 CHUNK_LABEL_BORDER = QColor(170, 220, 190, 55)
 CHUNK_LABEL_TEXT = QColor(188, 220, 198, 230)
+
+#: Cold blue-grey night tint (a harsh, dusty wasteland night) drawn per column.
+SOLAR_NIGHT_TINT_RGB = (14, 22, 40)
+#: Peak night alpha; low enough to keep sprites, name tags and bubbles readable.
+SOLAR_NIGHT_TINT_MAX_ALPHA = 128
+#: Number of stops in each horizontal night-tint gradient.
+SOLAR_TINT_STOPS = 28
+#: Dedicated wall-clock refresh so solar UI updates without revision changes.
+SOLAR_REFRESH_MS = 500
+SOLAR_PERIOD_LABELS = {"day": "昼", "twilight": "暮", "night": "夜"}
+
+
+def solar_tint_alpha(daylight: float) -> int:
+    """Map smooth daylight in [0, 1] to night tint alpha (0 at full day)."""
+    try:
+        value = float(daylight)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(value):
+        return 0
+    value = max(0.0, min(1.0, value))
+    return int(round(SOLAR_NIGHT_TINT_MAX_ALPHA * (1.0 - value)))
+
+
+def solar_tint_stops(
+    snapshot: SolarSnapshot | None,
+    left_x: float,
+    right_x: float,
+    *,
+    stops: int = SOLAR_TINT_STOPS,
+) -> list[tuple[float, int]]:
+    """Return (gradient position, alpha) pairs across visible world columns.
+
+    Each stop resamples the same snapshot epoch at its own world x, so the
+    gradient is a per-column local solar evaluation, not a global day flag.
+    """
+    if not isinstance(snapshot, SolarSnapshot):
+        return []
+    count = max(2, int(stops))
+    span = float(right_x) - float(left_x)
+    result: list[tuple[float, int]] = []
+    for index in range(count):
+        position = index / (count - 1)
+        sample = snapshot.sample_at(float(left_x) + span * position)
+        result.append((position, solar_tint_alpha(sample.daylight)))
+    return result
+
+
+def solar_tint_gradient(
+    snapshot: SolarSnapshot | None,
+    left_x: float,
+    right_x: float,
+    left_pixel: float,
+    right_pixel: float,
+    *,
+    stops: int = SOLAR_TINT_STOPS,
+) -> QLinearGradient | None:
+    """Build a horizontal night-tint gradient, or None when fully daylight."""
+    pairs = solar_tint_stops(snapshot, left_x, right_x, stops=stops)
+    if not pairs or all(alpha == 0 for _, alpha in pairs):
+        return None
+    gradient = QLinearGradient(
+        QPointF(left_pixel, 0.0), QPointF(right_pixel, 0.0)
+    )
+    for position, alpha in pairs:
+        gradient.setColorAt(position, QColor(*SOLAR_NIGHT_TINT_RGB, alpha))
+    return gradient
+
+
+class _SolarUiClock:
+    """Advance a server SolarSnapshot with elapsed local monotonic time.
+
+    The server snapshot's epoch is the authoritative base. Between view
+    responses the UI keeps local clocks and daylight moving by anchoring the
+    first observation of a snapshot object to the monotonic clock and
+    resuming from that epoch afterwards, without waiting for a network update.
+    """
+
+    __slots__ = ("_source", "_started_at")
+
+    def __init__(self) -> None:
+        self._source: SolarSnapshot | None = None
+        self._started_at = 0.0
+
+    def now(
+        self,
+        source: SolarSnapshot | None,
+        *,
+        monotonic: float | None = None,
+    ) -> SolarSnapshot | None:
+        if not isinstance(source, SolarSnapshot):
+            self._source = None
+            return None
+        current = time.monotonic() if monotonic is None else float(monotonic)
+        if source is not self._source:
+            self._source = source
+            self._started_at = current
+        elapsed = max(0.0, current - self._started_at)
+        return self._source.advance(elapsed)
+
 
 DIRECTIONS = {
     Qt.Key.Key_Left: (-1, 0),
@@ -766,6 +867,8 @@ class MapCanvas(QWidget):
         self._message = "正在获取地图…"
         self._cache_image: QImage | None = None
         self._cache_key: tuple | None = None
+        self._solar_clock = _SolarUiClock()
+        self._solar_source: SolarSnapshot | None = None
         self.setMinimumSize(640, 380)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
@@ -774,6 +877,11 @@ class MapCanvas(QWidget):
         self._message = ""
         self._cache_image = None
         self._cache_key = None
+        self._solar_source = (
+            SolarSnapshot.from_payload(state.get("solar"))
+            if isinstance(state, dict)
+            else None
+        )
         self.update()
 
     def set_message(self, message: str) -> None:
@@ -879,6 +987,20 @@ class MapCanvas(QWidget):
             self._cache_key = cache_key
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.drawImage(map_rect, self._cache_image)
+        # Per-column night tint over the terrain, below markers and labels.
+        solar = self._solar_clock.now(self._solar_source)
+        gradient = solar_tint_gradient(
+            solar,
+            origin_x,
+            origin_x + width,
+            map_rect.left(),
+            map_rect.right(),
+        )
+        if gradient is not None:
+            painter.save()
+            painter.setClipRect(map_rect)
+            painter.fillRect(map_rect, QBrush(gradient))
+            painter.restore()
         painter.setPen(QPen(QColor(170, 220, 190, 90), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(map_rect)
@@ -1140,6 +1262,8 @@ class MapWindow(QDialog):
         self._fetch = fetch if fetch is not None else world.fetch_map
         self._refresh_interval_ms = max(50, int(refresh_interval_ms))
         self._state: dict | None = None
+        self._solar_source: SolarSnapshot | None = None
+        self._solar_clock = _SolarUiClock()
         self._closed = False
         self._generation = 0
         self._fetch_in_flight = False
@@ -1205,6 +1329,9 @@ class MapWindow(QDialog):
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(self._refresh_interval_ms)
         self._refresh_timer.timeout.connect(self._request_refresh)
+        self._solar_timer = QTimer(self)
+        self._solar_timer.setInterval(SOLAR_REFRESH_MS)
+        self._solar_timer.timeout.connect(self._refresh_solar)
         self._update_info()
 
     @staticmethod
@@ -1225,6 +1352,7 @@ class MapWindow(QDialog):
         self._closed = False
         self._result_timer.start()
         self._refresh_timer.start()
+        self._solar_timer.start()
         self._request_refresh()
         self.setFocus()
 
@@ -1301,6 +1429,7 @@ class MapWindow(QDialog):
         if not isinstance(self_actor, dict):
             raise ValueError("地图数据缺少玩家位置")
         self._state = state
+        self._solar_source = SolarSnapshot.from_payload(state.get("solar"))
         self.map_canvas.set_state(state)
         self._update_info()
         self.status_label.setStyleSheet("color: #a9e6bf;")
@@ -1340,13 +1469,24 @@ class MapWindow(QDialog):
         name = str(self_actor.get("name") or self_actor.get("actorId") or "玩家")
         kind = str(self_actor.get("kind") or "")
         kind_text = {"human": "人类", "ai": "AI"}.get(kind, kind or "未知")
+        solar = self._solar_clock.now(self._solar_source)
+        solar_text = ""
+        if solar is not None:
+            period_text = SOLAR_PERIOD_LABELS.get(solar.period, solar.period)
+            solar_text = f"   ·   太阳时 {solar.local_clock} · {period_text}"
         self.info_label.setText(
             f"世界：{state.get('worldName') or world_name}   ·   玩家：{name}（{kind_text}）({x}, {y})   ·   "
             f"范围：{width}×{height} 格   ·   x {x0}…{x0 + width - 1}   ·   y {y0}…{y0 + height - 1}   ·   "
             f"角色 {len(state.get('actors') or ())} / 实体 {len(state.get('entities') or ())}"
             f" / 生物 {len(state.get('creatures') or ())}   ·   版本 {state.get('revision', '?')}"
+            f"{solar_text}"
         )
         self.setWindowTitle(f"本地地图 · {state.get('worldName') or world_name}")
+
+    def _refresh_solar(self) -> None:
+        """Advance the map's solar clock, label and tint without a network call."""
+        self._update_info()
+        self.map_canvas.update()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if event.key() in (Qt.Key.Key_M, Qt.Key.Key_Escape):
@@ -1362,6 +1502,7 @@ class MapWindow(QDialog):
         self._generation += 1
         self._refresh_timer.stop()
         self._result_timer.stop()
+        self._solar_timer.stop()
         self.closed.emit()
 
     def reject(self) -> None:
@@ -1545,6 +1686,7 @@ class GameCanvas(QWidget):
         self._ambient_timer = QTimer(self)
         self._ambient_timer.setInterval(AMBIENT_ANIM_FRAME_MS)
         self._ambient_timer.timeout.connect(self._on_ambient_tick)
+        self._solar_clock = _SolarUiClock()
         self._reset_motions()
 
     def sizeHint(self) -> QSize:
@@ -3843,6 +3985,22 @@ class GameCanvas(QWidget):
         self._draw_birds(
             painter, now, camera_x, camera_y, offset_x, offset_y, cols, rows
         )
+        # Local solar night tint goes over terrain/scenery/actors/labels. The
+        # gradient resamples the view's epoch at every visible world column,
+        # so east and west can sit at different local phases.
+        solar = self._solar_clock.now(getattr(self.world, "solar", None))
+        gradient = solar_tint_gradient(
+            solar,
+            camera_x,
+            camera_x + cols,
+            offset_x,
+            offset_x + cols * CELL_SIZE,
+        )
+        if gradient is not None:
+            painter.save()
+            painter.setClipRect(grid_rect)
+            painter.fillRect(grid_rect, QBrush(gradient))
+            painter.restore()
         painter.end()
 
 
@@ -4057,6 +4215,7 @@ class MainWindow(QMainWindow):
         self._quit_action: QAction | None = None
         self._help_action: QAction | None = None
         self._known_revision = world.revision
+        self._solar_clock = _SolarUiClock()
         self._speech_signature_value = self._speech_signature()
         self._inventory_source: tuple[str, int] | None = None
         self.selected_hotbar_index = 0
@@ -4111,6 +4270,12 @@ class MainWindow(QMainWindow):
         self._poll_timer: QTimer | None = None
         self._session_pump_timer: QTimer | None = None
         self._session_view_timer: QTimer | None = None
+        # Solar UI advances on its own clock; it never waits for a revision
+        # change or a network response just to move the sun.
+        self._solar_timer = QTimer(self)
+        self._solar_timer.setInterval(SOLAR_REFRESH_MS)
+        self._solar_timer.timeout.connect(self._refresh_solar)
+        self._solar_timer.start()
         if session is None:
             self._poll_timer = QTimer(self)
             self._poll_timer.setInterval(120)
@@ -4302,8 +4467,8 @@ class MainWindow(QMainWindow):
         topbar.setFrameShape(QFrame.Shape.NoFrame)
         topbar.setFixedHeight(64)
         layout = QHBoxLayout(topbar)
-        layout.setContentsMargins(16, 8, 16, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(5)
 
         layout.addWidget(LogoWidget(topbar))
         brand = QVBoxLayout()
@@ -4316,7 +4481,6 @@ class MainWindow(QMainWindow):
         brand.addWidget(self.brand_label)
         brand.addWidget(subtitle)
         layout.addLayout(brand)
-        layout.addSpacing(8)
 
         self.seed_label = QLabel("", topbar)
         self.seed_label.setObjectName("chip")
@@ -4330,6 +4494,17 @@ class MainWindow(QMainWindow):
         self.stats_label.setAccessibleName("位置、区块与已生成数量")
         layout.addWidget(self.stats_label)
         layout.addStretch(1)
+
+        self.solar_label = QLabel("", topbar)
+        self.solar_label.setObjectName("chip")
+        self.solar_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.solar_label.setAccessibleName("本地太阳时")
+        self.solar_label.setToolTip(
+            "本地太阳时：由经度与世界时刻推算；每个宏观区域列（1024 格）= 15° 经度 = 1 太阳时，"
+            "24 个这样的列绕行一周；一昼夜为 24 分钟。不同经度的本地时间自然不同。"
+        )
+        self.solar_label.setVisible(False)
+        layout.addWidget(self.solar_label)
 
         self.map_button = QPushButton("地图 M", topbar)
         self.map_button.setObjectName("button")
@@ -5001,6 +5176,25 @@ class MainWindow(QMainWindow):
         self._known_revision = world.revision
         self._refresh_inventory_views()
         self._refresh_chat()
+        self._refresh_solar()
+
+    def _refresh_solar(self) -> None:
+        """Refresh the top-bar local solar chip and canvas tint from its clock."""
+        solar = self._solar_clock.now(getattr(self.world, "solar", None))
+        had_solar = not self.solar_label.isHidden()
+        if solar is None:
+            if had_solar:
+                self.solar_label.setText("")
+                self.solar_label.setVisible(False)
+                self.canvas.update()
+            return
+        period_text = SOLAR_PERIOD_LABELS.get(solar.period, solar.period)
+        self.solar_label.setText(f"太阳时 {solar.local_clock} · {period_text}")
+        self.solar_label.setAccessibleName(
+            f"本地太阳时 {solar.local_clock}，{period_text}"
+        )
+        self.solar_label.setVisible(True)
+        self.canvas.update()
 
     def _poll_world(self) -> None:
         try:
@@ -5221,6 +5415,7 @@ class MainWindow(QMainWindow):
             self._poll_timer,
             self._session_pump_timer,
             self._session_view_timer,
+            self._solar_timer,
         ):
             if timer is not None:
                 timer.stop()

@@ -4,6 +4,10 @@
 shared concerns (locking, revision accounting, persistence and snapshots) while
 leaving chunk ownership and actor behavior to the managers themselves. Actors
 are addressed by stable IDs; there is no special human or AI code path.
+
+View/observation snapshots include a derived, non-persisted ``solar`` object for
+the center actor's column (see :mod:`adventure.solar`); there is no global
+day/night state and nothing about local solar time is written to the save.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ from .inventory import (
     InventoryStore,
 )
 from .seeds import normalize_seed, random_seed
+from .solar import SolarSnapshot
 from .terrain import (
     CHUNK_SIZE,
     DEFAULT_GENERATOR_ID,
@@ -1707,6 +1712,9 @@ class World:
                 "generatedChunks": self._chunk_manager.count,
                 "lastViewGenerated": generated,
                 "selfActorId": center.actor_id,
+                "solar": SolarSnapshot.sample(
+                    registration_now, center.x
+                ).to_payload(),
                 "self": self._actor_payload(center),
                 "actors": self._actors_payload(),
                 "chat": self._chat_payload(center.actor_id),
@@ -1801,6 +1809,13 @@ class World:
                 "revision": self.revision,
                 "generatedChunks": self._chunk_manager.count,
                 "selfActorId": center.actor_id if center is not None else None,
+                "solar": (
+                    SolarSnapshot.sample(
+                        registration_now, center.x
+                    ).to_payload()
+                    if center is not None
+                    else None
+                ),
                 "self": self._actor_payload(center) if center is not None else None,
                 "actors": self._actors_payload(),
                 "chat": self._chat_payload(

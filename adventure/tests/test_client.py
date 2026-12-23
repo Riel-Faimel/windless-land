@@ -26,6 +26,7 @@ from adventure.client import (
     run_account_client,
 )
 from adventure.processes import GameSessionError, LocalGameSession
+from adventure.solar import CELLS_PER_SOLAR_HOUR, SolarSnapshot
 from adventure.tests._wire_http import write_session_file
 from adventure.wire import WIRE_CONTENT_TYPE, pack_wire, unpack_wire
 from adventure.world import World
@@ -590,6 +591,77 @@ class RemoteWorldTests(unittest.TestCase):
         self.assertEqual(next(a for a in remote.actors if a.actor_id == self.ai.actor_id).x, 2)
         self.assertEqual(remote.speech_for(self.ai.actor_id), "更新了。")
         self.assertGreater(remote.revision, 0)
+
+    def test_view_solar_is_parsed_and_resamples_for_other_columns(self) -> None:
+        remote = RemoteWorld(self.session_file)
+        remote.join_as_human()
+        remote.refresh_view(21, 11)
+        solar = remote.solar
+        self.assertIsInstance(solar, SolarSnapshot)
+        assert solar is not None
+        self.assertEqual(solar.x, remote.x)
+        self.assertIn(solar.period, {"night", "twilight", "day"})
+        self.assertRegex(solar.local_clock, r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+        self.assertEqual(remote.daylight_at(remote.x), solar.daylight)
+        east = remote.solar_at(remote.x + CELLS_PER_SOLAR_HOUR)
+        self.assertIsNotNone(east)
+        assert east is not None
+        self.assertEqual(east.epoch, solar.epoch)
+        self.assertAlmostEqual(
+            east.local_hour, (solar.local_hour + 1.0) % 24.0, places=6
+        )
+
+        # fetch_map returns the raw server state (including its fresh solar
+        # object) without touching the cached main-view solar snapshot.
+        remote_state_solar = solar
+        state = remote.fetch_map()
+        self.assertIsInstance(state["solar"], dict)
+        self.assertEqual(
+            set(state["solar"]),
+            {
+                "epoch",
+                "x",
+                "longitudeDegrees",
+                "longitudePeriodCells",
+                "dayLengthSeconds",
+                "phase",
+                "localHour",
+                "localClock",
+                "sunElevation",
+                "daylight",
+                "period",
+            },
+        )
+        self.assertIs(remote.solar, remote_state_solar)
+        self.assertIsInstance(SolarSnapshot.from_payload(state["solar"]), SolarSnapshot)
+
+    def test_view_without_or_with_invalid_solar_keeps_working(self) -> None:
+        remote = RemoteWorld(self.session_file)
+        remote.join_as_human()
+        remote.refresh_view(21, 11)
+        self.assertIsInstance(remote.solar, SolarSnapshot)
+        state = copy.deepcopy(self.world.view_snapshot(remote.actor_id, 21, 11))
+
+        legacy = copy.deepcopy(state)
+        legacy.pop("solar")
+        remote._apply_state(legacy)
+        self.assertIsNone(remote.solar)
+        self.assertIsNone(remote.solar_at(remote.x + 1))
+        self.assertIsNone(remote.daylight_at(remote.x))
+        self.assertEqual(remote.actor_count, self.world.actor_count)
+
+        invalid = copy.deepcopy(state)
+        invalid["solar"] = {"epoch": 0, "x": remote.x, "phase": "not-a-number"}
+        remote._apply_state(invalid)
+        self.assertIsNone(remote.solar)
+
+        valid = copy.deepcopy(state)
+        valid["solar"] = SolarSnapshot.sample(0, remote.x).to_payload()
+        remote._apply_state(valid)
+        self.assertIsInstance(remote.solar, SolarSnapshot)
+        assert remote.solar is not None
+        self.assertEqual(remote.solar.local_clock, "00:00")
+        self.assertEqual(remote.solar.period, "night")
 
     def test_fetch_map_is_fresh_at_server_maximum_and_read_only(self) -> None:
         remote = RemoteWorld(self.session_file)

@@ -28,6 +28,7 @@ from adventure.client import (
 from adventure.client_session import ClientSession
 from adventure.ecology import ECOLOGY_VERSION
 from adventure.remote_worker import RemoteConnection, RemoteWorker
+from adventure.solar import CELLS_PER_SOLAR_HOUR, SOLAR_DAY_SECONDS, SolarSnapshot
 from adventure.terrain import VARIANTS_PER_TERRAIN, get_generator_appearance
 from adventure.tests._wire_http import write_session_file
 from adventure.ui import (
@@ -35,11 +36,17 @@ from adventure.ui import (
     GameCanvas,
     MainWindow,
     MapWindow,
+    SOLAR_NIGHT_TINT_MAX_ALPHA,
+    SOLAR_REFRESH_MS,
+    SOLAR_TINT_STOPS,
     _ActorMotion,
     _MAP_LEGEND_MARKERS,
     _paint_map_marker,
     _path_cells,
     apply_dark_theme,
+    solar_tint_alpha,
+    solar_tint_gradient,
+    solar_tint_stops,
 )
 from adventure.world import World
 
@@ -340,6 +347,34 @@ def _tile(terrain_id: int, variant: int = 0) -> int:
     return terrain_id * VARIANTS_PER_TERRAIN + variant
 
 
+def _mean_rgb(image: QImage) -> tuple[float, float, float]:
+    """Average RGB of a rendered widget without depending on exact pixels."""
+    image = image.convertToFormat(QImage.Format.Format_RGB888)
+    width, height = image.width(), image.height()
+    data = bytes(image.constBits())
+    stride = image.bytesPerLine()
+    totals = [0, 0, 0]
+    samples = 0
+    for y in range(0, height, 3):
+        row = y * stride
+        for x in range(0, width, 3):
+            offset = row + x * 3
+            totals[0] += data[offset]
+            totals[1] += data[offset + 1]
+            totals[2] += data[offset + 2]
+            samples += 1
+    return (
+        totals[0] / samples,
+        totals[1] / samples,
+        totals[2] / samples,
+    )
+
+
+def _mean_luma(image: QImage) -> float:
+    red, green, blue = _mean_rgb(image)
+    return (red + green + blue) / 3.0
+
+
 class _QtTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -410,6 +445,160 @@ class TilePaintingTests(_QtTestCase):
 
     def test_canvas_paints_with_new_styles(self) -> None:
         self.assertFalse(self.canvas.grab().isNull())
+
+
+class SolarUiTests(_QtTestCase):
+    """Longitude-local daylight tint, top-bar clock and missing-solar fallback."""
+
+    def test_solar_tint_mapping_day_night_and_twilight_gradient(self) -> None:
+        day = SolarSnapshot.sample(SOLAR_DAY_SECONDS * 0.5, 0)
+        night = SolarSnapshot.sample(0.0, 0)
+        self.assertEqual(solar_tint_alpha(1.0), 0)
+        self.assertEqual(solar_tint_alpha(0.0), SOLAR_NIGHT_TINT_MAX_ALPHA)
+        self.assertEqual(
+            solar_tint_alpha(0.5), round(SOLAR_NIGHT_TINT_MAX_ALPHA * 0.5)
+        )
+        values = [solar_tint_alpha(index / 20.0) for index in range(21)]
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertEqual(solar_tint_alpha(-1.0), SOLAR_NIGHT_TINT_MAX_ALPHA)
+        self.assertEqual(solar_tint_alpha(2.0), 0)
+        self.assertEqual(solar_tint_stops(None, -10, 10), [])
+        self.assertIsNone(solar_tint_gradient(None, -10, 10, 0, 100))
+
+        day_stops = solar_tint_stops(day, -2048, 2048)
+        self.assertEqual(len(day_stops), SOLAR_TINT_STOPS)
+        self.assertTrue(all(alpha == 0 for _, alpha in day_stops))
+        self.assertIsNone(solar_tint_gradient(day, -2048, 2048, 0, 100))
+
+        night_stops = solar_tint_stops(night, -2048, 2048)
+        self.assertTrue(
+            all(alpha == SOLAR_NIGHT_TINT_MAX_ALPHA for _, alpha in night_stops)
+        )
+        night_gradient = solar_tint_gradient(night, -2048, 2048, 0, 100)
+        self.assertIsNotNone(night_gradient)
+        assert night_gradient is not None
+        gradient_stops = night_gradient.stops()
+        self.assertEqual(len(gradient_stops), SOLAR_TINT_STOPS)
+        self.assertEqual(gradient_stops[0][1].alpha(), SOLAR_NIGHT_TINT_MAX_ALPHA)
+
+        # At local sunset (x=0) the west edge is noon and the east edge is
+        # midnight: one horizontal gradient spans both without any global flag.
+        dusk = SolarSnapshot.sample(SOLAR_DAY_SECONDS * 0.75, 0)
+        dusk_stops = solar_tint_stops(
+            dusk, -6 * CELLS_PER_SOLAR_HOUR, 6 * CELLS_PER_SOLAR_HOUR
+        )
+        alphas = [alpha for _, alpha in dusk_stops]
+        self.assertEqual(alphas[0], 0)
+        self.assertEqual(alphas[-1], SOLAR_NIGHT_TINT_MAX_ALPHA)
+        self.assertEqual(alphas, sorted(alphas))
+        self.assertTrue(
+            any(0 < alpha < SOLAR_NIGHT_TINT_MAX_ALPHA for alpha in alphas)
+        )
+        self.assertEqual(dusk_stops[0][0], 0.0)
+        self.assertEqual(dusk_stops[-1][0], 1.0)
+
+    def test_canvas_day_night_tint_changes_brightness_without_exact_colors(self) -> None:
+        brightness: dict[str, float] = {}
+        for label, epoch in (
+            ("day", SOLAR_DAY_SECONDS * 0.5),
+            ("twilight", SOLAR_DAY_SECONDS * 0.75),
+            ("night", 0.0),
+        ):
+            world = _FakeWorld([_actor("self", x=0)])
+            world.solar = SolarSnapshot.sample(epoch, 0)
+            canvas = GameCanvas(world)
+            canvas.resize(330, 210)
+            try:
+                brightness[label] = _mean_luma(canvas.grab().toImage())
+            finally:
+                canvas.close()
+                canvas.deleteLater()
+        self.app.processEvents()
+        self.assertLess(brightness["night"], brightness["twilight"])
+        self.assertLess(brightness["twilight"], brightness["day"])
+        self.assertLess(brightness["night"], brightness["day"] * 0.9)
+
+    def test_topbar_solar_chip_matches_snapshot_and_clears_on_missing(self) -> None:
+        world = _FakeWorld([_actor("self", x=0)])
+        world.solar = SolarSnapshot.sample(SOLAR_DAY_SECONDS * 0.5, 0)
+        window = MainWindow(world)
+        window.show()
+        self.app.processEvents()
+        try:
+            self.assertIn("太阳时 12:00", window.solar_label.text())
+            self.assertIn("昼", window.solar_label.text())
+            self.assertFalse(window.solar_label.isHidden())
+            tooltip = window.solar_label.toolTip()
+            self.assertIn("经度", tooltip)
+            self.assertIn("1024", tooltip)
+            self.assertIn("24 分钟", tooltip)
+            self.assertEqual(window._solar_timer.interval(), SOLAR_REFRESH_MS)
+            self.assertTrue(window._solar_timer.isActive())
+
+            revision = world.revision
+            world.solar = SolarSnapshot.sample(0.0, 0)
+            window._refresh_solar()
+            self.assertIn("太阳时 00:00", window.solar_label.text())
+            self.assertIn("夜", window.solar_label.text())
+            self.assertEqual(world.revision, revision)
+
+            world.solar = None
+            window._refresh_solar()
+            self.assertEqual(window.solar_label.text(), "")
+            self.assertTrue(window.solar_label.isHidden())
+            self.assertFalse(window.canvas.grab().isNull())
+        finally:
+            window.close()
+            window.deleteLater()
+            self.app.processEvents()
+        self.assertFalse(window._solar_timer.isActive())
+
+    def test_dedicated_timer_advances_label_without_network_or_revision(self) -> None:
+        world = _FakeWorld([_actor("self", x=0)])
+        # Local 12:00:30 at x=0; half a real second is 30 local seconds.
+        world.solar = SolarSnapshot.sample(720.5, 0)
+        window = MainWindow(world)
+        window.show()
+        self.app.processEvents()
+        try:
+            initial = window.solar_label.text()
+            self.assertIn("太阳时 12:00", initial)
+            self.assertEqual(world.revision, 1)
+            deadline = time.monotonic() + 3.0
+            while (
+                time.monotonic() < deadline
+                and window.solar_label.text() == initial
+            ):
+                QTest.qWait(25)
+            self.assertRegex(window.solar_label.text(), r"太阳时 12:0[1-9] · 昼")
+            # The fake world's refresh_view returned 0 throughout: the chip
+            # moved only because its own timer/clocks advanced.
+            self.assertEqual(world.revision, 1)
+            self.assertEqual(world.commands, [])
+        finally:
+            window.close()
+            window.deleteLater()
+            self.app.processEvents()
+
+    def test_missing_solar_has_no_chip_tint_or_errors(self) -> None:
+        world = _FakeWorld([_actor("self")])
+        self.assertFalse(hasattr(world, "solar"))
+        window = MainWindow(world)
+        window.show()
+        self.app.processEvents()
+        try:
+            self.assertEqual(window.solar_label.text(), "")
+            self.assertTrue(window.solar_label.isHidden())
+            QTest.qWait(SOLAR_REFRESH_MS + 80)
+            self.app.processEvents()
+            self.assertEqual(window.solar_label.text(), "")
+            self.assertTrue(window._solar_timer.isActive())
+            self.assertFalse(window.canvas.grab().isNull())
+        finally:
+            window.close()
+            window.deleteLater()
+            self.app.processEvents()
+        self.assertFalse(window._solar_timer.isActive())
 
 
 class WadingMotionTests(_QtTestCase):
@@ -808,6 +997,7 @@ def _map_state(
     entities=(),
     creatures=(),
     chat=(),
+    solar=None,
 ) -> dict:
     x0 = x - width // 2
     y0 = y - height // 2
@@ -828,7 +1018,7 @@ def _map_state(
     if actors is None:
         actors = [_map_actor("self", name="地图玩家", x=x, y=y)]
     self_actor = next(actor for actor in actors if actor["actorId"] == "self")
-    return {
+    state = {
         "worldId": "map-world",
         "worldName": "地图测试世界",
         "generator": "terrain-v2",
@@ -852,6 +1042,9 @@ def _map_state(
         "savePath": "world.json",
         "updatedAt": "2026-12-22T00:00:00+00:00",
     }
+    if solar is not None:
+        state["solar"] = solar
+    return state
 
 
 def _chat_payload(
@@ -1363,6 +1556,43 @@ class LocalMapUiTests(_QtTestCase):
             (5, 4),
         )
         self.assertTrue(session.started)
+
+    def test_map_solar_info_and_tint_follow_raw_state_day_and_night(self) -> None:
+        day_state = _map_state(
+            solar=SolarSnapshot.sample(SOLAR_DAY_SECONDS * 0.5, 5).to_payload()
+        )
+        night_state = _map_state(
+            solar=SolarSnapshot.sample(0.0, 5).to_payload()
+        )
+        self.map_state = day_state
+        map_window = self._open_map()
+        self.assertIn("太阳时 12:00 · 昼", map_window.info_label.text())
+        self.assertIsInstance(map_window._solar_source, SolarSnapshot)
+        day_brightness = _mean_luma(map_window.map_canvas.grab().toImage())
+        self.assertTrue(map_window._solar_timer.isActive())
+
+        self.map_state = night_state
+        map_window._request_refresh()
+        self.assertTrue(
+            self._wait_until(lambda: map_window._state is night_state)
+        )
+        self.app.processEvents()
+        self.assertIn("太阳时 00:00 · 夜", map_window.info_label.text())
+        night_brightness = _mean_luma(map_window.map_canvas.grab().toImage())
+        self.assertLess(night_brightness, day_brightness)
+
+        QTest.keyClick(map_window, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertFalse(map_window._solar_timer.isActive())
+
+    def test_map_without_solar_has_no_solar_info_or_tint_errors(self) -> None:
+        map_window = self._open_map()
+        self.assertNotIn("太阳时", map_window.info_label.text())
+        self.assertIsNone(map_window._solar_source)
+        map_window._refresh_solar()
+        self.app.processEvents()
+        self.assertNotIn("太阳时", map_window.info_label.text())
+        self.assertFalse(map_window.map_canvas.grab().isNull())
 
     def test_hint_button_and_help_mention_map_key(self) -> None:
         self.assertIn("M 地图", self.window.hint_label.text())

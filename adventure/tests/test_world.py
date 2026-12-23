@@ -7,8 +7,15 @@ from pathlib import Path
 from unittest import mock
 
 from adventure.tests._save import read_save_payload, write_save_payload
+from adventure.actors import Actor
 from adventure.errors import InvalidSeedError, SaveError, WorldError
 from adventure.seeds import normalize_seed, seed_value
+from adventure.solar import (
+    CELLS_PER_SOLAR_HOUR,
+    LONGITUDE_PERIOD_CELLS,
+    SOLAR_DAY_SECONDS,
+    SolarSnapshot,
+)
 from adventure.terrain import (
     CHUNK_SIZE,
     DEFAULT_GENERATOR_ID,
@@ -316,6 +323,122 @@ class WorldGenerationTests(unittest.TestCase):
             with self.subTest(width=width, height=height):
                 with self.assertRaises(ValueError):
                     world.view_snapshot(ai.actor_id, width, height)
+
+    def test_view_and_observation_include_local_solar_for_center_column(self) -> None:
+        clock = [1_700_000_000.0]
+        world = World(
+            seed="performance",
+            save_path=self.save_path,
+            ecology_clock=lambda: clock[0],
+        )
+        center = world.actors[0].actor_id
+        view = world.view_snapshot(center, 3, 3)
+        observation = world.observation_snapshot(center, 1)
+        expected = SolarSnapshot.sample(clock[0], world.actors[0].x).to_payload()
+        self.assertEqual(view["solar"], expected)
+        self.assertEqual(observation["solar"], expected)
+        self.assertEqual(
+            set(view["solar"]),
+            {
+                "epoch",
+                "x",
+                "longitudeDegrees",
+                "longitudePeriodCells",
+                "dayLengthSeconds",
+                "phase",
+                "localHour",
+                "localClock",
+                "sunElevation",
+                "daylight",
+                "period",
+            },
+        )
+        self.assertEqual(view["solar"]["epoch"], clock[0])
+        self.assertEqual(view["solar"]["x"], world.actors[0].x)
+        self.assertEqual(observation["solar"], view["solar"])
+
+        # Explicit ``now`` is the same clock used for interest; the next
+        # request derives fresh local values without persisting any state.
+        clock[0] += 60.0
+        later = world.view_snapshot(center, 3, 3)
+        self.assertEqual(later["solar"]["epoch"], clock[0])
+        self.assertEqual(later["solar"]["x"], world.actors[0].x)
+        self.assertEqual(
+            later["solar"]["localClock"],
+            SolarSnapshot.sample(clock[0], world.actors[0].x).local_clock,
+        )
+        self.assertNotEqual(view["solar"]["localClock"], later["solar"]["localClock"])
+        explicit = world.view_snapshot(center, 3, 3, now=clock[0] + 17.0)
+        self.assertEqual(explicit["solar"]["epoch"], clock[0] + 17.0)
+        self.assertEqual(
+            explicit["solar"],
+            SolarSnapshot.sample(
+                clock[0] + 17.0, world.actors[0].x
+            ).to_payload(),
+        )
+
+        self.assertNotIn("solar", world.world_snapshot())
+        missing = world.observation_snapshot("missing", 1)
+        self.assertIsNone(missing["solar"])
+        self.assertIsNone(missing["self"])
+
+    def test_solar_differs_by_longitude_repeats_and_is_not_saved(self) -> None:
+        noon_epoch = SOLAR_DAY_SECONDS * 1_180_000.5
+        world = World(
+            seed="performance",
+            save_path=self.save_path,
+            actors=[
+                Actor("west", "human", "West", 0, 0),
+                Actor("east", "ai", "East", int(6 * CELLS_PER_SOLAR_HOUR), 0),
+                Actor("wrapped", "ai", "Wrapped", int(LONGITUDE_PERIOD_CELLS), 0),
+            ],
+            ecology_clock=lambda: noon_epoch,
+        )
+        west = world.view_snapshot("west", 1, 1)
+        east = world.view_snapshot("east", 1, 1)
+        wrapped = world.view_snapshot("wrapped", 1, 1)
+        self.assertEqual(west["solar"]["localClock"], "12:00")
+        self.assertEqual(east["solar"]["localClock"], "18:00")
+        self.assertEqual(wrapped["solar"]["localClock"], "12:00")
+        self.assertEqual(west["solar"]["period"], "day")
+        self.assertEqual(east["solar"]["period"], "twilight")
+        self.assertGreater(east["solar"]["localHour"], west["solar"]["localHour"])
+        self.assertLess(east["solar"]["daylight"], west["solar"]["daylight"])
+        self.assertEqual(west["solar"]["x"], 0)
+        self.assertEqual(east["solar"]["x"], 6 * CELLS_PER_SOLAR_HOUR)
+        self.assertEqual(wrapped["solar"]["x"], LONGITUDE_PERIOD_CELLS)
+        # One full longitude wrap repeats every derived value except its x.
+        wrapped_fields = {
+            key: value for key, value in wrapped["solar"].items() if key != "x"
+        }
+        west_fields = {
+            key: value for key, value in west["solar"].items() if key != "x"
+        }
+        self.assertEqual(wrapped_fields, west_fields)
+        self.assertEqual(
+            world.view_snapshot("west", 1, 1)["solar"], west["solar"]
+        )
+        self.assertNotIn("solar", world.world_snapshot())
+
+        world.save()
+        payload = read_save_payload(self.save_path)
+        self.assertEqual(payload["format"], 6)
+        self.assertEqual(SAVE_FORMAT, 6)
+
+        def has_solar_key(value: object) -> bool:
+            if isinstance(value, dict):
+                return "solar" in value or any(
+                    has_solar_key(item) for item in value.values()
+                )
+            if isinstance(value, (list, tuple)):
+                return any(has_solar_key(item) for item in value)
+            return False
+
+        self.assertFalse(has_solar_key(payload))
+        before = self.save_path.read_bytes()
+        again = world.view_snapshot("west", 1, 1)
+        self.assertEqual(again["solar"], west["solar"])
+        self.assertEqual(self.save_path.read_bytes(), before)
 
     def test_format_six_requires_world_identity_name_and_unique_actors(self) -> None:
         World.create("missing-id", self.save_path)

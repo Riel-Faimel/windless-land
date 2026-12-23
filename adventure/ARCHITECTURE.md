@@ -107,8 +107,8 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 ## 服务端和 API v5
 
 - **`GET /api/world`**：世界元数据、`worldId`、`worldName` 和全部角色。
-- **`GET /api/world/view?center=&width=&height=`**：以 center 角色为中心的完整视野和全部角色。
-- **`GET /api/world/observe?center=&radius=&since=&waitMs=`**：紧凑观察，支持 revision 长轮询。
+- **`GET /api/world/view?center=&width=&height=`**：以 center 角色为中心的完整视野和全部角色，顶层带按请求派生的 `solar`。
+- **`GET /api/world/observe?center=&radius=&since=&waitMs=`**：紧凑观察，支持 revision 长轮询，顶层带 `solar`（无中心角色时为 `null`）。
 - **`GET /api/world/ecology`**：只读生态调试摘要（`EcologyManager.debug_summary()`），host/controller 均可并受世界头守卫；不触发模拟、不登记兴趣、不写盘。
 - **`POST /api/controllers`**：host token 创建 controller。请求字段为 `kind`、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`；返回 controller token。
 - **`POST /api/controllers/release`**：controller token 释放自身。
@@ -122,8 +122,9 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 
 ## 快照和事件
 
-- `World.view_snapshot(center, width, height, *, now=None)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色可见的 `chat`、中心角色的 `inventory`、该视野内可见的 `entities`/`creatures` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius, *, now=None)` 返回同样的世界/角色信息、`generator`、中心角色的 `chat`、中心角色的 `inventory`（角色不存在时为 `null`）、可见的 `entities`/`creatures` 和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在；此时 `inventory` 为 `null`，`chat` 和两个新列表为空。两个方法都会登记对应矩形的活跃区域兴趣（使用 `now` 或 ecology 时钟）；`creatures` 由区域 ecology 个体投影得到。`view.walkable` 仍只描述地形，树的阻挡单独通过 `entities` 和 `World.blocking_entity_at` 查询。
-- 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`inventory`、`entities`、`creatures`、`view`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。
+- `World.view_snapshot(center, width, height, *, now=None)` 返回 `worldId`、`worldName`、`generator`、`selfActorId`、`self`、全部 `actors`、中心角色可见的 `chat`、中心角色的 `inventory`、该视野内可见的 `entities`/`creatures`、按中心角色 x 派生的顶层 `solar` 和以该角色为中心的 `view`；`World.observation_snapshot(center, radius, *, now=None)` 返回同样的世界/角色信息、`generator`、中心角色的 `chat`、中心角色的 `inventory`（角色不存在时为 `null`）、可见的 `entities`/`creatures`、`solar`（角色不存在时为 `null`）和 `area`。`self` 为 `null` 表示绑定角色在当前世界不存在；此时 `inventory` 为 `null`，`chat` 和两个新列表为空。两个方法都会登记对应矩形的活跃区域兴趣（使用 `now` 或 ecology 时钟），并用同一个时间基准生成 `solar`；`creatures` 由区域 ecology 个体投影得到。`view.walkable` 仍只描述地形，树的阻挡单独通过 `entities` 和 `World.blocking_entity_at` 查询。
+- **经度太阳时**：`adventure/solar.py`（仅标准库、无状态）定义 `SOLAR_DAY_SECONDS=1440.0`（游戏尺度：24 现实分钟一昼夜）、`CELLS_PER_SOLAR_HOUR=1024.0`（1 宏观区域列 = 15° 经度 = 1 太阳时）、`LONGITUDE_PERIOD_CELLS=24576.0`（经度绕行周期）。`phase=((epoch/SOLAR_DAY_SECONDS)+(x/LONGITUDE_PERIOD_CELLS))%1.0`，0 午夜、0.25 日出、0.5 正午、0.75 日落，向东 x 更大本地更晚且与 y 无关；`epoch` 是快照的绝对时间（ecology 时钟，Unix 秒），没有每世界可变的 day/phase 状态。`sun_elevation(phase)=sin(tau*(phase-0.25))`；`daylight` 在高度 -0.12..+0.12 间 smoothstep 0..1；`period` 为 `night`（≤-0.12）、`day`（≥+0.12）或 `twilight`。`longitudeDegrees` 绕回 `[0,360)`，`localHour` 在 `[0,24)`，`localClock` 是向下取整分钟的 24 小时 `HH:MM`。frozen `SolarSnapshot.sample(epoch,x)` 暴露这些属性、`sample_at(x)`/`advance(seconds)`、`to_payload()`/健壮 `from_payload()`（无效或缺失返回 `None`）和 UI 用的 `daylight_at(snapshot,x)`。顶层 `solar` 的键恰好为 `epoch/x/longitudeDegrees/longitudePeriodCells/dayLengthSeconds/phase/localHour/localClock/sunElevation/daylight/period`。该派生对象**不进入 `world_snapshot`、不改变 `SAVE_FORMAT`（6）或 `API_VERSION`（5）、不写入任何存档字段**。
+- 桌面 UI 只依赖 `RemoteWorld`（claim 后拥有 `actor_id`、`self_actor`、`actors`、`inventory`、`entities`、`creatures`、`view`、`solar`），不打开 `World`；`refresh_view(width, height)` 更新状态，`command(command)` 发送通用命令。`RemoteWorld.solar` 解析可选顶层 `solar` 为 `SolarSnapshot | None`（缺失/非法为 `None`，不影响其他状态）；`solar_at(x)`/`daylight_at(x)` 在同一 epoch 重采样其他列，`fetch_map()` 返回原始 state。UI 的 `MainWindow` 顶栏 `solar_label` 与主/地图画布按每列本地白昼绘制 28 段半透明冷蓝灰夜色渐变（峰值 alpha 128；白昼为 0；无全局开关），专用 0.5 秒计时器从快照 epoch 按单调时钟推进标签与重绘（不依赖 world revision/网络），关闭即停；地图信息标签追加太阳时/时段；缺失 solar 时不显示芯片、不染色、不报错。
 - AI watcher 以自己 actor 的位置为中心比较 5×5 地形和所有其他 actor。事件类型是 `actor_entered`、`actor_left`、`actor_moved`、`terrain_changed`；角色事件携带 name/kind/actorId。
 - 每个 AI 绑定有自己的 watcher、dispatcher、策略和持久化语义事件日志（`adventure-plugin/data/event-log/<world>/<actor>.jsonl`，默认保留最近 500 条；`retentionMaxEvents` 50–5000 可立即裁剪）。**所有语义事件在注意力筛选和去重/冷却之前先写日志**，low/silent/ignored/cooldown/重复事件不丢；重复事件带 `duplicateOf`。日志含按绑定递增的 eventId、时间、revision、类型、语义指纹、完整 payload、当时 self、等级/来源、脚本结果/错误。插件不在运行时不能补录。切换世界时 watcher 清基线、清排队通知；同世界重启时保留绑定并续接。旧 per-type 规则（level 0–3、action/wakeAt）是回退；`attentionRules` 首条匹配决定 `level<wakeAt` 跑声明式 script（`ignore`/`say`/`follow`/`interact`）或 `level>=wakeAt`/L4 special 通知（不跑 script）。`[special]` 带标记且优先展示；3 秒语义窗口内相同指纹只写日志、不重复通知/执行；`cooldownMs`（上限 300000）对通知和 script 都生效。`follow` 仍追赶事件 actor（地形事件追最近 actor）。
 - `adventure_events` 可查询绑定日志（limit 1–100、beforeId/afterId、type、minLevel/maxLevel、includeDuplicates，最新优先）并用 `eventId+setLevel` 覆写单条记录的等级/来源（不重放脚本、不再次通知；未来行为须改 `attentionRules`）。
@@ -131,6 +132,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 ## 存档
 
 - 当前只写、只读 **format 6** 的 **`world.msgpack`**（MessagePack，`adventure.wire`）：必需顶层键包括 `format/worldId/worldName/generator/seed/chunkSize/actors/chat/entities/ecology/chunks/inventories/flower_regrowth/accounts/createdAt/updatedAt`。`ecology` 版本 5 保存 forage/人口/`foodWeb`/个体列表/`updatedAt`/`migrationCooldown`/`interest`；`accounts` v1 保存 passwordHash/resumeTokenHash/resumeRevision 等，不保存明文密码或 resumeToken。
+- 太阳时/昼夜是请求时从 snapshot 的绝对时间和角色 x 推导的只读信息，不进入存档，也没有 `solar` 顶层键或每世界 day 字段；存档 schema 与 format 6 不变。
 - format 6 要求所有必需顶层键、非空且 ID 不重复的 actors、已注册的 generator 和当前版本 ecology/account schema；任何缺失或非法字段都抛 `SaveError`。**不再支持旧 format 5、旧 JSON、旧 `creatures`、旧 ecology v1–v4、legacy foodWeb、旧兔/鸟/狐 agent 迁移、chat audience 缺失 fallback、缺少顶层键的空状态 fallback。** 新存档始终写出所有必需键和当前生命史/flock 字段，读档不重抽。
 - 运行时不为任何旧格式提供读取或迁移分支；旧存档直接删除。
 - 当前只注册 `terrain-v2`；未知 generator、`empty-v1`、`terrain-v1` 和超出当前 generator 变体范围的 tile code 都直接报错。不做跨 generator 兼容，旧迁移工具已删除。
@@ -153,6 +155,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`controllers.py`](controllers.py) | 运行时 controller 注册、actor claim 和 TTL |
 | [`terrain/`](terrain/) | 字段模型（板块/高程/气候/水文）、六种地形模块、逐格选择/仲裁、外观元数据、预览工具 |
 | [`world.py`](world.py) | `World`、format 6 二进制存档、通用命令、物品栏/采集、实体/生物接入、共享 `tick`、view/observe 快照、账号/presence |
+| [`solar.py`](solar.py) | 无状态经度太阳时：`SOLAR_DAY_SECONDS`/`CELLS_PER_SOLAR_HOUR`/`LONGITUDE_PERIOD_CELLS`、`SolarSnapshot`、payload 校验、`daylight_at` |
 | [`entities.py`](entities.py) | `EntitySpec`/`EntityModule`/`EntityRegistry` 与默认 tree/raspberry_bush/rock/stump 模块、惰性生成、阻挡查询、通用采集与再生 |
 | [`creatures.py`](creatures.py) | `Creature` 数据形状（P5 生命史可选字段）、`MovementTraits` 和区域个体池 `CreatureAgentPool`（确定性移动代理） |
 | [`ecology/`](ecology/) | P1 核心（物种/行为/注册表/区域随机）、P2 区域生态、P4 食物网抽样（已接入状态）、P5 个体生命史、P6 可遗传行为/选择校准、P7 鸟群 boids/飞行取食停栖、P8 lazy 离线/狐迁移/兴趣持久化/debug（`lifecycle.py`、`LifeHistoryTraits`、`FlockTraits`、`manager.py`、`defaults.py`、`interest.py`） |
@@ -165,7 +168,7 @@ AI plugin ── host reads + per-agent controller tokens ── commands/observ
 | [`client_session.py`](client_session.py) | UI 线程预测/纠正状态机：最多 3 个预测步、视野合并、错误重同步 |
 | [`processes.py`](processes.py) | 服务端和多客户端进程管理、冻结构建、进程树关闭 |
 | [`launcher.py`](launcher.py) | 世界列表、启动/停止、添加本机玩家 |
-| [`ui.py`](ui.py) | PySide6 多角色画面、实体/生物绘制、输入、动画、HUD、9 格物品栏和背包面板 |
+| [`ui.py`](ui.py) | PySide6 多角色画面、实体/生物绘制、输入、动画、HUD、9 格物品栏和背包面板、按列夜色渐变与太阳时芯片/地图信息 |
 | [`paths.py`](paths.py) | 源码/冻结版本数据路径 |
 | [`world_store.py`](world_store.py) | 世界目录和摘要 |
 | [`entrypoint.py`](entrypoint.py) | 单文件 exe 的 manager/server/client 分发 |

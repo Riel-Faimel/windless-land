@@ -52,7 +52,7 @@
 - **P8 兴趣持久化**：`InterestTracker` 的 records（`x/y/lastAt/sequence`）、TTL、cap、sequence 和累计 evictions 写入 `ecology.interest`；读档时按当前 clock prune，超限恢复时按同一确定性顺序淘汰。可调用 `EcologyManager.clear_interest()` 清空。`updatedAt` 也写入每个已模拟 region。真实服务端进程运行 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程。
 - 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=..., ecology_registry=...)` 配置）：`region_state(RegionKey)`、`region_habitat(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`scale_registry(scale)`、`scale_species_keys(scale)`、`registry`、`to_payload()`、`debug_summary()`、`clear_interest()`。`RegionState.food_web` 是保存的 `FoodWeb`，`RegionState.habitat` 是运行时的近似 `RegionHabitat`。`EcologyConfig(food_web_config=FoodWebConfig(...))` 可调整未来区域的 P4 抽样。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场/habitat（elevation/slope 来自样本；temperature 取 field_model 的 `ClimateField.temperature(区域中心)`；humidity/flow 是陆地比例粗代理；wind 为 0；地形只近似为 grass/wetland/ocean），不为了估计资源生成整区区块或逐格模拟。
 - 花丛再生通过 `World.add_tick_listener(callback)` 接入同一个 tick 循环（`World` 初始化时已注册）；回调签名是 `callback(world, now) -> int | bool`，返回状态变化数量。其他周期系统也应使用这个机制，不要另起线程。
-- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。两者还包含顶层 `chat` 列表，见下方“附近公开聊天”。`world` 快照保持原来的字段。
+- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。两者还包含顶层 `chat` 列表，见下方“附近公开聊天”；顶层 `solar` 是按当前请求/位置派生的本地太阳时（见“经度太阳时与昼夜”）。`world` 快照保持原来的字段，不带 `solar`。
 
 ## 附近公开聊天
 
@@ -60,6 +60,16 @@
 - **听众与半径**：发送时按 Chebyshev（切比雪夫）距离计算 `audience`，所有距离 `<= CHAT_RADIUS = 7` 的角色（含说话者本人）都收到这条消息，即说话者周围 **15×15** 的方形范围。`audience` 是发送时固定快照，只保存在存档记录中并为 view/observe 过滤使用；对外快照不返回 `audience`。
 - **数量上限**：每世界最多持久化 `CHAT_HISTORY_LIMIT = 200` 条，超过时丢弃最旧消息；`id` 是每世界从 1 开始递增的整数，重载后继续。`view_snapshot` / `observation_snapshot` 的顶层 `chat` 是该 center actor 在 audience 中的最近 `CHAT_SNAPSHOT_LIMIT = 50` 条，按时间/id 正序；说话者自己的消息也在其中。`observation_snapshot` 的中心角色不存在时 `chat` 为空列表。
 - **读取**：`World.chat` 返回按顺序排列的只读 `ChatMessage` 元组；常量从 `adventure.chat` 或 `adventure.world` 导入。
+
+## 经度太阳时与昼夜
+
+- `adventure/solar.py` 只使用标准库，全部是无状态纯函数。`SOLAR_DAY_SECONDS = 1440.0`（一昼夜 = 24 个现实分钟，为游戏节奏加速）、`CELLS_PER_SOLAR_HOUR = 1024.0`（1 个宏观区域列 = 15° 经度 = 1 太阳时）、`LONGITUDE_PERIOD_CELLS = 24576.0`（24 列经度绕行一周后重复）。这些是游戏尺度约定，不是对真实地球尺度的断言。
+- 本地相位 `phase = ((epoch / SOLAR_DAY_SECONDS) + (x / LONGITUDE_PERIOD_CELLS)) % 1.0`：0 = 本地午夜，0.25 = 日出，0.5 = 正午，0.75 = 日落；向东（x 更大）本地时间更晚，所有 y 共用同一相位。`epoch` 是服务端快照的绝对时间基准（ecology 时钟使用的 Unix 秒），**不存在**每世界可变的 `is_day` 或 phase 字段；每个请求/位置都从当前时间重新派生。
+- `sun_elevation(phase) = sin(tau * (phase - 0.25))`（午夜 -1，正午 +1）。`daylight` 在太阳高度 -0.12..+0.12 之间用 smoothstep 平滑地从 0 到 1；`period` 在高度 ≤ -0.12 时为 `night`，≥ +0.12 时为 `day`，其间为 `twilight`。`longitudeDegrees(x)` 绕回 `[0, 360)`；`localHour` 在 `[0, 24)`；`localClock` 向下取整到分钟并格式化成 24 小时制 `HH:MM`（`00:00`..`23:59`）。
+- `SolarSnapshot.sample(epoch, x)` 是 frozen dataclass；`sample_at(x)` 在同一 epoch 重采样任意其他列，`advance(seconds)` 前进时间，`daylight_at(snapshot, x)` 是给 UI 的任意列白昼辅助函数。`to_payload()` / `from_payload()` 处理可 JSON/MessagePack 的字符串键对象；`from_payload()` 对缺失、截断、类型错误或与 epoch/x 不一致的数据返回 `None`，不会破坏正常视野。
+- `World.view_snapshot` 与 `observation_snapshot` 在顶层加入 `solar`，用登记兴趣时同一个显式 `now`/默认 ecology 时钟和中心角色 x 生成。其键恰好是 `epoch`、`x`、`longitudeDegrees`、`longitudePeriodCells`、`dayLengthSeconds`、`phase`、`localHour`、`localClock`、`sunElevation`、`daylight`、`period`。中心角色不存在时观察快照的 `solar` 为 `null`。`world_snapshot` 不加 `solar`；**不改变 `SAVE_FORMAT`（仍为 6）或 `API_VERSION`（仍为 5），也不向存档写入任何太阳时字段**。
+- 客户端 `RemoteWorld.solar` 解析为 `SolarSnapshot | None`，缺失或非法 `solar` 的 mock/旧状态视为 `None` 且不影响其他状态；`fetch_map()` 仍返回原始 state。`RemoteWorld.solar_at(x)` / `daylight_at(x)` 可在最近一次快照的同一 epoch 对任意 x 重采样。
+- 桌面 UI 不等待世界 revision 或网络变化：`MainWindow` 顶栏新增紧凑 `solar_label` 芯片（例如 `太阳时 12:34 · 昼`；`暮` 为晨昏，`夜` 为夜），提示说明经度、每宏观区域列 1 太阳时和 24 分钟一昼夜；专用 0.5 秒计时器推动标签与重绘，关闭窗口时停止。主画布在绘制完地形/景物/角色等最上层按每个可见世界 x 的白昼计算 28 段水平半透明夜色渐变（低饱和冷蓝灰、峰值 alpha 128，白昼为 0，晨昏平滑）；不是整张统一的全局开关。地图窗口在标记下方对地图矩形用同一规则着色，并在信息标签追加太阳时/时段；其计时器在关闭时停止。没有 `solar` 的假世界不显示芯片、不染色、不报错。整体保持荒原/遗迹的疏离色调：苍白干热白昼与冷蓝灰夜色，而不是饱和的温馨配色。
 
 ## 服务端 API v5
 
@@ -70,8 +80,8 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/world` | 世界元数据和全部角色 |
-| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`、最近可见 `chat` 和该角色的 `inventory` |
-| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`、最近可见 `chat` 和该角色的 `inventory` |
+| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`、最近可见 `chat`、该角色的 `inventory` 和按请求派生的顶层 `solar` |
+| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`、最近可见 `chat`、该角色的 `inventory` 和顶层 `solar`（无中心角色时为 `null`） |
 | `GET /api/world/ecology` | 只读生态调试摘要（`EcologyManager.debug_summary()`；host/controller 均可，受世界头守卫）；不触发模拟、登记兴趣或写盘 |
 | `POST /api/controllers` | 领取或创建角色，返回 controller token |
 | `POST /api/controllers/release` | 释放 controller |
@@ -87,7 +97,7 @@
 
 账号成功响应包含 `ok`、`token`、`controllerId`、`resumeToken`、`resumeRevision`、`actor`、`created`、`reclaimed`、`worldId`、`worldName`、`generator`、`seed`、`revision`、`apiVersion`。`register` 返回 201；`login`/`resume` 返回 200。`resumeRevision` 在 register（=1）、密码 login、logout 时递增；`resume` 成功不递增也不轮换 `resumeToken`（固定 token 多对话安全），但总会签发新 controller 并撤销旧 controller。下一次密码 login 才轮换 resumeToken。账号错误码：`403 INVALID_JOIN_CODE`、`409 ACCOUNT_EXISTS`、`401 INVALID_CREDENTIALS`、`401 INVALID_RESUME_TOKEN`、`403 ACCOUNT_REQUIRED`；隐藏账号的普通 controller 请求返回 `409 ACCOUNT_OFFLINE`，`heartbeat` 可恢复。请求字段缺失/未知为 `400 INVALID_REQUEST`。
 
-会话文件包含 `apiVersion: 5`、`capabilities`、`host`、`port`、host token、`joinCode`（每次 server 启动随机，`--join-code` 可固定）、`presenceGraceSeconds`（默认 30，`--presence-grace-seconds` 可配置）、`controllerTtlSeconds`、`worldId`、`worldName`、`generator`、`seed` 等字段。`--host` 默认 `127.0.0.1`，也支持 `0.0.0.0` 绑定；session 写实际 host。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。公开 `actors` 列表不包含隐藏账号角色；视野和观察快照顶层仍带中心角色的 `inventory`、最近可见 `chat` 以及可见的 `entities`/`creatures` 列表。
+会话文件包含 `apiVersion: 5`、`capabilities`、`host`、`port`、host token、`joinCode`（每次 server 启动随机，`--join-code` 可固定）、`presenceGraceSeconds`（默认 30，`--presence-grace-seconds` 可配置）、`controllerTtlSeconds`、`worldId`、`worldName`、`generator`、`seed` 等字段。`--host` 默认 `127.0.0.1`，也支持 `0.0.0.0` 绑定；session 写实际 host。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。公开 `actors` 列表不包含隐藏账号角色；视野和观察快照顶层仍带中心角色的 `inventory`、最近可见 `chat`、可见的 `entities`/`creatures` 列表和派生的 `solar`。
 
 ## 物品栏、采集与花丛再生
 
@@ -171,6 +181,7 @@ python -m adventure.client
 - 正式客户端使用后台网络线程：移动先以最多 3 步的本地预测立即显示，服务端确认后校正；视野每约 0.5 秒同步一次（最多一个在途请求），不再每次移动请求整张视野，也不会在预测窗口满时继续发命令。`interact` / `inventory_move` / `inventory` 通过同一 worker 队列的通用命令通路异步执行，结果返回后合并服务端权威 `inventory`，不阻塞界面。
 - 暂时等不到服务端时界面仍可操作；请求超时或短暂断连会重试并重新同步当前位置，不会直接关闭客户端。状态显示在顶部状态栏中。
 - 画面会绘制所有其他人类和 AI 角色，并显示名字、说话气泡和屏幕边缘标记；同时按地形、树莓丛、树、地面生物、角色、鸟的层次绘制树莓丛、树、兔子、鸟和狐狸，带树冠摇摆、树莓晃动、兔子跳跃、鸟振翅和狐狸巡游/摆尾动画。
+- 昼夜按经度变化：主画布覆盖随世界列采样的夜色渐变，顶栏 `solar_label` 显示当前本地 `太阳时 HH:MM · 昼/暮/夜`（专用计时器刷新，不依赖 revision/网络；关闭停表），本地地图显示同样染色和太阳时信息。没有 solar 的假世界保持原画面且不显示芯片。
 - 被其他角色挡住时会显示对方名字；人类和 AI 都不能进入任何其他角色所在格。
 - F3 打开/关闭只读“生态调试”浮层：默认完全隐藏，仅打开时约每秒通过 `GET /api/world/ecology` 获取摘要，关闭即停；不抢焦点、不阻塞输入，失败显示可读错误。浮层显示 version、local/macro 区域、active/inactive、offline pending/catchups/steps/births/deaths/predation、interest records/sequence/evictions、migration 数。
 - 客户端只使用 `RemoteWorld`/`ClientSession`：通过 controller token 请求 `view` 和命令接口，不直接读写存档。客户端关闭时会释放 controller 并停止后台线程。

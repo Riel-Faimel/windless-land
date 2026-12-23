@@ -3,6 +3,9 @@
 The client process never opens a ``World`` or writes a save file. It claims a
 human controller, then renders a view centered on its actor and sends generic
 actor commands. The AI plugin uses the same controller and command endpoints.
+
+The optional top-level ``solar`` payload is parsed into ``RemoteWorld.solar``
+and resampled per column for the UI; it is derived request data, never saved.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from .api import API_VERSION, APP_NAME, DEFAULT_SESSION_FILE
 from .errors import WorldError
 from .inventory import empty_inventory, normalize_inventory
+from .solar import SolarSnapshot
 from .terrain import AppearanceError, get_generator_appearance
 from .wire import WIRE_CONTENT_TYPE, WireDecodeError, pack_wire, unpack_wire
 
@@ -396,6 +400,8 @@ class RemoteWorld:
         #: Read-only nearby public chat from the latest view/observe state.
         self.chat: tuple[ChatMessage, ...] = ()
         self.chat_count = 0
+        #: Derived local solar sample from the latest view (None without solar).
+        self.solar: SolarSnapshot | None = None
         self.x = 0
         self.y = 0
         self.steps = 0
@@ -727,6 +733,10 @@ class RemoteWorld:
             # instead of failing the whole view.
             self.chat = _parse_chat_messages(state.get("chat"))
             self.chat_count = len(self.chat)
+            # Solar is derived per request from the server clock and the
+            # center actor's column. It is optional here (mocks/legacy states
+            # may omit it) and never fails a view; invalid payloads become None.
+            self.solar = SolarSnapshot.from_payload(state.get("solar"))
 
             self.self_actor = SimpleNamespace(
                 actor_id=self_id,
@@ -797,6 +807,18 @@ class RemoteWorld:
 
     def speech_for(self, actor_id: str) -> str | None:
         return self._speech.get(actor_id)
+
+    def solar_at(self, x: int | float) -> SolarSnapshot | None:
+        """Resample the latest view's solar snapshot for another world column."""
+        snapshot = self.solar
+        if not isinstance(snapshot, SolarSnapshot):
+            return None
+        return snapshot.sample_at(x)
+
+    def daylight_at(self, x: int | float) -> float | None:
+        """Return smooth daylight (0 night .. 1 day) at another column, or None."""
+        snapshot = self.solar_at(x)
+        return None if snapshot is None else snapshot.daylight
 
     def refresh_view(self, cols: int, rows: int) -> int:
         token = self._require_controller()
