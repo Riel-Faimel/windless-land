@@ -16,6 +16,7 @@ from adventure.body import (
     BodyStore,
     COLD_COOLING_C_PER_HOUR,
     DAMP_COOLING_C_PER_HOUR,
+    ENERGY_DECAY_PER_DAY,
     FEVER_HYDRATION_LOSS_PER_C_PER_DAY,
     FEVER_HYDRATION_THRESHOLD_C,
     FLU_FEBRILE_CHANCE,
@@ -48,6 +49,9 @@ from adventure.body import (
     SLEEP_DEBT_DROWSY_HOURS,
     SLEEP_DEBT_MAX_HOURS,
     SLEEP_DEBT_SEVERE_HOURS,
+    SLEEP_ENERGY_DECAY_MULTIPLIER,
+    SLEEP_ENERGY_RECOVERY_PER_HOUR,
+    SLEEP_MIN_GAME_HOURS,
     SNOW_EXTRA_COOLING_C_PER_HOUR,
     STARVATION_STRAIN_PER_DAY,
     WARM_REWARM_C_PER_HOUR,
@@ -435,6 +439,81 @@ class BodyStateTests(unittest.TestCase):
         store.advance(2.0 * HOUR, ["fresh", "tired"], environments)
         self.assertAlmostEqual(tired_body.energy, 90.0, places=3)
         self.assertGreater(fresh_body.energy, 90.0)
+
+    def test_sleep_energy_recovery_is_strong_and_ignores_low_health(self) -> None:
+        mild = BodyEnvironment.from_terrain_key("grass")
+        resting = replace(mild, resting=True)
+        ids = (
+            "sleep_full",
+            "sleep_weak",
+            "rest_full",
+            "rest_weak",
+            "awake_full",
+            "awake_weak",
+        )
+        store = BodyStore()
+        store.ensure(ids)
+        environments = {}
+        for actor_id in ids:
+            body = store.require(actor_id)
+            body.energy = 0.0
+            body.hydration = 100.0
+            body.nutrition = 100.0
+            if actor_id.startswith("sleep"):
+                body.sleeping = True
+            environments[actor_id] = (
+                resting if actor_id.startswith("rest") else mild
+            )
+            if actor_id.endswith("weak"):
+                body.strain = 90.0
+        store.advance(0.0, ids, environments)
+        store.advance(SLEEP_MIN_GAME_HOURS * HOUR, ids, environments)
+        sleep_full = store.require("sleep_full")
+        sleep_weak = store.require("sleep_weak")
+        rest_full = store.require("rest_full")
+        rest_weak = store.require("rest_weak")
+        awake_full = store.require("awake_full")
+        awake_weak = store.require("awake_weak")
+        # Four hours of good sleep restores 0 -> 100 even at low hidden health.
+        self.assertEqual(sleep_full.energy, 100.0)
+        self.assertEqual(sleep_weak.energy, 100.0)
+        self.assertEqual(sleep_full.sleep_elapsed, SLEEP_MIN_GAME_HOURS)
+        self.assertEqual(sleep_weak.sleep_elapsed, SLEEP_MIN_GAME_HOURS)
+        self.assertLess(sleep_weak.health, 50.0)
+        self.assertGreater(sleep_full.health, sleep_weak.health)
+        # Awake and campfire-rest recovery still use the health multiplier and
+        # the REST_ENERGY_RECOVERY_MULTIPLIER (2.0), so they are weaker.
+        self.assertGreater(awake_full.energy, awake_weak.energy)
+        self.assertGreater(rest_full.energy, awake_full.energy)
+        self.assertGreater(rest_full.energy, rest_weak.energy)
+        self.assertLess(rest_full.energy, sleep_full.energy)
+
+    def test_sleep_energy_recovery_scales_with_quality(self) -> None:
+        snow = BodyEnvironment.from_terrain_key("snow")
+        warm_snow = replace(snow, warm=True)
+        self.assertAlmostEqual(sleep_quality(warm_snow), 0.70)
+        store = BodyStore()
+        store.ensure(["a"])
+        body = store.require("a")
+        body.energy = 0.0
+        body.sleeping = True
+        environments = {"a": warm_snow}
+        store.advance(0.0, ["a"], environments)
+        store.advance(SLEEP_MIN_GAME_HOURS * HOUR, ["a"], environments)
+        expected_hourly = (
+            SLEEP_ENERGY_RECOVERY_PER_HOUR * sleep_quality(warm_snow)
+            - ENERGY_DECAY_PER_DAY * SLEEP_ENERGY_DECAY_MULTIPLIER / 24.0
+        )
+        self.assertAlmostEqual(
+            body.energy, expected_hourly * SLEEP_MIN_GAME_HOURS, places=2
+        )
+        self.assertGreater(body.energy, 80.0)
+        self.assertLess(body.energy, 90.0)
+        self.assertAlmostEqual(body.sleep_elapsed, 4.0)
+        # Snow + campfire (quality 0.70) reaches the 100 energy cap in ~5 h.
+        store.advance(5.0 * HOUR, ["a"], environments)
+        self.assertEqual(body.energy, 100.0)
+        self.assertAlmostEqual(body.sleep_elapsed, 5.0)
 
     def test_cold_exposure_cools_core_temperature_directionally(self) -> None:
         expected_drop = {
@@ -987,6 +1066,7 @@ class BodyStateTests(unittest.TestCase):
         body.reserve = 42.5
         body.sleep_debt = 7.5
         body.sleeping = True
+        body.sleep_elapsed = 1.5
         store.force_flu(
             "a",
             incubation_seconds=10.0,
@@ -1007,6 +1087,7 @@ class BodyStateTests(unittest.TestCase):
                 "reserve",
                 "sleepDebt",
                 "sleeping",
+                "sleepElapsed",
             },
         )
         self.assertFalse(payload["a"]["conditions"][0]["febrile"])
@@ -1017,7 +1098,7 @@ class BodyStateTests(unittest.TestCase):
         # Older format-8 bodies lack the v1.1 fields and old flu payloads lack
         # ``febrile``: they must still load, with sensible defaults.
         legacy = copy.deepcopy(payload)
-        for key in ("reserve", "sleepDebt", "sleeping"):
+        for key in ("reserve", "sleepDebt", "sleeping", "sleepElapsed"):
             legacy["a"].pop(key)
         legacy["a"]["conditions"][0].pop("febrile")
         legacy_store = BodyStore.from_payload(legacy, ["a"], seed="s")
@@ -1025,7 +1106,19 @@ class BodyStateTests(unittest.TestCase):
         self.assertEqual(legacy_body.reserve, RESERVE_MAX)
         self.assertEqual(legacy_body.sleep_debt, 0.0)
         self.assertFalse(legacy_body.sleeping)
+        self.assertEqual(legacy_body.sleep_elapsed, 0.0)
         self.assertTrue(legacy_body.flu.febrile)
+
+        # A format-8 body saved mid-sleep lacks only sleepElapsed: it resumes
+        # asleep with elapsed 0.0 (the minimum restarts, no instant wake).
+        legacy_mid_sleep = copy.deepcopy(payload)
+        legacy_mid_sleep["a"].pop("sleepElapsed")
+        legacy_mid = BodyStore.from_payload(
+            legacy_mid_sleep, ["a"], seed="s"
+        ).require("a")
+        self.assertTrue(legacy_mid.sleeping)
+        self.assertEqual(legacy_mid.sleep_elapsed, 0.0)
+        self.assertFalse(legacy_mid.sleep_can_wake)
 
         def bad(mutate) -> None:
             broken = copy.deepcopy(payload)
@@ -1045,6 +1138,9 @@ class BodyStateTests(unittest.TestCase):
         bad(lambda item: item["a"].update({"sleepDebt": 25.0}))
         bad(lambda item: item["a"].update({"sleepDebt": -0.1}))
         bad(lambda item: item["a"].update({"sleeping": 1}))
+        bad(lambda item: item["a"].update({"sleepElapsed": -0.1}))
+        bad(lambda item: item["a"].update({"sleepElapsed": "1.5"}))
+        bad(lambda item: item["a"].update({"sleepElapsed": True}))
         bad(lambda item: item["a"]["conditions"][0].update({"febrile": "yes"}))
         with self.assertRaises(ValueError):
             BodyStore.from_payload(payload, ["a", "b"], seed="s")
@@ -1085,15 +1181,21 @@ class WorldBodyTests(unittest.TestCase):
         self.assertFalse(_contains_key(world.world_snapshot(), "health"))
         self.assertTrue(all("body" not in actor for actor in view["actors"]))
         self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertIsNone(view["sleepQuality"])
 
         observation = world.observation_snapshot("a", 1)
         self.assertEqual(observation["body"], body)
         self.assertFalse(observation["sleeping"])
+        self.assertEqual(observation["sleepElapsed"], 0.0)
+        self.assertIs(observation["sleepCanWake"], False)
         self.assertIsNone(observation["sleepQuality"])
         self.assertIsNone(world.observation_snapshot("missing", 1)["body"])
         missing = world.observation_snapshot("missing", 1)
         self.assertFalse(missing["sleeping"])
+        self.assertEqual(missing["sleepElapsed"], 0.0)
+        self.assertIs(missing["sleepCanWake"], False)
         self.assertIsNone(missing["sleepQuality"])
         self.assertEqual(world.body_snapshot("a"), body)
         status = world.body_status("a")
@@ -1103,6 +1205,8 @@ class WorldBodyTests(unittest.TestCase):
         self.assertEqual(status["reserve"], RESERVE_MAX)
         self.assertEqual(status["sleepDebt"], 0.0)
         self.assertFalse(status["sleeping"])
+        self.assertEqual(status["sleepElapsed"], 0.0)
+        self.assertFalse(status["sleepCanWake"])
         self.assertNotIn("body", world.world_snapshot())
 
     def test_tick_advances_body_marks_dirty_and_save_round_trips(self) -> None:
@@ -1182,18 +1286,27 @@ class WorldBodyTests(unittest.TestCase):
         world.save()
         view = world.view_snapshot("a", 5, 5)
         self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertIsNone(view["sleepQuality"])
 
         slept = world.apply_command("a", {"action": "sleep", "sleeping": True})
-        self.assertTrue(slept["result"]["sleeping"])
-        self.assertIn("sleepQuality", slept["result"])
+        result = slept["result"]
+        self.assertIs(result["sleeping"], True)
+        self.assertEqual(result["sleepElapsed"], 0.0)
+        self.assertIs(result["sleepCanWake"], False)
+        self.assertIn("sleepQuality", result)
         view = world.view_snapshot("a", 5, 5)
         self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertIsInstance(view["sleepQuality"], float)
         self.assertGreaterEqual(view["sleepQuality"], 0.0)
         self.assertLessEqual(view["sleepQuality"], 1.0)
         observation = world.observation_snapshot("a", 1)
         self.assertTrue(observation["sleeping"])
+        self.assertEqual(observation["sleepElapsed"], 0.0)
+        self.assertIs(observation["sleepCanWake"], False)
         self.assertEqual(observation["sleepQuality"], view["sleepQuality"])
         self.assertFalse(_contains_key(view, "sleepDebt"))
         self.assertFalse(_contains_key(view, "reserve"))
@@ -1201,18 +1314,49 @@ class WorldBodyTests(unittest.TestCase):
         payload = read_save_payload(self.path)
         self.assertEqual(payload["format"], 8)
         self.assertIs(payload["bodies"]["a"]["sleeping"], True)
+        self.assertEqual(payload["bodies"]["a"]["sleepElapsed"], 0.0)
         self.assertIn("reserve", payload["bodies"]["a"])
         self.assertIn("sleepDebt", payload["bodies"]["a"])
 
         loaded = World.load(self.path)
+        view = loaded.view_snapshot("a", 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
+        revision = loaded.revision
+        state_before = loaded._bodies.require("a").to_payload()
+        with self.assertRaises(WorldError) as error:
+            loaded.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertIn("睡眠至少需要 4.0 游戏小时", str(error.exception))
+        self.assertIn("还差 4.0 游戏小时", str(error.exception))
+        self.assertEqual(loaded.revision, revision)
+        self.assertEqual(loaded._bodies.require("a").to_payload(), state_before)
         self.assertTrue(loaded.view_snapshot("a", 5, 5)["sleeping"])
+
+        t0 = 1000.0
+        loaded.tick(t0)  # fresh anchor after load: no wall-time catch-up
+        loaded.tick(t0 + SLEEP_MIN_GAME_HOURS * HOUR)
+        view = loaded.view_snapshot("a", 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], SLEEP_MIN_GAME_HOURS)
+        self.assertIs(view["sleepCanWake"], True)
         woke = loaded.apply_command("a", {"action": "sleep", "sleeping": False})
-        self.assertEqual(woke["result"], {"sleeping": False})
-        self.assertFalse(loaded.view_snapshot("a", 5, 5)["sleeping"])
-        self.assertIsNone(loaded.view_snapshot("a", 5, 5)["sleepQuality"])
+        self.assertEqual(
+            woke["result"],
+            {"sleeping": False, "sleepElapsed": 0.0, "sleepCanWake": False},
+        )
+        view = loaded.view_snapshot("a", 5, 5)
+        self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
+        self.assertIsNone(view["sleepQuality"])
         revision = loaded.revision
         again = loaded.apply_command("a", {"action": "sleep", "sleeping": False})
         self.assertEqual(again["revision"], revision)
+        self.assertEqual(
+            again["result"],
+            {"sleeping": False, "sleepElapsed": 0.0, "sleepCanWake": False},
+        )
 
         for command in (
             {"action": "sleep"},
@@ -1225,13 +1369,16 @@ class WorldBodyTests(unittest.TestCase):
 
     def test_ordinary_actions_wake_a_sleeping_actor(self) -> None:
         world = self._world()
+        now = 1000.0
+        world.tick(now)
         # Non-physical commands execute while asleep and do not wake.
         world.apply_command("a", {"action": "sleep", "sleeping": True})
         world.apply_command("a", {"action": "say", "text": "zzz"})
         self.assertTrue(world.view_snapshot("a", 3, 3)["sleeping"])
         world.apply_command("a", {"action": "inventory"})
         self.assertTrue(world.view_snapshot("a", 3, 3)["sleeping"])
-        # Physical / rest commands wake first and then execute normally.
+        # After the 4 game-hour minimum, physical / rest commands wake first
+        # and then execute normally.
         for command in (
             {"action": "move", "dx": 1, "dy": 0},
             {"action": "interact"},
@@ -1239,11 +1386,133 @@ class WorldBodyTests(unittest.TestCase):
             {"action": "rest", "resting": False},
         ):
             world.apply_command("a", {"action": "sleep", "sleeping": True})
-            self.assertTrue(world.view_snapshot("a", 3, 3)["sleeping"])
+            now += SLEEP_MIN_GAME_HOURS * HOUR
+            world.tick(now)
+            view = world.view_snapshot("a", 3, 3)
+            self.assertTrue(view["sleeping"])
+            self.assertEqual(view["sleepElapsed"], SLEEP_MIN_GAME_HOURS)
+            self.assertTrue(view["sleepCanWake"])
             with self.subTest(command=command):
                 world.apply_command("a", command)
-                self.assertFalse(world.view_snapshot("a", 3, 3)["sleeping"])
-                self.assertIsNone(world.view_snapshot("a", 3, 3)["sleepQuality"])
+                view = world.view_snapshot("a", 3, 3)
+                self.assertFalse(view["sleeping"])
+                self.assertEqual(view["sleepElapsed"], 0.0)
+                self.assertIs(view["sleepCanWake"], False)
+                self.assertIsNone(view["sleepQuality"])
+
+    def test_minimum_sleep_blocks_early_wake_and_physical_actions(self) -> None:
+        world = self._world()
+        world.tick(0.0)
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        world.tick(HOUR)
+        view = world.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 1.0)
+        self.assertIs(view["sleepCanWake"], False)
+
+        expected = "睡眠至少需要 4.0 游戏小时，还差 3.0 游戏小时"
+        revision = world.revision
+        body_before = world._bodies.require("a").to_payload()
+        with self.assertRaises(WorldError) as error:
+            world.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertEqual(str(error.exception), expected)
+        self.assertEqual(world.revision, revision)
+        self.assertEqual(world._bodies.require("a").to_payload(), body_before)
+
+        # Physical actions must not auto-wake first before the minimum.
+        for command in (
+            {"action": "move", "dx": 1, "dy": 0},
+            {"action": "interact"},
+            {"action": "use_item", "hand": "right", "slot": 0},
+            {"action": "rest", "resting": False},
+        ):
+            with self.subTest(command=command):
+                with self.assertRaises(WorldError) as error:
+                    world.apply_command("a", command)
+                self.assertEqual(str(error.exception), expected)
+                self.assertEqual(world.revision, revision)
+                self.assertEqual(
+                    world._bodies.require("a").to_payload(), body_before
+                )
+        view = world.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 1.0)
+        self.assertIs(view["sleepCanWake"], False)
+
+    def test_sleep_elapsed_is_idempotent_and_sleep_continues_past_minimum(self) -> None:
+        world = self._world()
+        world.tick(0.0)
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        world.tick(HOUR)
+        revision = world.revision
+        again = world.apply_command("a", {"action": "sleep", "sleeping": True})
+        self.assertTrue(again["result"]["sleeping"])
+        self.assertEqual(again["result"]["sleepElapsed"], 1.0)
+        self.assertIs(again["result"]["sleepCanWake"], False)
+        self.assertEqual(again["revision"], revision)
+
+        # At the minimum the actor stays asleep; nothing auto-wakes.
+        world.tick(SLEEP_MIN_GAME_HOURS * HOUR)
+        view = world.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], SLEEP_MIN_GAME_HOURS)
+        self.assertIs(view["sleepCanWake"], True)
+        # Sleeping may continue past the minimum until a manual wake.
+        world.tick(5.0 * HOUR)
+        view = world.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 5.0)
+        self.assertIs(view["sleepCanWake"], True)
+        woke = world.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertIs(woke["result"]["sleeping"], False)
+        self.assertEqual(woke["result"]["sleepElapsed"], 0.0)
+        self.assertIs(woke["result"]["sleepCanWake"], False)
+
+        # Awake wall time does not count, and starting sleep resets elapsed.
+        world.tick(9.0 * HOUR)
+        view = world.view_snapshot("a", 3, 3)
+        self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
+        world._bodies.require("a").sleep_elapsed = 2.0
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        view = world.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
+
+    def test_sleep_elapsed_persists_through_save_load(self) -> None:
+        world = self._world()
+        t0 = 1000.0
+        world.tick(t0)
+        world.apply_command("a", {"action": "sleep", "sleeping": True})
+        world.tick(t0 + 1.5 * HOUR)
+        world.save()
+        payload = read_save_payload(self.path)
+        self.assertEqual(payload["format"], 8)
+        self.assertTrue(payload["bodies"]["a"]["sleeping"])
+        self.assertAlmostEqual(payload["bodies"]["a"]["sleepElapsed"], 1.5)
+
+        loaded = World.load(self.path)
+        view = loaded.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertAlmostEqual(view["sleepElapsed"], 1.5)
+        self.assertIs(view["sleepCanWake"], False)
+        self.assertIsInstance(view["sleepQuality"], float)
+        with self.assertRaises(WorldError):
+            loaded.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertTrue(loaded.view_snapshot("a", 3, 3)["sleeping"])
+
+        # After load the first tick only anchors; sleeping elapsed then resumes.
+        loaded.tick(t0 + 1.5 * HOUR)
+        loaded.tick(t0 + 1.5 * HOUR + 2.5 * HOUR)
+        view = loaded.view_snapshot("a", 3, 3)
+        self.assertTrue(view["sleeping"])
+        self.assertAlmostEqual(view["sleepElapsed"], SLEEP_MIN_GAME_HOURS)
+        self.assertIs(view["sleepCanWake"], True)
+        woke = loaded.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertIs(woke["result"]["sleeping"], False)
+        self.assertEqual(woke["result"]["sleepElapsed"], 0.0)
 
     def test_downed_actor_is_woken_by_the_next_tick(self) -> None:
         world = self._world()
@@ -1252,12 +1521,16 @@ class WorldBodyTests(unittest.TestCase):
         body = world._bodies.require("a")
         body.strain = 100.0
         body.sleeping = True
+        body.sleep_elapsed = 2.5
         outcome = world.tick(1001.0)
         self.assertEqual(outcome["sleepingCleared"], 1)
         self.assertTrue(world.body_status("a")["downed"])
         self.assertFalse(body.sleeping)
+        self.assertEqual(body.sleep_elapsed, 0.0)
         view = world.view_snapshot("a", 3, 3)
         self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertIsNone(view["sleepQuality"])
 
     def test_legacy_format_8_body_and_flu_payloads_load_as_v11(self) -> None:
@@ -1272,7 +1545,7 @@ class WorldBodyTests(unittest.TestCase):
         payload = read_save_payload(self.path)
         self.assertEqual(payload["format"], 8)
         body_payload = payload["bodies"]["a"]
-        for key in ("reserve", "sleepDebt", "sleeping"):
+        for key in ("reserve", "sleepDebt", "sleeping", "sleepElapsed"):
             body_payload.pop(key)
         body_payload["conditions"][0].pop("febrile")
         write_save_payload(self.path, payload)
@@ -1282,9 +1555,13 @@ class WorldBodyTests(unittest.TestCase):
         self.assertEqual(body.reserve, RESERVE_MAX)
         self.assertEqual(body.sleep_debt, 0.0)
         self.assertFalse(body.sleeping)
+        self.assertEqual(body.sleep_elapsed, 0.0)
         self.assertTrue(body.flu.febrile)
         self.assertEqual(body.flu.name, "流感")
-        self.assertFalse(loaded.view_snapshot("a", 3, 3)["sleeping"])
+        view = loaded.view_snapshot("a", 3, 3)
+        self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
 
     def test_zero_health_downs_actor_and_blocks_commands_then_recovers(self) -> None:
         # The injected RNG always fails the opportunistic flu roll, so this
@@ -1445,6 +1722,7 @@ class WorldBodyTests(unittest.TestCase):
                 "reserve",
                 "sleepDebt",
                 "sleeping",
+                "sleepElapsed",
             },
         )
 
@@ -1464,6 +1742,8 @@ class WorldBodyTests(unittest.TestCase):
         rejected(lambda item: item["bodies"]["a"].update({"reserve": 101.0}))
         rejected(lambda item: item["bodies"]["a"].update({"sleepDebt": 25.0}))
         rejected(lambda item: item["bodies"]["a"].update({"sleeping": "yes"}))
+        rejected(lambda item: item["bodies"]["a"].update({"sleepElapsed": -0.1}))
+        rejected(lambda item: item["bodies"]["a"].update({"sleepElapsed": "1.5"}))
         rejected(lambda item: item.update({"format": 7}))
         rejected(lambda item: item.update({"format": 7, "bodies": {}}))
         rejected(lambda item: item["bodies"]["a"].update({"conditions": [{"key": "wound"}]}))

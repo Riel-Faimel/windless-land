@@ -19,10 +19,15 @@ There are still exactly five visible needs.  Survival model v1.1 adds two
   the hidden ``reserve`` (0..100, starts full) drains only once satiety is low
   and is the only hunger pool that can cause health strain once depleted;
 * sleep: hidden ``sleepDebt`` (game hours, 0..24) plus a persistent
-  ``sleeping`` flag.  Awake time builds debt; sleeping clears it at
-  ``sleep_quality * 1.0`` per game hour.  High debt causes drowsiness and
-  lowers the energy recovery rate/ceiling.  ``sleeping`` lives in the body
-  state (the World command is ``{"action": "sleep", "sleeping": bool}``).
+  ``sleeping`` flag and ``sleepElapsed`` (game hours slept in the current
+  sleep, public through the World's top-level ``sleepElapsed``).  Awake time
+  builds debt; sleeping clears it at ``sleep_quality * 1.0`` per game hour.
+  High debt causes drowsiness and lowers the energy recovery rate/ceiling.
+  ``sleeping`` lives in the body state (the World command is
+  ``{"action": "sleep", "sleeping": bool}``).  Sleep runs for at least
+  ``SLEEP_MIN_GAME_HOURS`` before it can be ended and restores energy at
+  ``SLEEP_ENERGY_RECOVERY_PER_HOUR * sleep_quality`` per game hour (not via
+  the awake health multiplier).
 
 ``energy`` remains the visible 精力 / short-term fatigue need, NOT a calorie
 pool.  There is no attention value or attention penalty anywhere in this
@@ -48,13 +53,13 @@ anchor.
 
 Compatibility (format 8 / API v6, unchanged)
 --------------------------------------------
-``to_payload`` always writes the v1.1 fields (``reserve``, ``sleepDebt``,
-``sleeping`` on the body, ``febrile`` on the flu condition).  ``from_payload``
-still loads older format-8 bodies that lack them, using defaults
-``reserve=100``, ``sleepDebt=0``, ``sleeping=False`` and ``febrile=True`` (old
-saves always modelled the febrile flu).  Unknown/extra keys are still rejected
-strictly; only the newly added keys are optional, and only because older
-format-8 payloads predate them.
+``to_payload`` always writes the v1.1/v1.2 fields (``reserve``, ``sleepDebt``,
+``sleeping``, ``sleepElapsed`` on the body, ``febrile`` on the flu condition).
+``from_payload`` still loads older format-8 bodies that lack them, using
+defaults ``reserve=100``, ``sleepDebt=0``, ``sleeping=False``,
+``sleepElapsed=0.0`` and ``febrile=True`` (old saves always modelled the
+febrile flu).  Unknown/extra keys are still rejected strictly; only the newly
+added keys are optional, and only because older format-8 payloads predate them.
 
 The flu condition is deterministic for a given world seed, actor id and saved
 ``fluChecks`` counter.  :class:`BodyStore` accepts an ``rng_factory`` so tests
@@ -158,6 +163,13 @@ SLEEP_DEBT_SEVERE_HOURS = 18.0
 #: Fraction of energy recovery / points of energy ceiling lost at 24 h debt.
 SLEEP_DEBT_RECOVERY_PENALTY = 0.6
 SLEEP_DEBT_ENERGY_CEILING_PENALTY = 25.0
+#: Minimum continuous sleep in game hours (4 real minutes at 60 s per hour).
+#: Sleeping cannot be ended by wake commands or physical actions before this.
+SLEEP_MIN_GAME_HOURS = 4.0
+#: Debt-free healthy sleep restores this much energy per game hour at quality
+#: 1.0: 30/h (720/day).  This is a separate rate, not the awake health-scaled
+#: recovery multiplied by 1.5; low hidden health does not slow it down.
+SLEEP_ENERGY_RECOVERY_PER_HOUR = 30.0
 #: sleep_quality(environment) = base + dry + warm - cold - snow - wet - damp.
 SLEEP_QUALITY_BASE = 0.80
 SLEEP_QUALITY_DRY_BONUS = 0.20
@@ -166,9 +178,8 @@ SLEEP_QUALITY_COLD_PENALTY = 0.25
 SLEEP_QUALITY_SNOW_PENALTY = 0.25
 SLEEP_QUALITY_WET_PENALTY = 0.40
 SLEEP_QUALITY_DAMP_PENALTY = 0.10
-#: Sleeping still ticks; these scale energy recovery and the baseline drain
-#: (on top of the sleep-quality and sleep-debt modifiers).
-SLEEP_ENERGY_RECOVERY_MULTIPLIER = 1.5
+#: Sleeping still ticks; this halves the baseline (and exposure) energy drain.
+#: Energy recovery while sleeping uses SLEEP_ENERGY_RECOVERY_PER_HOUR above.
 SLEEP_ENERGY_DECAY_MULTIPLIER = 0.5
 
 # --- campfire warmth and rest recovery ---------------------------------------
@@ -332,7 +343,9 @@ _CONDITION_OPTIONAL_KEYS = frozenset({"febrile"})
 _BODY_PAYLOAD_KEYS = frozenset(
     {"needs", "conditions", "strain", "susceptibility", "fluChecks"}
 )
-_BODY_OPTIONAL_KEYS = frozenset({"reserve", "sleepDebt", "sleeping"})
+_BODY_OPTIONAL_KEYS = frozenset(
+    {"reserve", "sleepDebt", "sleeping", "sleepElapsed"}
+)
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -549,6 +562,8 @@ class BodyState:
     sleep_debt: float = 0.0
     #: Persistent sleeping flag; sleeping and World ``resting`` are exclusive.
     sleeping: bool = False
+    #: Game hours slept in the current sleep; reset on wake and on a new sleep.
+    sleep_elapsed: float = 0.0
     #: Hidden damage accumulator; health is ``100 - strain``.
     strain: float = 0.0
     #: Accumulated cold/fatigue exposure waiting for an infection roll.
@@ -570,6 +585,11 @@ class BodyState:
     def downed(self) -> bool:
         """True at the health-0 boundary (downed, no respawn this round)."""
         return self.health <= 0.0
+
+    @property
+    def sleep_can_wake(self) -> bool:
+        """True only while sleeping for at least ``SLEEP_MIN_GAME_HOURS``."""
+        return self.sleeping and self.sleep_elapsed >= SLEEP_MIN_GAME_HOURS
 
     def signature(self) -> tuple[Any, ...]:
         """Everything that makes the persisted state observably different."""
@@ -593,6 +613,7 @@ class BodyState:
             self.reserve,
             self.sleep_debt,
             self.sleeping,
+            self.sleep_elapsed,
             self.strain,
             self.susceptibility,
             self.flu_checks,
@@ -698,6 +719,7 @@ class BodyState:
             "reserve": self.reserve,
             "sleepDebt": self.sleep_debt,
             "sleeping": self.sleeping,
+            "sleepElapsed": self.sleep_elapsed,
         }
 
     @classmethod
@@ -754,6 +776,12 @@ class BodyState:
         sleeping = payload.get("sleeping", False)
         if not isinstance(sleeping, bool):
             raise ValueError("sleeping must be a boolean")
+        # v1.2 field: optional only so older format-8 bodies still load.
+        sleep_elapsed = _finite_number(
+            payload.get("sleepElapsed", 0.0), "sleepElapsed"
+        )
+        if sleep_elapsed < 0:
+            raise ValueError("sleepElapsed must not be negative")
         return cls(
             hydration=needs["hydration"],
             nutrition=needs["nutrition"],
@@ -763,6 +791,7 @@ class BodyState:
             reserve=reserve,
             sleep_debt=sleep_debt,
             sleeping=sleeping,
+            sleep_elapsed=sleep_elapsed,
             strain=strain,
             susceptibility=susceptibility,
             flu_checks=flu_checks,
@@ -808,6 +837,15 @@ class BodyState:
             self.energy,
             self.morale,
         )
+
+
+def sleep_minimum_message(body: BodyState) -> str:
+    """Readable Chinese error while the minimum sleep is not yet reached."""
+    remaining = max(0.0, SLEEP_MIN_GAME_HOURS - body.sleep_elapsed)
+    return (
+        f"睡眠至少需要 {SLEEP_MIN_GAME_HOURS:.1f} 游戏小时，"
+        f"还差 {remaining:.1f} 游戏小时"
+    )
 
 
 # --------------------------------------------------------------------- simulation
@@ -911,6 +949,9 @@ def _advance_chunk(
 
     # --- sleep debt (game hours): awake grows, sleeping clears by quality ---
     if sleeping:
+        # Only sleeping time counts toward the minimum sleep duration; the
+        # same chunk hours drive debt, needs and energy below.
+        body.sleep_elapsed += hours
         body.sleep_debt = max(
             0.0,
             body.sleep_debt - quality * SLEEP_DEBT_CLEAR_PER_HOUR * hours,
@@ -971,16 +1012,24 @@ def _advance_chunk(
     debt_ratio = body.sleep_debt / SLEEP_DEBT_MAX_HOURS
     recovery = 0.0
     if body.hydration >= COMFORT_THRESHOLD and body.nutrition >= COMFORT_THRESHOLD:
-        recovery = ENERGY_RECOVERY_PER_DAY * (0.25 + 0.75 * body.health / 100.0)
+        if sleeping:
+            # Sleep is its own strong recovery path: quality-driven and
+            # deliberately independent of hidden health (low health must not
+            # throttle it).  Per day = hourly rate * 24 * quality.
+            recovery = SLEEP_ENERGY_RECOVERY_PER_HOUR * 24.0 * quality
+        else:
+            # Awake / campfire rest keeps the health-scaled formula.
+            recovery = ENERGY_RECOVERY_PER_DAY * (
+                0.25 + 0.75 * body.health / 100.0
+            )
         if phase == "incubating":
             recovery *= 0.75
         elif phase == "symptomatic":
             recovery = 0.0
         elif phase == "recovering":
             recovery *= 0.5
-        if sleeping:
-            recovery *= SLEEP_ENERGY_RECOVERY_MULTIPLIER * quality
-        elif resting:
+        # ``resting`` is False while sleeping, so this only affects R rest.
+        if resting:
             recovery *= REST_ENERGY_RECOVERY_MULTIPLIER
         # High sleep debt lowers both the recovery rate and its ceiling.
         recovery *= 1.0 - SLEEP_DEBT_RECOVERY_PENALTY * debt_ratio
@@ -1172,6 +1221,8 @@ class BodyStore:
                 "reserve": _round2(body.reserve),
                 "sleepDebt": _round2(body.sleep_debt),
                 "sleeping": body.sleeping,
+                "sleepElapsed": _round2(body.sleep_elapsed),
+                "sleepCanWake": body.sleep_can_wake,
                 "anchored": body.anchor is not None,
             }
         )
@@ -1478,6 +1529,8 @@ __all__ = [
     "REST_STRAIN_RECOVERY_MULTIPLIER",
     "SNOW_TERRAIN_KEYS",
     "SLEEP_DEBT_MAX_HOURS",
+    "SLEEP_ENERGY_RECOVERY_PER_HOUR",
+    "SLEEP_MIN_GAME_HOURS",
     "WET_TERRAIN_KEYS",
     "advance_body_state",
     "effective_move_steps",
@@ -1485,5 +1538,6 @@ __all__ = [
     "hypothermia_stage",
     "move_effort_multiplier",
     "move_step_factor",
+    "sleep_minimum_message",
     "sleep_quality",
 ]

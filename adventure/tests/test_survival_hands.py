@@ -575,29 +575,54 @@ class RestAndBodyIntegrationTests(SurvivalHandsTestCase):
         self._plain_ground(world)
         view = world.view_snapshot("a", 5, 5)
         self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertIsNone(view["sleepQuality"])
 
         # Anywhere: sleeping does not require a campfire.
         slept = world.apply_command("a", {"action": "sleep", "sleeping": True})
         self.assertEqual(slept["result"]["sleeping"], True)
+        self.assertEqual(slept["result"]["sleepElapsed"], 0.0)
+        self.assertIs(slept["result"]["sleepCanWake"], False)
         view = world.view_snapshot("a", 5, 5)
         self.assertTrue(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertGreaterEqual(view["sleepQuality"], 0.0)
         self.assertLessEqual(view["sleepQuality"], 1.0)
         self.assertFalse(view["resting"])
         self.assertTrue(world.observation_snapshot("a", 2)["sleeping"])
+        self.assertEqual(world.observation_snapshot("a", 2)["sleepElapsed"], 0.0)
+        self.assertIs(
+            world.observation_snapshot("a", 2)["sleepCanWake"], False
+        )
         self.assertEqual(
             world.observation_snapshot("a", 2)["sleepQuality"], view["sleepQuality"]
         )
 
-        # ``rest`` wakes first and then runs normally: without a fire it is
-        # denied, but the actor is awake.
+        # Before the minimum, ``rest`` is refused without waking the actor.
+        with self.assertRaises(WorldError) as error:
+            world.apply_command("a", {"action": "rest", "resting": True})
+        self.assertIn("睡眠至少需要 4.0 游戏小时", str(error.exception))
+        self.assertTrue(world.view_snapshot("a", 5, 5)["sleeping"])
+
+        # After 4 game hours ``rest`` wakes first and then runs normally:
+        # without a fire it is denied, but the actor is awake.
+        start = self.clock.value
+        world.tick(start)
+        world.tick(start + 4.0 * HOUR)
+        self.assertIs(
+            world.view_snapshot("a", 5, 5)["sleepCanWake"], True
+        )
         denied = world.apply_command("a", {"action": "rest", "resting": True})
         self.assertEqual(
             denied["result"], {"resting": False, "reason": "campfire_required"}
         )
-        self.assertFalse(world.view_snapshot("a", 5, 5)["sleeping"])
-        self.assertIsNone(world.view_snapshot("a", 5, 5)["sleepQuality"])
+        view = world.view_snapshot("a", 5, 5)
+        self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
+        self.assertIsNone(view["sleepQuality"])
 
         # With a fire: rest then sleep switches cleanly (mutually exclusive).
         self._build_campfire(world)
@@ -609,10 +634,17 @@ class RestAndBodyIntegrationTests(SurvivalHandsTestCase):
         view = world.view_snapshot("a", 5, 5)
         self.assertTrue(view["sleeping"])
         self.assertFalse(view["resting"])
-        # Waking again does not resume resting.
+        # An early manual wake fails cleanly and leaves the actor asleep.
+        with self.assertRaises(WorldError):
+            world.apply_command("a", {"action": "sleep", "sleeping": False})
+        self.assertTrue(world.view_snapshot("a", 5, 5)["sleeping"])
+        # Waking after another 4 game hours does not resume resting.
+        world.tick(start + 4.0 * HOUR + 4.0 * HOUR)
         world.apply_command("a", {"action": "sleep", "sleeping": False})
         view = world.view_snapshot("a", 5, 5)
         self.assertFalse(view["sleeping"])
+        self.assertEqual(view["sleepElapsed"], 0.0)
+        self.assertIs(view["sleepCanWake"], False)
         self.assertFalse(view["resting"])
         self.assertIsNone(view["sleepQuality"])
 

@@ -44,7 +44,12 @@ from .accounts import (
     AccountStore,
     validate_password,
 )
-from .body import BodyEnvironment, BodyStore, sleep_quality
+from .body import (
+    BodyEnvironment,
+    BodyStore,
+    sleep_minimum_message,
+    sleep_quality,
+)
 from . import chat as chat_module
 from .chat import ChatLog, ChatMessage
 from .creatures import Creature
@@ -1935,9 +1940,13 @@ class World:
         """Handle ``{"action": "sleep", "sleeping": true|false}``.
 
         Anyone not downed may sleep anywhere: no campfire is required.  The
-        sleeping flag lives in the persistent body state.  Starting to sleep
-        clears ``resting`` (the two are mutually exclusive); waking never
-        changes the campfire ``resting`` flag.
+        sleeping flag and ``sleepElapsed`` live in the persistent body state.
+        Starting to sleep clears ``resting`` (the two are mutually exclusive)
+        and resets ``sleepElapsed``; sleeping while already asleep is
+        idempotent and keeps the elapsed time.  Waking requires at least
+        ``SLEEP_MIN_GAME_HOURS`` slept, then resets ``sleepElapsed`` and never
+        changes the campfire ``resting`` flag.  An early wake request fails
+        with ``WorldError`` and leaves the actor asleep.
         """
         allowed = {"action", "sleeping"}
         unknown = set(command) - allowed
@@ -1959,15 +1968,25 @@ class World:
                 changed = True
             if not body.sleeping:
                 body.sleeping = True
+                body.sleep_elapsed = 0.0
                 changed = True
         elif body.sleeping:
+            if not body.sleep_can_wake:
+                raise WorldError(sleep_minimum_message(body))
             body.sleeping = False
+            body.sleep_elapsed = 0.0
             changed = True
         if changed:
             self._bump_revision(1)
             self._dirty = True
             self.save()
-        result: dict[str, Any] = {"sleeping": body.sleeping}
+        result: dict[str, Any] = {
+            "sleeping": body.sleeping,
+            "sleepElapsed": (
+                round(body.sleep_elapsed, 2) if body.sleeping else 0.0
+            ),
+            "sleepCanWake": body.sleep_can_wake,
+        }
         if body.sleeping:
             result["sleepQuality"] = round(
                 self._sleep_quality_for(actor), 3
@@ -2161,6 +2180,7 @@ class World:
         if body is None or not body.sleeping:
             return False
         body.sleeping = False
+        body.sleep_elapsed = 0.0
         self._bump_revision(1)
         self._dirty = True
         return True
@@ -2333,13 +2353,14 @@ class World:
             if body_changes:
                 self._bump_revision(body_changes)
             # A downed (terminal) actor cannot keep sleeping: the next tick
-            # clears the persistent flag.  Sleeping itself never pauses the
-            # body tick above.
+            # clears the persistent flag and sleepElapsed.  Sleeping itself
+            # never pauses the body tick above and never auto-wakes.
             sleeping_cleared = 0
             for actor in visible_actors:
                 body = self._bodies.get(actor.actor_id)
                 if body is not None and body.sleeping and body.downed:
                     body.sleeping = False
+                    body.sleep_elapsed = 0.0
                     sleeping_cleared += 1
             if sleeping_cleared:
                 self._bump_revision(sleeping_cleared)
@@ -2432,11 +2453,14 @@ class World:
         (from/fromIndex/to/toIndex). The command envelope is the same for every
         actor kind and every controller.
 
-        Sleeping never blocks an ordinary action: ``move``, ``interact``,
-        ``use_item`` and ``rest`` first wake the actor (clearing the persistent
-        sleeping flag) and then execute normally.  ``say``, ``inventory`` and
-        ``inventory_move`` leave the sleeping flag untouched.  A downed actor
-        may not act at all (the usual downed guard below).
+        Sleeping blocks physical actions (``move``, ``interact``,
+        ``use_item`` and ``rest``) until the minimum sleep duration has been
+        reached; early attempts raise ``WorldError`` and leave the actor
+        asleep.  After that minimum these actions first wake the actor
+        (clearing the persistent sleeping flag and elapsed time) and then
+        execute normally.  ``say``, ``inventory`` and ``inventory_move``
+        leave the sleeping flag untouched.  A downed actor may not act at all
+        (the usual downed guard below).
         """
         if not isinstance(command, Mapping):
             raise ValueError("command must be an object")
@@ -2451,6 +2475,16 @@ class World:
                 raise WorldError(
                     f"Actor {actor_id!r} is downed and cannot act."
                 )
+            # Do not auto-wake for physical actions before the minimum sleep
+            # duration has elapsed; the actor stays asleep and unchanged.
+            sleeping_body = self._bodies.get(actor_id)
+            if (
+                action in ("move", "interact", "use_item", "rest")
+                and sleeping_body is not None
+                and sleeping_body.sleeping
+                and not sleeping_body.sleep_can_wake
+            ):
+                raise WorldError(sleep_minimum_message(sleeping_body))
             # Ordinary physical actions wake a sleeping actor before they run.
             if action in ("move", "interact", "use_item", "rest"):
                 if self._wake_actor(actor_id):
@@ -2684,6 +2718,9 @@ class World:
             tiles, walkable = self._rect_tiles(x0, y0, view_width, view_height)
             center_body = self._bodies.require(center.actor_id)
             sleeping = bool(center_body.sleeping)
+            sleep_elapsed = (
+                round(center_body.sleep_elapsed, 2) if sleeping else 0.0
+            )
             sleep_quality_value = (
                 round(self._sleep_quality_for(center), 3) if sleeping else None
             )
@@ -2706,6 +2743,8 @@ class World:
                 "body": self._bodies.public_snapshot(center.actor_id),
                 "resting": center.actor_id in self._resting,
                 "sleeping": sleeping,
+                "sleepElapsed": sleep_elapsed,
+                "sleepCanWake": center_body.sleep_can_wake,
                 "sleepQuality": sleep_quality_value,
                 "campfires": self._campfires_payload(x0, y0, x1, y1),
                 "entities": [
@@ -2763,6 +2802,8 @@ class World:
             campfires_payload: list[dict[str, Any]] = []
             resting = False
             sleeping = False
+            sleep_elapsed = 0.0
+            sleep_can_wake = False
             sleep_quality_value: float | None = None
             if center is not None:
                 width = radius * 2 + 1
@@ -2801,6 +2842,10 @@ class World:
                 resting = center.actor_id in self._resting
                 center_body = self._bodies.get(center.actor_id)
                 sleeping = bool(center_body is not None and center_body.sleeping)
+                if center_body is not None:
+                    sleep_can_wake = center_body.sleep_can_wake
+                    if sleeping:
+                        sleep_elapsed = round(center_body.sleep_elapsed, 2)
                 if sleeping:
                     sleep_quality_value = round(
                         self._sleep_quality_for(center), 3
@@ -2839,6 +2884,8 @@ class World:
                     resting if center is not None else None
                 ),
                 "sleeping": sleeping,
+                "sleepElapsed": sleep_elapsed,
+                "sleepCanWake": sleep_can_wake,
                 "sleepQuality": sleep_quality_value,
                 "campfires": campfires_payload,
                 "entities": entities_payload,
