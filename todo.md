@@ -1,7 +1,17 @@
 # Windless Land 交接 TODO
 
-> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（代码生成图）均已完成并合入 main 并同步 origin**；外部 Kenney 素材试用后因分辨率偏低、和人物画风不一致，已按用户要求弃用并恢复原先的代码生成外观。旧格式兼容代码与旧存档已清除；用户明确不要任务/目标/成长循环，也不要内置 NPC；设计气质是去任务化的荒原/遗迹探索，荒凉不等于沙漠，也不做整体美术重做。
+> 状态：**P0–P9、C++20 native 加速、账号多人、经度/纬度/季节昼夜、独立结构层、苔原/雪地/河滩、PNG 精灵管线（代码生成图）、生存版 v1（地理环境/身体与流感/双手物品/UI/插件）均已完成并合入本地 main**；本地 main 领先 origin，待用户用 VS Code 同步（命令行 push 遇 `SEC_E_NO_CREDENTIALS`）。外部 Kenney 素材已按用户要求弃用并恢复代码生成外观。设计气质仍是去任务化荒原/遗迹探索，不加任务/目标循环，也不加内置 NPC。
 > 用户环境有 GHC，但已决定**不引入 Haskell/惰性求值**，保持纯 Python。不要擅自杀掉用户启动的游戏进程，也不要在没有明确必要时反复跑全量测试。
+
+## 2026-12-24 生存版 v1（已合入本地 main）
+
+- **地理环境**（`geo-climate`）：`FieldSample.solar_energy` = 年平均晴天太阳能量（kWh/m²/day，由地轴倾角/太阳高度积分，按 y 缓存）；温度 → 温度梯度风 → 海面水汽输送/地形抬升 → 湿度，旧纬度 plateau 温度不再驱动 `ClimateField`。**不做反馈环**。
+- **地形/树**（`terrain-habitats`、`forest-density`）：草地温度 ≥0.45（软边 0.40），越界 `membership==0`；苔原/雪地/河滩用太阳能导出的温度/湿度范围；有 156 项地形测试和覆盖测试。树改为 环境适宜度 × 低频森林覆盖度，寒带用针叶变体（1/3）、温带阔叶（0/2），雪地无树、苔原仅稀疏针叶。
+- **身体与病况**（`body-flu`）：五项可见值 hydration/nutrition/bodyTemperatureC/energy/morale；隐藏 `health`（不进入任何快照/UI/插件文本）影响移动有效步数、精力消耗、恢复和 downed；`flu`（感冒）潜伏 1–4 日、症状期 3–7 日、恢复 1–3 日，无传染/伤口/中毒；离线/隐藏暂停且不补算。`SAVE_FORMAT=8`、`API_VERSION=6`。
+- **双手与物品**（`hands-items`）：`right_hand` 3 + `left_hand` 3 + `backpack` 27；物品花簇/树莓/枯枝；E 依次采集、树旁拾枯枝（每树 120s 冷却）、接淡水喝水；`use_item` 吃树莓/用花簇/用 3 枯枝搭篝火；`rest` 在火边 2 格内休息；campfires/resting/twig cooldowns 持久化，篝火 480s。
+- **UI/插件**（`client-ui`、`ai-plugin`）：1–3 选右手、Ctrl+1–3 选左手、F/Ctrl+F 使用对应手、E 交互、R 休息、H 开关左上身体面板；收起只显示症状行。顶栏地图/区块边界按钮移除，M/C 保留；底部双手栏、篝火绘制、状态解析。插件 API v6、`adventure_use_item`、`adventure_rest`、新容器枚举、body 文本（不含 health）；插件测试 162 通过。
+- **验证/状态**：各子任务定向测试通过（geo 92、terrain 156、forest 109、body 18 + 相关 54、hands 98 中 1 个旧 tile 99 测试已由 lead 修正、client 28 + inventory_ui 15 + targeted UI 41、plugin 162；UI 全量 77 中 1 个旧 6×4 断言已由 lead 修正）。lead 在最终合并后的组合测试因沙箱临时目录写权限 + 提权被拒未跑完；等用户/更高权限复核。
+- **存档决定**：format 7 不迁移（旧世界需新开）；未确认是否要补 Riel 旧世界迁移。记录文档 `docs/terrain-taxonomy.md`（下次改地形的基底/群落/聚集定义与独立模块化）和 `docs/character-rig.md`（以后做轻量 2D 骨架/换皮，本轮不做）。
 
 ## 2026-12-23 回退：外部 Kenney 素材弃用，恢复代码生成 PNG
 

@@ -27,10 +27,10 @@
 
 ## 地形生成（terrain-v2）
 
-地形代码集中在 [`adventure/terrain/`](terrain/)。当前唯一注册的 generator 是 `terrain-v2`：世界从单一根熵派生板块场，再由板块场派生高程、坡度和气候，最后由高程、有效水分源强和 D8 汇流得到 flow。所有字段都是世界坐标上的纯函数，按需采样，地图无限延伸。分层、参数、算法和限制见 [`terrain/README.md`](terrain/README.md)，模型依据和文献见 [`terrain/LITERATURE.md`](terrain/LITERATURE.md)。
+地形代码集中在 [`adventure/terrain/`](terrain/)。当前唯一注册的 generator 是 `terrain-v2`：世界从单一根熵派生板块场和高程，再按单向气候链 **年平均太阳能量 → 温度（海拔与海陆热力）→ 温度梯度风 → 海面水汽输送/地形抬升 → 湿度** 得到 `FieldSample.solar_energy`、`temperature`、`wind_x/wind_y`、`humidity` 等场，最后由高程、有效水分源强和 D8 汇流得到 flow。所有字段都是世界坐标上的纯函数，按需采样，地图无限延伸。**本轮不做气候反馈环。** 分层、参数、算法和限制见 [`terrain/README.md`](terrain/README.md)，模型依据和文献见 [`terrain/LITERATURE.md`](terrain/LITERATURE.md)。
 
 - 九种地形：草地（id 0，可走）、河流（id 1，不可走）、湿地（id 2，可走）、小溪（id 3，可走）、江（id 4，不可走）、海洋（id 5，不可走）、苔原（id 6，可走）、雪地（id 7，可走）、河滩（id 8，可走）。河、湿地、小溪、江共享水系统地形基类。
-- 苔原/雪地/河滩是独立的地形模块：苔原在寒冷带，雪地在更冷的冻结带/雪线，河滩是低洼湿润、与水流相邻的沙砾沉积带的近似；它们通过同一个 `TerrainSpec`/`TerrainModule` 协议注册，不改变地形生成器的架构。真正的临河栅格邻接目前无法由纯字段生境带精确表达，河滩只是场条件近似。
+- 苔原/雪地/河滩是独立的地形模块：每个模块声明自己的能量/温度/湿度/地形生境范围，样本不在范围内时 `membership == 0`，候选在 claim 前直接跳过。草地只接受温度 ≥0.45（软边至 0.40），寒冷/极地不再由草地占格；苔原/雪地/河滩用同一套太阳能量导出的温度和湿度场。真正的临河栅格邻接目前无法由纯字段生境带精确表达，河滩只是场条件近似。
 - 生成器按单元格选择地形：每个候选的 claim 由生境带成员、`base_weight`、区块邻域 `integrity` 和邻格 `local_integrity` 支持相乘得到；支持值只从纯字段函数采样，不读取已生成区块。候选两两按相合性做共享/排他仲裁，最终每格仍只有一种地形。
 - 不再按区块计算整体性、相合性组成或出现概率，也不存在区块生成顺序依赖。旧 `terrain-v1` 世界和迁移工具已删除，运行时只接受 `terrain-v2`。
 - 预览使用 `python -m adventure.terrain.tools.preview`。
@@ -89,7 +89,7 @@
 - 客户端 `RemoteWorld.solar` 解析为 `SolarSnapshot | None`，缺失或非法 `solar` 的 mock/旧状态视为 `None` 且不影响其他状态；`fetch_map()` 仍返回原始 state。`RemoteWorld.solar_at(x)` / `daylight_at(x)` 可在最近一次快照的同一 epoch、同一纬度对任意 x 重采样。
 - 桌面 UI 不等待世界 revision 或网络变化：`MainWindow` 顶栏紧凑 `solar_label` 芯片（例如 `太阳时 12:34 · 昼`；`暮` 为晨昏，`夜` 为夜）的提示说明经度、每宏观区域列 1 太阳时、24 分钟一昼夜、23.44° 黄赤交角、365.2422 游戏日一年，并动态显示当前位置的纬度、太阳赤纬与昼长；专用 0.5 秒计时器推动标签与重绘，关闭窗口时停止。主画布在绘制完地形/景物/角色等最上层按每个可见世界 x 的白昼计算 28 段水平半透明夜色渐变（低饱和冷蓝灰、峰值 alpha 128，白昼为 0，晨昏平滑）；所有列复用快照的同一纬度与季节，不是整张统一的全局开关。地图窗口在标记下方对地图矩形用同一规则着色，并在信息标签追加太阳时/时段、纬度与昼长；其计时器在关闭时停止。没有 `solar` 的假世界不显示芯片、不染色、不报错。本次只在已有画面上叠加夜色和太阳时，不改变现有地形/美术风格，不做整体美术重做。
 
-## 服务端 API v5
+## 服务端 API v6
 
 普通世界、controller、命令和生态路由需要 `Authorization: Bearer <token>`；host token 来自会话文件，actor token 来自 `/api/controllers` 或账号登录。`/api/accounts/register`、`login`、`resume` 不需要 host token；`logout`、`heartbeat` 使用 controller token。账号角色不能用 host `/api/controllers` 抢占或 `reuse`。
 
@@ -98,8 +98,8 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/world` | 世界元数据和全部角色 |
-| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`/`structures`、最近可见 `chat`、该角色的 `inventory` 和按请求派生的顶层 `solar` |
-| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`/`structures`、最近可见 `chat`、该角色的 `inventory` 和顶层 `solar`（无中心角色时为 `null`） |
+| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`/`structures`/`campfires`、最近可见 `chat`、该角色的 `inventory`、`body`、`resting` 和按请求派生的顶层 `solar` |
+| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`/`structures`/`campfires`、最近可见 `chat`、该角色的 `inventory`、`body`、`resting` 和顶层 `solar`（无中心角色时为 `null`） |
 | `GET /api/world/ecology` | 只读生态调试摘要（`EcologyManager.debug_summary()`；host/controller 均可，受世界头守卫）；不触发模拟、登记兴趣或写盘 |
 | `POST /api/controllers` | 领取或创建角色，返回 controller token |
 | `POST /api/controllers/release` | 释放 controller |
@@ -108,34 +108,44 @@
 | `POST /api/accounts/resume` | 用持久 `resumeToken` 自动恢复；返回同一 token 和新的 controller |
 | `POST /api/accounts/logout` | controller 登出：立即隐藏角色、撤销 controller 和 resumeToken |
 | `POST /api/accounts/heartbeat` | controller 心跳；已隐藏的账号角色可在此恢复 |
-| `POST /api/actors/<actorId>/commands` | 对 controller 自己的角色执行 `move` / `say` / `interact` / `inventory` / `inventory_move` |
+| `POST /api/actors/<actorId>/commands` | 对 controller 自己的角色执行 `move` / `say` / `interact` / `inventory` / `inventory_move` / `use_item` / `rest` |
 | `POST /api/shutdown` | 仅 host token 可用的本地停服 |
 
 `POST /api/controllers` 的字段：`kind`（必填）、`actorId`、`reuse`、`name`、`spawnNearActorId`、`rename`、`force`。`actorId` 与 `reuse` 不能同时使用；`rename` 只能和 `actorId` 一起使用。controller 只能读取和命令自己的角色；host token 可以读取任意角色，但不能直接命令角色，也不能领取账号角色（显式 actorId 返回 `403 ACCOUNT_REQUIRED`，`reuse` 跳过账号角色）。
 
 账号成功响应包含 `ok`、`token`、`controllerId`、`resumeToken`、`resumeRevision`、`actor`、`created`、`reclaimed`、`worldId`、`worldName`、`generator`、`seed`、`revision`、`apiVersion`。`register` 返回 201；`login`/`resume` 返回 200。`resumeRevision` 在 register（=1）、密码 login、logout 时递增；`resume` 成功不递增也不轮换 `resumeToken`（固定 token 多对话安全），但总会签发新 controller 并撤销旧 controller。下一次密码 login 才轮换 resumeToken。账号错误码：`403 INVALID_JOIN_CODE`、`409 ACCOUNT_EXISTS`、`401 INVALID_CREDENTIALS`、`401 INVALID_RESUME_TOKEN`、`403 ACCOUNT_REQUIRED`；隐藏账号的普通 controller 请求返回 `409 ACCOUNT_OFFLINE`，`heartbeat` 可恢复。请求字段缺失/未知为 `400 INVALID_REQUEST`。
 
-会话文件包含 `apiVersion: 5`、`capabilities`、`host`、`port`、host token、`joinCode`（每次 server 启动随机，`--join-code` 可固定）、`presenceGraceSeconds`（默认 30，`--presence-grace-seconds` 可配置）、`controllerTtlSeconds`、`worldId`、`worldName`、`generator`、`seed` 等字段。`--host` 默认 `127.0.0.1`，也支持 `0.0.0.0` 绑定；session 写实际 host。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。公开 `actors` 列表不包含隐藏账号角色；视野和观察快照顶层仍带中心角色的 `inventory`、最近可见 `chat`、可见的 `entities`/`creatures` 列表和派生的 `solar`。
+会话文件包含 `apiVersion: 6`、`capabilities`、`host`、`port`、host token、`joinCode`（每次 server 启动随机，`--join-code` 可固定）、`presenceGraceSeconds`（默认 30，`--presence-grace-seconds` 可配置）、`controllerTtlSeconds`、`worldId`、`worldName`、`generator`、`seed` 等字段。`--host` 默认 `127.0.0.1`，也支持 `0.0.0.0` 绑定；session 写实际 host。世界快照和视野快照也带有 `generator`，客户端据此选择对应地形的显示定义。公开 `actors` 列表不包含隐藏账号角色；视野和观察快照顶层仍带中心角色的 `inventory`、`body`、`resting`，以及最近可见 `chat`、可见的 `entities`/`creatures`/`campfires` 列表和派生的 `solar`。
 
-## 物品栏、采集与花丛再生
+## 生存状态、病况与离线
 
-- **物品栏**：所有人类和 AI 角色都有相同的 9 格 hotbar 和 27 格 backpack。服务端权威，随存档保存；view / observe 快照顶层返回中心角色的 `inventory`。物品定义在 `adventure/inventory.py`：`flower_cluster`（花簇）和 `raspberry`（树莓），每种最大堆叠 99（`MAX_STACK_SIZE`，每个 `ItemDefinition` 可单独覆盖）。堆叠形状为 `{"item": "<id>", "count": n}`，空格为 `null`。首版没有食用/使用/丢弃。
-- **`interact` 命令**：`{"action": "interact"}`。从角色当前格开始，再按固定顺序检查相邻 8 格：`(1,0), (-1,0), (0,1), (0,-1), (1,1), (-1,1), (1,-1), (-1,-1)`。每格先调用实体 hook `World.harvest_entity_at(actor_id, x, y)`，再检查该格是否为有花草地。采到一个目标即停止；返回 `result.collected = {"item", "count", "source"}` 或 `null`，顶层返回更新后的 `inventory`。各格的树莓丛在摘取前都会先检查角色物品栏能否容纳树莓，放不下时不会消耗树莓丛；若检查到花格但放不下花簇，返回 `collected: null` 且 `result.reason = "inventory_full"`，不会改变地块。`inventory` 是只读动作，返回顶层 `inventory`。
-- **`inventory_move` 命令**：`{"action": "inventory_move", "from": "hotbar"|"backpack", "fromIndex": int, "to": "hotbar"|"backpack", "toIndex": int}`，下标从 0 开始。整堆移动；目标为空时直接移动；同物品时合并到堆叠上限，剩余留在来源；目标为不同物品时交换；支持同一容器内移动，也允许来源与目标相同（无变化）。返回 `result.moved` 和顶层 `inventory`；来源为空或字段无效会报错（API 400）。
+- 每个角色（人类和 AI 相同）有一份 `BodyState`：可见五项 `hydration`、`nutrition`、`bodyTemperatureC`（°C）、`energy`、`morale`，外加不在任何 view/observation 快照中出现的隐藏 `health`。`health` 由持续失衡、受寒、发烧和低精力等 strain 累积决定，决定行动消耗、移动步数上限、恢复速度和倒下；永远不会出现在 UI 或插件的 state 文本里。
+- 第一版病况只有流感样 `flu`（显示名“感冒”）：潜伏 1–4 游戏日、症状期 3–7 日、恢复期 1–3 日（1 游戏日 = 1440 秒）。症状包括发热、畏寒、乏力、食欲不振、咳嗽；会作用于五项数值并加重 strain。没有伤口、其他感染、中毒或人际传播。受寒/疲劳提高易感性，但不把受寒写成直接产生病毒。
+- `view_snapshot` / `observation_snapshot` 顶层 `body` 只有中心角色：`{needs:{hydration,nutrition,bodyTemperatureC,energy,morale}, conditions:[{key,name,phase}], symptoms:[string]}`；`health`、`strain`、`susceptibility`、`fluChecks` 只在服务端 `World.body_status` 和存档中。
+- `World.tick(now)` 推进可见角色；未登录、被隐藏或没有活动 controller 的角色完全暂停，上线/显示后从原值继续、不追补离线时间。`World.apply_body_effect(actor_id, hydration=..., nutrition=..., morale=..., energy=..., temperature_delta=...)` 是物品和其他系统改变身体的公共入口（delta、自动 clamp、仅变化时保存）。
+- 低 `health` 时同一移动命令的有效步数下降（最低仍为 1）、每步耗精力增加、恢复变慢；`health` 归零进入 `downed`，普通命令被拒绝并显示可读症状。暂不提供复活。
+
+## 物品栏、双手、采集与篝火
+
+- **物品栏**：所有角色都有 `right_hand`（3 格）、`left_hand`（3 格）和 `backpack`（27 格），服务端权威。物品定义在 `adventure/inventory.py`：`flower_cluster`（花簇）、`raspberry`（树莓）和 `twig`（枯枝），每种最大堆叠 99（`MAX_STACK_SIZE`）。堆叠仍为 `{"item": "<id>", "count": n}` / `null`；`add` 依次填右手、左手、背包。
+- **`interact` 命令**：`{"action": "interact"}` 继续先按角色当前格、邻格顺序采草莓/花簇；之后在树附近（相邻 8 格内第一棵可选树）拾 1 根枯枝，每棵树 120 秒冷却（持久化，不砍树）；最后在邻接 `river`/`stream`/`great_river` 淡水（不含海洋/湿地）喝水，hydration +12。返回 `result.collected` 或 `result.drink`，顶层返回更新后的 `inventory` 与 `body`。满背包不会消耗树莓/花/枯枝。
+- **`use_item` 命令**：`{"action": "use_item", "hand": "left"|"right", "slot": 0..2}`。树莓：nutrition +8、hydration +4；花簇：morale +5；均消耗 1。枯枝：全物品栏至少有 3 根时消耗 3 根，并在相邻可走、无水、无角色/实体/结构/篝火的格子搭起 `campfire`（第一格按 N,E,S,W,NE,NW,SE,SW 顺序选择）；没有位置或不足时返回原因和不消耗。
+- **篝火与 `rest`**：篝火持续 480 秒，阻挡移动，通过顶层 `campfires`（`{id,x,y,expiresAt}`）放到视野/观察快照；到期由 tick 删除。`{"action":"rest","resting":true}` 要求 2 格内有燃烧篝火；移动或成功使用物品会取消。`resting` 是快照顶层的当前角色 bool。火边会取消受寒/潮湿的降温惩罚，并提高精力/精神恢复；相关效果仍走身体 tick。
+- **`inventory_move` 命令**：`{"action": "inventory_move", "from": "right_hand"|"left_hand"|"backpack", "fromIndex": int, "to": ..., "toIndex": int}`，容器数量分别 3/3/27，下标从 0 开始。移动/合并/交换规则与以前相同。
 - **花簇**：草地（terrain id 0）有花变体是 variant 2（tile code 2），采集后本格变为无花草地 variant 1（code 1），并记录 `regrowsAt = 当前墙钟时间 + 60 秒`。到时后恢复为 variant 2。花簇只改变地块，不涉及实体；`World.tile_code`/view/observation 会立即看到变化，revision 递增并保存。
 - **花丛再生 tick**：`World.tick_flower_regrowth(now=None)` 当 `now >= regrowsAt` 时恢复花并清除计时器，返回恢复的 `[(x, y), ...]`，**不启动线程**；`World.tick` 会通过已注册的监听器自动调用它。`World.set_tile_code(x, y, code)` 是安全修改单个 tile（校验、bump revision、保存）的服务端辅助方法；`World.add_inventory_item` / `World.inventory_can_accept` 供其他服务端系统和测试使用。
 - **树莓 hook（已接入）**：`World.harvest_entity_at(actor_id, x, y)` 检查该格是否有成熟树莓丛以及物品栏是否能接收树莓；成功时摘取并返回成熟状态已更新的树莓丛 payload，否则返回 `None`。`interact` 按固定格子顺序调用它，并把返回物品放入角色物品栏；物品栏满时不会消耗树莓丛。
-- **客户端操作**：底部常驻 9 格物品栏；Tab 或 I 开关 27 格背包（浮在画面上，不改变视野尺寸）；E 采集；数字键 1-9 选择物品栏格（仅本地 UI 状态）；先点来源格再点目标格执行移动/合并/交换。E/Tab/I/数字键同时注册为窗口级快捷键并关闭自动重复，避免被焦点遍历吞掉或长按刷命令；WASD、方向键、C、F1 保持不变。
+- **客户端操作**：底部两组手栏各 3 格；`1/2/3` 选右手格、`Ctrl+1/2/3` 选左手格（仅本地 UI 状态）；`F`/`Ctrl+F` 使用右手/左手物品；`E` 采集/拾枯枝/喝水；`R` 火边休息；`H` 开关身体详情；Tab/I 开关 27 格背包；M/C 地图/区块边界；Enter 聊天、F1 帮助、F3 生态调试。顶栏不再显示地图/区块边界按钮；H/F/R 等窗口级快捷键关闭自动重复，聊天/弹窗输入时不截获字符。
 
 ## 存档格式
 
-当前只支持 **format 7** 的二进制世界存档 **`world.msgpack`**（世界目录下的标准文件名）。存档由 `adventure.wire.pack_wire` 写出、`unpack_wire` 读入，顶层是一个字符串键 map；不再写、也不再读 JSON 世界存档。**旧 format 6、旧 format 5、旧 JSON、旧 `creatures` 顶层键、旧 ecology version 1–4、legacy foodWeb/旧 agent 字段迁移、缺省字段/top-level key fallback、旧 `terrain-v1` 迁移工具均已删除**；读档只接受当前 schema，缺失必需 key、旧版本、错误类型或损坏的 MessagePack 都抛 `SaveError`。
+当前只支持 **format 8** 的二进制世界存档 **`world.msgpack`**（世界目录下的标准文件名）。存档由 `adventure.wire.pack_wire` 写出、`unpack_wire` 读入，顶层是一个字符串键 map；不再写、也不再读 JSON 世界存档。**旧 format 7 及更早、旧 JSON、旧 `creatures` 顶层键、旧 ecology version、legacy foodWeb/旧 agent 字段迁移、缺省字段/top-level key fallback、旧 `terrain-v1` 迁移工具均已删除**；读档只接受当前 schema，缺失必需 key、旧版本、错误类型或损坏的 MessagePack 都抛 `SaveError`。
 
-- 必需顶层键：`format`（=7）、`worldId`、`worldName`、`generator`、`seed`、`chunkSize`、`actors`、`chat`、`entities`、`structures`、`ecology`、`chunks`、`inventories`、`flower_regrowth`、`accounts`、`createdAt`、`updatedAt`。新存档总是全部写出；未知/缺失/损坏字段直接报错，不做兼容填充。
+- 必需顶层键：`format`（=8）、`worldId`、`worldName`、`generator`、`seed`、`chunkSize`、`actors`、`chat`、`entities`、`structures`、`ecology`、`chunks`、`inventories`、`bodies`、`campfires`、`twig_cooldowns`、`resting`、`flower_regrowth`、`accounts`、`createdAt`、`updatedAt`。新存档总是全部写出；未知/缺失/损坏字段直接报错，不做兼容填充。
 - `structures` 固定为 `{"version": 1, "populatedChunks": ["cx,cy", ...], "blocks": [{"kind", "x", "y", "variant"}, ...]}`；`populatedChunks` 是已处理区块（含没有落块的已掷骰区块），读档后这些区块不再重掷/重生成，已有块原样恢复。读档校验 version、chunk key、块字段（缺失/额外字段、未知 kind、越界 variant、重复格、非整数坐标都拒绝）；没有旧结构字段 fallback。
 - `actors` 是角色列表（`actorId/kind/name/x/y/steps`）。`accounts` 为 `{"version":1,"accounts":[{"name","kind","actorId","passwordHash","resumeRevision","resumeTokenHash"}]}`；每账号绑定恰好一个角色，密码只存 PBKDF2-HMAC-SHA256 verifier，resumeToken 只存 SHA-256 hash。账号角色在所有读档/重启后初始 hidden，直到 login/resume/heartbeat。
 - `chunks` 以 `"cx,cy"` 为键保存当前 `terrain-v2` 区块；`entities` 为 `{"populatedChunks":[...],"list":[...]}`；`ecology` 当前 `version=5`，每个 local/macro 区域必需 `x/y/forage/populations/updatedAt/migrationCooldown/homeLocal/foodWeb`（local 还必需 `agents`），顶层必需 `interest`（TTL/cap/sequence/evictions/records）；new region 不重抽 web，旧 ecology 不读取。
-- `chat` 是最近至多 `CHAT_HISTORY_LIMIT=200` 条消息，每条必需公共字段和 `audience`（缺失 audience 不再 fallback）；`inventories` 必须为当前每个 actorId 提供完整 9 格 hotbar + 27 格 backpack（未知/缺失 actor 条目报错）；`flower_regrowth` 是 `"x,y" -> 墙钟秒` map；`entities`、`chat`、`inventories`、`flower_regrowth`、`accounts` 等都必需，不再有“缺 key 按空状态”分支。
+- `chat` 是最近至多 `CHAT_HISTORY_LIMIT=200` 条消息，每条必需公共字段和 `audience`（缺失 audience 不再 fallback）；`inventories` 必须为当前每个 actorId 提供完整 `right_hand` 3 + `left_hand` 3 + `backpack` 27（未知/缺失 actor 条目报错）；`bodies` 为每个 actorId 的 `needs/conditions/strain/susceptibility/fluChecks`（隐藏健康数据不进入公开快照）；`campfires` 为篝火列表，`twig_cooldowns` 是树实体 id → 世界时间，`resting` 是正在休息的 actorId 列表；`flower_regrowth` 是 `"x,y" -> 墙钟秒` map；`entities` 等均必需，不再有“缺 key 按空状态”分支。
 - `World.save()` 写临时文件后原子替换 `world.msgpack`；读写在失败时抛 `SaveError`。`WorldCatalog`、launcher、CLI 与测试统一使用 `world.msgpack`。旧存档请直接删除，不做迁移；主工作区的旧存档文件由维护者清理。
 
 ## 运行
@@ -175,7 +185,7 @@ python -m adventure.client
 1. 启动世界。
 2. 在 DSH 对话里让 AI 用账号昵称和密码登录；第一次注册新账号时还需要管理器显示的 join code。
 3. AI 调用 `adventure_login`。带 `joinCode` 时注册账号并创建该账号在本世界唯一的 AI 角色；已有账号省略 `joinCode`。插件只保存返回的 `resumeToken`，不保存密码，并绑定本对话的 `{agentId → worldId, actorId}`。
-4. 之后 AI 可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_interact`、`adventure_inventory`、`adventure_events`、`adventure_event_policy`。显式退出用 `adventure_logout`：角色立即隐藏，controller 和 resume token 被撤销，本地凭据删除，存档中的角色状态保留。
+4. 之后 AI 可以调用 `adventure_get_state`、`adventure_move`、`adventure_say`、`adventure_interact`、`adventure_inventory`、`adventure_use_item`、`adventure_rest`、`adventure_events`、`adventure_event_policy`。显式退出用 `adventure_logout`：角色立即隐藏，controller 和 resume token 被撤销，本地凭据删除，存档中的角色状态保留。
 5. 关闭并重新启动同一个世界时，保存的账号凭据和角色 ID 不变，新 DSH 对话会自动恢复同一角色并接管 controller。旧对话不会在失败后自动抢回 controller；需要显式 `adventure_login`。启动另一个世界时，旧世界的凭据会被拒绝，不会自动创建新角色；需要在新世界重新 `adventure_login`。
 6. 只有 subagent tree 的顶层对话能使用账号；委派子智能体不会自动恢复或接管。关闭对话或停止插件会停止心跳，角色在约 30 秒宽限期后隐藏，状态仍保留。
 
@@ -183,11 +193,13 @@ python -m adventure.client
 |---|---|
 | `adventure_login` | 用 `name` + `password` 登录；首次注册时再传 `joinCode`。每个账号在每个世界只有一个角色，不存在直接创建角色的 `adventure_join`。 |
 | `adventure_logout` | 立即隐藏当前账号角色，撤销 controller 和 resume token，并删除插件保存的凭据。 |
-| `adventure_get_state` | 读取自己的角色、所有其他角色和局部地图。 |
+| `adventure_get_state` | 读取自己的角色、所有其他角色、局部地图、五项身体数值、病况/症状和休息状态。不包含隐藏健康。 |
 | `adventure_move` | 移动自己的角色；可重复步数，遇到地形或任何其他角色提前停止。 |
 | `adventure_say` | 让自己的角色在窗口中说话。 |
-| `adventure_interact` | 采集身边一个目标（花簇或树莓丛），返回采集结果和物品栏摘要；与人类按 E 使用同一服务端命令。 |
-| `adventure_inventory` | 查看 9 格物品栏和 27 格背包；传入 `from`/`fromSlot`/`to`/`toSlot`（槽位从 1 开始）可移动整堆、合并或交换。 |
+| `adventure_interact` | 采集花簇/树莓、在树旁拾枯枝或在淡水旁喝水，返回结果、物品栏和身体摘要；与人类按 E 使用同一服务端命令。 |
+| `adventure_inventory` | 查看右手 3 格、左手 3 格和 27 格背包；传入 `from`/`fromSlot`/`to`/`toSlot`（槽位从 1 开始，容器为 `right_hand`/`left_hand`/`backpack`）可移动整堆、合并或交换。 |
+| `adventure_use_item` | 使用指定手（`left` / `right`）的 1–3 号格：吃树莓、闻花簇或消耗 3 根枯枝在相邻空地搭篝火。 |
+| `adventure_rest` | 在燃烧篝火 2 格内开始/停止休息；省略 `resting` 时按当前状态切换。 |
 | `adventure_events` | 查询持久语义事件日志（含低等级/重复记录）并覆写单条等级。 |
 | `adventure_event_policy` | 读取或修改**当前角色**的事件规则。 |
 
@@ -196,7 +208,8 @@ python -m adventure.client
 ## 桌面客户端
 
 - 方向键或 WASD 移动自己的人类角色，按住可连续移动，同时按住两个方向可斜向移动；镜头跟随自己的角色。长按时的移动按行走动画节拍调度，不依赖系统的按键自动重复。
-- 底部常驻 9 格物品栏；Tab 或 I 打开/关闭 27 格背包；E 采集身边一个目标；数字键 1-9 选择物品栏格；先点来源格再点目标格移动/合并/交换；悬停显示物品名和数量。
+- 底部为右手 3 格（`1·2·3` / `F` 使用）和左手 3 格（`Ctrl+1·2·3` / `Ctrl+F` 使用）两组手栏，Tab/I 打开/关闭 27 格背包；点击手栏格选择该手当前格，点击背包格移动/合并/交换；悬停显示物品名和数量。
+- H 开关左上角身体面板：收起时一行症状文字，展开显示水分、饱食、体温、精力、精神五项数值和病况/休息状态；隐藏健康永远不显示。E 同时处理树旁枯枝与邻接淡水；R 在火边休息/取消；顶栏地图和区块边界按钮已移除，M/C 仍可用。
 - 正式客户端使用后台网络线程：移动先以最多 3 步的本地预测立即显示，服务端确认后校正；视野每约 0.5 秒同步一次（最多一个在途请求），不再每次移动请求整张视野，也不会在预测窗口满时继续发命令。`interact` / `inventory_move` / `inventory` 通过同一 worker 队列的通用命令通路异步执行，结果返回后合并服务端权威 `inventory`，不阻塞界面。
 - 暂时等不到服务端时界面仍可操作；请求超时或短暂断连会重试并重新同步当前位置，不会直接关闭客户端。状态显示在顶部状态栏中。
 - 画面会绘制所有其他人类和 AI 角色，并显示名字、说话气泡和屏幕边缘标记；同时按地形、树莓丛、树、地面生物、角色、鸟的层次绘制树莓丛、树、兔子、鸟和狐狸，带树冠摇摆、树莓晃动、兔子跳跃、鸟振翅和狐狸巡游/摆尾动画。
@@ -230,5 +243,5 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 - 桌面界面已接入账号登录、注册、恢复和“退出角色”。登录/注册成功后只在本机保存服务器地址、昵称与 `resumeToken`（不保存密码），明确退出会清除已保存的 `resumeToken`。正常关闭客户端窗口只会停止心跳/释放 controller，角色在在线宽限期（默认 30 秒）后隐藏，不会吊销账号凭据；需要立即退出账号时请点击顶栏“退出角色”。本地 host-token 人类角色不显示该按钮。
 - 一个 controller 只控制一个角色；一个角色同时只属于一个 controller。controller 是运行时的；host token 不能领取账号角色。
 - 多个客户端同时运行时，关闭所有客户端会停止服务端；如果只想保留服务端，请直接运行 `python -m adventure.server`。
-- 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集、再生与结构物化后的结构格花丛清理。固定 `follow` 是一个事件处理动作。结构目前是 chunk-local 的静态残垣（`ruined_foundation`），没有跨区块结构或运行时建造/拆除；桌面 UI 已能绘制现有残垣的静态结构块（当前贴图是代码生成的程序化外观）。
-- 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版世界存档和 `empty-v1` generator 不在运行时兼容；`terrain-v1` 迁移工具已删除。旧版插件事件策略（v2/v3）也不再迁移，读取时按无效处理并使用当前 v4 默认策略。
+- 没有战斗、通用寻路、丢弃物品、花簇之外的物品合成或制作配方书；可用的自然制作只有枯枝搭篝火。第一版身体只有感冒、没有伤口/中毒/人际传播，健康归零为 `downed` 且没有复活。采集目前支持花簇、树莓、树旁枯枝和邻接淡水，地形变化只限花丛采集、再生与结构物化后的结构格花丛清理。固定 `follow` 是一个事件处理动作。结构目前是 chunk-local 的静态残垣（`ruined_foundation`），没有跨区块结构或运行时建造/拆除；桌面 UI 已能绘制现有残垣的静态结构块（当前贴图是代码生成的程序化外观）。
+- 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版世界存档和 `empty-v1` generator 不在运行时兼容；`terrain-v1` 迁移工具已删除。旧版插件事件策略（v2/v3）也不再迁移，读取时按无效处理并使用当前 v4 默认策略。`adventure-plugin` 只支持 API v6；旧 v5 会话会被拒绝。
