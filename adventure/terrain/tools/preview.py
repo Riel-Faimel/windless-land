@@ -17,6 +17,7 @@ _SYMBOLS = {
     "stream": "s",
     "great_river": "J",
     "ocean": "~",
+    "snow": "*",
 }
 
 

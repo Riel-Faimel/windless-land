@@ -46,6 +46,7 @@ from .modules import (
     GreatRiverTerrain,
     OceanTerrain,
     RiverTerrain,
+    SnowTerrain,
     StreamTerrain,
     WetlandTerrain,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "OceanTerrain",
     "PLATEAU_TEMPERATURES",
     "RiverTerrain",
+    "SnowTerrain",
     "StreamTerrain",
     "TERRAIN_V2",
     "TerrainAppearance",

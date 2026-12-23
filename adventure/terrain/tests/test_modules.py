@@ -10,6 +10,7 @@ from adventure.terrain.modules import (
     GreatRiverTerrain,
     OceanTerrain,
     RiverTerrain,
+    SnowTerrain,
     StreamTerrain,
     WetlandTerrain,
 )
@@ -28,7 +29,7 @@ WATER_TERRAINS = (
     StreamTerrain,
     GreatRiverTerrain,
 )
-ALL_TERRAINS = (GrassTerrain, OceanTerrain) + WATER_TERRAINS
+ALL_TERRAINS = (GrassTerrain, OceanTerrain, SnowTerrain) + WATER_TERRAINS
 
 
 class TerrainModuleContractTests(unittest.TestCase):
@@ -84,9 +85,10 @@ class TerrainModuleContractTests(unittest.TestCase):
             StreamTerrain: (3, "stream", "小溪", True, 0.50, 0.75, 1.00),
             GreatRiverTerrain: (4, "great_river", "江", False, 0.75, 0.75, 1.00),
             OceanTerrain: (5, "ocean", "海洋", False, 0.75, 0.75, 1.00),
+            SnowTerrain: (7, "snow", "雪地", True, 0.20, 0.20, 0.85),
         }
-        self.assertEqual(len({values[0] for values in expected.values()}), 6)
-        self.assertEqual(len({values[1] for values in expected.values()}), 6)
+        self.assertEqual(len({values[0] for values in expected.values()}), 7)
+        self.assertEqual(len({values[1] for values in expected.values()}), 7)
         for terrain_class, values in expected.items():
             terrain_id, key, name, walkable, integrity, local, base = values
             spec = terrain_class().spec
@@ -105,6 +107,7 @@ class TerrainModuleContractTests(unittest.TestCase):
             GrassTerrain: {
                 "wetland": COMPATIBILITY_HIGH,
                 "stream": COMPATIBILITY_HIGH,
+                "snow": COMPATIBILITY_HIGH,
             },
             OceanTerrain: {},
             RiverTerrain: {
@@ -124,6 +127,9 @@ class TerrainModuleContractTests(unittest.TestCase):
             },
             GreatRiverTerrain: {
                 "river": COMPATIBILITY_LOW,
+            },
+            SnowTerrain: {
+                "grass": COMPATIBILITY_HIGH,
             },
         }
         for terrain_class, compatibility in expected.items():
@@ -184,6 +190,7 @@ class TerrainModuleContractTests(unittest.TestCase):
             "GreatRiverTerrain",
             "OceanTerrain",
             "RiverTerrain",
+            "SnowTerrain",
             "StreamTerrain",
             "WetlandTerrain",
         }
