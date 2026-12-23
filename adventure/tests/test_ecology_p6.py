@@ -10,10 +10,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from adventure.tests._save import read_save_payload
 from adventure.actors import Actor
 from adventure.ecology import (
     DEFAULT_BEHAVIOR_MODULES,
     DEFAULT_ECOLOGY_REGISTRY,
+    ECOLOGY_VERSION,
     EcologyConfig,
     EcologyRegistry,
     LifeHistoryTraits,
@@ -29,7 +31,7 @@ from adventure.ecology.defaults import (
     RABBIT_MIN_AGE_DAYS,
     RABBIT_REPRODUCTION_INTERVAL_DAYS,
 )
-from adventure.world import World
+from adventure.world import SAVE_FORMAT, World
 
 # Reuse the small synthetic-species builders from the P5 test module.
 from adventure.tests.test_ecology_p5 import (
@@ -145,7 +147,7 @@ def _selection_world(
     )
     world = World(
         seed=seed,
-        save_path=Path(tempfile.mkdtemp()) / "world.json",
+        save_path=Path(tempfile.mkdtemp()) / "world.msgpack",
         actors=[Actor("actor-1", "human", "Human", 0, 0, 0)],
         ecology=_payload([local]),
         ecology_registry=_selection_registry(
@@ -252,7 +254,7 @@ class P6DefaultDynamicsTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         world = World(
             seed=seed,
-            save_path=Path(temp.name) / "world.json",
+            save_path=Path(temp.name) / "world.msgpack",
             actors=[Actor("actor-1", "human", "Human", 0, 0, 0)],
             ecology_config=EcologyConfig(
                 interest_ttl_seconds=1e12, max_active_local_regions=16
@@ -332,12 +334,9 @@ class P6PersistenceTests(unittest.TestCase):
     def test_p6_selection_world_round_trips_on_current_schema(self) -> None:
         world = _selection_world(seed="round-trip-seed", days=3)
         world.save()
-        saved = world.save_path.read_text(encoding="utf-8")
-        import json
-
-        payload = json.loads(saved)
-        self.assertEqual(payload["ecology"]["version"], 5)
-        self.assertEqual(payload["format"], 5)
+        payload = read_save_payload(world.save_path)
+        self.assertEqual(payload["ecology"]["version"], ECOLOGY_VERSION)
+        self.assertEqual(payload["format"], SAVE_FORMAT)
         loaded = World.load(
             world.save_path,
             ecology_registry=_selection_registry(),

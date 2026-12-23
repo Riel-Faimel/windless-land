@@ -140,7 +140,7 @@ class ClientSessionInventoryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         session_path = write_session_file(
             Path(self.temp.name) / "session.json",
-            save_path=str(Path(self.temp.name) / "world.json"),
+            save_path=str(Path(self.temp.name) / "world.msgpack"),
             world_id="world-1",
             world_name="测试世界",
             seed="session-test",
@@ -371,7 +371,7 @@ class RealWorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
         self.session_file = Path(self.temp.name) / "session.json"
         self.world = World.create("performance", self.save_path)
         self.actor = self.world.actors[0]

@@ -408,6 +408,9 @@ class FoodWeb:
             or version != FOOD_WEB_PAYLOAD_VERSION
         ):
             raise ValueError(f"unsupported food web payload version {version!r}")
+        for key in ("species", "links", "guilds"):
+            if key not in payload:
+                raise ValueError(f"food web payload is missing {key}")
         species_raw = payload.get("species")
         if species_raw is None:
             raise ValueError("food web payload is missing species")
@@ -425,7 +428,7 @@ class FoodWeb:
                     "food web payload links entries need prey and consumer"
                 )
             links.append(FoodLink(entry["prey"], entry["consumer"]))
-        guilds_raw = payload.get("guilds", {})
+        guilds_raw = payload["guilds"]
         return cls(
             species=tuple(species),
             links=tuple(links),

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
 import tempfile
 import unittest
 from pathlib import Path
 
+from adventure.tests._save import read_save_payload
 from adventure.actors import Actor
 from adventure.ecology import (
     ECOLOGY_VERSION,
@@ -25,7 +25,7 @@ class _P8TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name) / "world.json"
+        self.path = Path(self.temp.name) / "world.msgpack"
 
     def _world(
         self,
@@ -257,7 +257,7 @@ class P8MigrationTests(_P8TestCase):
         self.assertEqual(macro.home_local["fox"], target)
 
         world.save()
-        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        saved = read_save_payload(self.path)
         self.assertEqual(saved["ecology"]["version"], ECOLOGY_VERSION)
         macro_payload = next(
             entry for entry in saved["ecology"]["macro"]
@@ -343,7 +343,7 @@ class P8InterestPersistenceTests(_P8TestCase):
         self.assertEqual(payload["sequence"], 3)
         self.assertEqual(payload["evictions"], 1)
         world.save()
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw = read_save_payload(self.path)
         self.assertIn("interest", raw["ecology"])
 
         loaded = World.load(
@@ -369,56 +369,7 @@ class P8InterestPersistenceTests(_P8TestCase):
         self.assertEqual(loaded.ecology.active_local_regions(now=BASE + 10), ())
         self.assertEqual(loaded.ecology.to_payload()["interest"]["records"], [])
 
-    def test_old_payload_without_interest_starts_empty(self) -> None:
-        world = self._world()
-        world.register_interest_rect(0, 0, 0, 0, now=BASE)
-        world.save()
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
-        raw["ecology"].pop("interest", None)
-        self.path.write_text(json.dumps(raw), encoding="utf-8")
-        loaded = World.load(
-            self.path,
-            ecology_clock=lambda: BASE + 1.0,
-        )
-        self.assertEqual(loaded.ecology.active_local_regions(now=BASE + 1.0), ())
-
-
 class P8VersionCompatibilityTests(_P8TestCase):
-    def test_v4_payload_without_p8_fields_loads_and_does_not_retroactively_catch_up(self) -> None:
-        world = self._world()
-        state = world.ecology.region_state(RegionKey("local", 0, 0), now=BASE)
-        world.register_interest_rect(0, 0, 0, 0, now=BASE)
-        world.tick(BASE + 1.0)
-        before_ids = {c.creature_id for c in state.agents.creatures}
-        world.save()
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
-        raw["ecology"]["version"] = 4
-        raw["ecology"].pop("interest", None)
-        for entry in raw["ecology"]["local"] + raw["ecology"]["macro"]:
-            entry.pop("updatedAt", None)
-            entry.pop("migrationCooldown", None)
-        self.path.write_text(json.dumps(raw), encoding="utf-8")
-
-        loaded = World.load(
-            self.path,
-            ecology_clock=lambda: BASE + 30.0 * DAY,
-        )
-        loaded_state = loaded.ecology.region_state(
-            RegionKey("local", 0, 0), now=BASE + 30.0 * DAY
-        )
-        self.assertEqual(
-            {c.creature_id for c in loaded_state.agents.creatures}, before_ids
-        )
-        self.assertEqual(
-            loaded.ecology.active_local_regions(now=BASE + 30.0 * DAY), ()
-        )
-        # Legacy payload gets the old freeze-reset, not a retroactive gap.
-        loaded.register_interest_rect(
-            0, 0, 0, 0, now=BASE + 30.0 * DAY
-        )
-        result = loaded.tick(BASE + 30.0 * DAY + 1.0)
-        self.assertEqual(result["offlineRegionsAdvanced"], 0)
-
     def test_debug_summary_reports_active_inactive_and_counters(self) -> None:
         world = self._world(ttl=60.0, max_active=16)
         world.register_interest_rect(0, 0, 0, 0, now=BASE)

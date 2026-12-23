@@ -20,7 +20,7 @@ def write_session_file(
     host: str = "127.0.0.1",
     port: int = 1,
     token: str = "host-token",
-    save_path: str = "world.json",
+    save_path: str = "world.msgpack",
     world_id: str = "world-1",
     world_name: str = "测试世界",
     generator: str = "terrain-v2",

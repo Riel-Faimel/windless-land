@@ -193,6 +193,7 @@ class ActorManager:
             if actor.actor_id in self._actors:
                 raise ValueError(f"duplicate actorId {actor.actor_id!r}")
             self._actors[actor.actor_id] = actor
+        self._hidden: set[str] = set()
         self._terrain = terrain
         self._speech: dict[str, tuple[str, float]] = {}
 
@@ -205,6 +206,57 @@ class ActorManager:
     @property
     def actor_count(self) -> int:
         return len(self._actors)
+
+    @property
+    def visible_actors(self) -> tuple[Actor, ...]:
+        return tuple(
+            actor
+            for actor in self._actors.values()
+            if actor.actor_id not in self._hidden
+        )
+
+    def is_hidden(self, actor_id: str) -> bool:
+        return actor_id in self._hidden
+
+    def hide(self, actor_id: str) -> None:
+        actor = self.require(actor_id)
+        self._hidden.add(actor.actor_id)
+
+    def show_nearest(self, actor_id: str) -> tuple[Actor, int]:
+        """Show an actor, relocating to the nearest free walkable cell if needed."""
+        actor = self.require(actor_id)
+        occupied = {
+            (other.x, other.y)
+            for other in self._actors.values()
+            if other.actor_id != actor.actor_id and other.actor_id not in self._hidden
+        }
+        generated = 0
+        spot: tuple[int, int] | None = None
+        if (actor.x, actor.y) not in occupied:
+            walkable, created = self._terrain.probe_walkable(actor.x, actor.y)
+            generated += int(created)
+            if walkable:
+                spot = (actor.x, actor.y)
+        if spot is None:
+            for radius in range(1, MAX_SPAWN_RADIUS + 1):
+                for dx, dy in _ring_cells(radius):
+                    x, y = actor.x + dx, actor.y + dy
+                    if (x, y) in occupied:
+                        continue
+                    walkable, created = self._terrain.probe_walkable(x, y)
+                    generated += int(created)
+                    if walkable:
+                        spot = (x, y)
+                        break
+                if spot is not None:
+                    break
+        if spot is None:
+            raise WorldError("No open tile is available to restore the actor.")
+        if spot != (actor.x, actor.y):
+            actor = replace(actor, x=spot[0], y=spot[1])
+            self._actors[actor.actor_id] = actor
+        self._hidden.discard(actor.actor_id)
+        return actor, generated
 
     def get(self, actor_id: str) -> Actor | None:
         return self._actors.get(actor_id)
@@ -239,7 +291,11 @@ class ActorManager:
             if anchor_actor_id is not None
             else next(iter(self._actors.values()))
         )
-        occupied = {(actor.x, actor.y) for actor in self._actors.values()}
+        occupied = {
+            (actor.x, actor.y)
+            for actor in self._actors.values()
+            if actor.actor_id not in self._hidden
+        }
         generated = 0
         spot: tuple[int, int] | None = None
         for radius in range(1, MAX_SPAWN_RADIUS + 1):
@@ -280,7 +336,7 @@ class ActorManager:
         occupied = {
             (other.x, other.y): other
             for other in self._actors.values()
-            if other.actor_id != actor.actor_id
+            if other.actor_id != actor.actor_id and other.actor_id not in self._hidden
         }
         x, y = actor.x, actor.y
         moved = 0

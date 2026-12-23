@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from adventure.launcher import NewWorldDialog, WorldListWindow
 from adventure.processes import SessionState
 from adventure.ui import apply_dark_theme
-from adventure.world import World
+from adventure.world import WORLD_SAVE_FILENAME, World
 from adventure.world_store import WorldCatalog, WorldSummary
 
 WORLD_ITEM_ROLE = int(Qt.ItemDataRole.UserRole)
@@ -119,7 +119,7 @@ class LauncherUiTests(unittest.TestCase):
     def test_empty_and_corrupt_worlds_disable_start(self) -> None:
         broken_dir = self.saves_dir / "worlds" / "broken"
         broken_dir.mkdir(parents=True)
-        (broken_dir / "world.json").write_text("{broken", encoding="utf-8")
+        (broken_dir / WORLD_SAVE_FILENAME).write_bytes(b"broken")
         self.window.refresh_worlds(select_id="broken")
         self.app.processEvents()
         self.assertEqual(self.window.detail_title.text(), "broken（无法读取）")
@@ -177,7 +177,11 @@ class LauncherUiTests(unittest.TestCase):
         self.assertEqual(self.window.world_list.count(), 3)
         self.assertEqual(self.window.detail_title.text(), "第三个世界")
         self.assertIn("third-seed", self.window.detail_seed.text())
-        created = World.load(self.catalog.worlds_dir / self.window.selected_summary().id / "world.json")
+        created = World.load(
+            self.catalog.worlds_dir
+            / self.window.selected_summary().id
+            / WORLD_SAVE_FILENAME
+        )
         self.assertEqual(created.name, "第三个世界")
 
     def test_delete_action_removes_the_selected_world(self) -> None:

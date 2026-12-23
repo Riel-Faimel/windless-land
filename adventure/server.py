@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         "--save",
         type=Path,
         required=True,
-        help="要打开的世界存档 JSON 路径",
+        help="要打开的 world.msgpack 世界存档路径",
     )
     parser.add_argument(
         "--session-file",
@@ -58,7 +58,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机回环）")
     parser.add_argument("--port", type=int, default=0, help="监听端口，0 表示自动选择")
+    parser.add_argument(
+        "--join-code",
+        default=None,
+        help="固定加入码（默认每次启动随机生成并写入会话文件）",
+    )
+    parser.add_argument(
+        "--presence-grace-seconds",
+        type=float,
+        default=30.0,
+        help="账号无心跳后隐藏角色的宽限秒数（默认 30）",
+    )
     args = parser.parse_args(argv)
+    if args.presence_grace_seconds <= 0.0:
+        parser.error("--presence-grace-seconds must be positive")
 
     save_path = args.save.resolve()
     session_file = args.session_file.resolve()
@@ -80,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
         shutdown_callback=request_stop,
+        join_code=args.join_code,
+        presence_grace_seconds=args.presence_grace_seconds,
     )
     # Creature wandering and plant regrowth run on the server-owned shared
     # simulation loop.  Unit tests construct World/GameApiServer directly and

@@ -143,7 +143,7 @@ class ActorManagerTests(unittest.TestCase):
 class ControllerManagerTests(unittest.TestCase):
     def test_claim_reuses_or_creates_actors_and_expires_under_ttl(self):
         with tempfile.TemporaryDirectory() as temp:
-            world = World.create("controllers", Path(temp) / "world.json")
+            world = World.create("controllers", Path(temp) / "world.msgpack")
             initial = world.actors[0].actor_id
             now = [0.0]
             manager = ControllerManager(
@@ -184,7 +184,7 @@ class ControllerManagerTests(unittest.TestCase):
 class WorldCompositionTests(unittest.TestCase):
     def test_world_composes_its_managers_and_commands_any_actor(self):
         with tempfile.TemporaryDirectory() as temp:
-            world = World.create("composition", Path(temp) / "world.json")
+            world = World.create("composition", Path(temp) / "world.msgpack")
             self.assertIsInstance(world.chunk_manager, ChunkManager)
             self.assertIsInstance(world.actor_manager, ActorManager)
             self.assertEqual(world.actor_count, 1)

@@ -17,7 +17,7 @@
   - 宏观区：**0–1 只狐**；
   - **资源不足时允许为零**。目标是游戏校准范围，不是每 tick 必须补足的配额。
 
-旧“占位随机刷法”的期望约为 **0.85 兔 / 0.75 鸟 / 0.35 狐每区块**，在 1 格=1 m² 的假设下会远高于上述目标；它不属于目标模型。**P2 已移除按区块独立抽 0–2 只动物的逻辑**，当前由区域承载量/活跃兴趣替代；旧存档中的旧 `creatures` 不迁移，按 §8 丢弃。
+旧“占位随机刷法”的期望约为 **0.85 兔 / 0.75 鸟 / 0.35 狐每区块**，在 1 格=1 m² 的假设下会远高于上述目标；它不属于目标模型。**P2 已移除按区块独立抽 0–2 只动物的逻辑**，当前由区域承载量/活跃兴趣替代；旧格式世界存档已不再读取或迁移。
 
 ### 1.2 活跃兴趣与性能
 
@@ -81,7 +81,7 @@ K_F     = P_R × η_C / d_F                    # 狐的承载量；d_F 用兔当
 
 - 局部区：4–10 只兔、1–3 对鸟；宏观区：0–1 只狐。
 - 资源不足、草未恢复、区域不适合时，目标可以是 **0**；不要用固定配额把动物“补”出来。
-- P2 已用区域承载量和区域目标替代旧“每区块 0–2 只”的随机计数；旧存档中的旧动物不迁移。
+- P2 已用区域承载量和区域目标替代旧“每区块 0–2 只”的随机计数；旧格式世界存档已不再读取或迁移。
 - **树/灌木在 v1 仍作为结构/生产者实体**；动物食物网主要使用草/forage。树莓丛的玩家采集管线与动物取食在 v1 分开，不在本阶段强行合并。
 - 鸟有独立的种子/昆虫 forage guild，不能用草生物量的同一公式直接换算（见 §6）。
 
@@ -141,16 +141,13 @@ K_F     = P_R × η_C / d_F                    # 狐的承载量；d_F 用兔当
 - 依赖校验至少覆盖：role/representation 合法、生境规则可解析、食性标签有候选、行为/基因已注册、能量/繁殖参数有效、消费者有食物边。
 - P1 只做核心注册/区域随机/协议/假物种测试/性能基线；**活跃兴趣/TTL 在 P2，存档结构在 P2/P5/P8**；不要提前实现 P4–P7 的模型细节。
 
-## 8. 存档与兼容
+## 8. 存档格式（当前）
 
-- **保持 `SAVE_FORMAT = 5`**，不提升格式号。
-- 新增可选顶层键 **`ecology`**（内部有 `version`）；缺少它表示旧存档/未启用。
-- **静态实体仍在顶层 `entities`**（树、树莓丛，以及 P3 新增的碎石/木桩等）。
-- **新存档不写顶层 `creatures`**；但**视图/观察响应仍使用 `creatures` 字段**，其值从活跃生态区/活跃兴趣投影得到。这样客户端与现有 API 消费方不用改字段。
-- **旧存档没有 `ecology` 时**：按需生成区域生态状态；旧顶层 `creatures` 丢弃（不迁移成新动物）；`actors`、地形、`inventories`、`flower_regrowth`、树/树莓丛等 `entities` 保留。旧存档里的动物数量不保留，这是已接受的取舍。
-- 旧 `creatures` 可以在读取时被识别/忽略，但不应阻止读档；新存档不再写它。
-- **不新增 HTTP 路由；AI 插件工具不改。**
-- 兼容/迁移的代码细节在 P2/P5/P8 实现；P0 只固定上述语义。P8 把区域 `updatedAt`、macro `migrationCooldown` 和顶层 `interest`（TTL/cap/sequence/evictions/records）写入 `ecology.version=5`；旧的 v1–v4 没有这些字段时以当前时间/空兴趣处理，不追溯模拟未知关机间隔，旧 v1/v2 legacy web 仍不补采样。兴趣在 load 时按当前 clock prune，重启后 TTL/cap 与 touch sequence 保持，可显式清空。
+- 世界存档是 **format 6** 的二进制 **`world.msgpack`**（`adventure.wire` MessagePack），不是 JSON。`World.load` 只支持当前 format/ecology 版本；旧 format、旧 ecology v1–v4、旧字段迁移、缺少必需 key 和缺失字段 fallback 全部删除并报 `SaveError`；旧存档请直接删除，不做迁移。
+- 顶层 **`ecology`** 是必需键，`version=5`，必需 `local`、`macro`、`interest`。每个 local/macro 区域必需 `x`、`y`、`forage`、`populations`、`updatedAt`、`migrationCooldown`、`homeLocal`、`foodWeb`（local 还必需 `agents`）。新区域创建时抽样并持久化 `FoodWeb`，读档不重抽。
+- P8 把区域 `updatedAt`、macro `migrationCooldown` 和顶层 `interest`（TTL/cap/sequence/evictions/records）写入当前 schema；load 时按当前 clock prune，重启后 TTL/cap 与 touch sequence 保持，可显式清空。`agents` 的当前生命史/flock 字段必须完整（P5/P7 旧字段迁移已删除）。
+- **静态实体仍在顶层 `entities`**（必需 `populatedChunks`/`list`）；**新存档不写顶层 `creatures`**，但**视图/观察响应仍使用 `creatures` 字段**，其值从活跃生态区/活跃兴趣投影得到，客户端与 API 字段名保持。
+- `chat`、`inventories`、`flower_regrowth`、`accounts` 都是新存档必需顶层键，缺 key 不再按空状态读取。账号/角色 presence 见主 [`README.md`](../README.md) 和 `adventure/accounts.py`。
 
 ## 9. 技术栈、性能、非目标与已知近似
 

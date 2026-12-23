@@ -35,8 +35,8 @@ SeedTree -> LatitudeLayout ----------------> ClimateField
 | `selection/` | 逐格候选与裁决：字段生境带成员、区块/邻格支持、相合性矩阵、成对共享/排他仲裁，以及 `ChunkGenerator`。 |
 | `core/` | 区块存储与生成基础设施：`Chunk` 与 tile 编码、生成上下文和 hash/噪声原语、地形注册表、generator 注册、`ChunkManager`（懒惰生成、可走性、出生点）。 |
 | `display/` | 与 Qt 无关的显示元数据：每种地形的样式、四色变体调色板和涉水动画倍率。 |
-| `tools/` | 只读预览和 `terrain-v1` 世界迁移工具。 |
-| `tests/` | 根、高程、气候、水文、模块、选择、外观和迁移的单元测试。 |
+| `tools/` | 只读预览工具。 |
+| `tests/` | 根、高程、气候、水文、模块、选择、外观的单元测试。 |
 
 `adventure.terrain` 的顶层只导出稳定的层边界和模块，字段内部实现留在各自子包中。
 
@@ -179,22 +179,6 @@ python -m adventure.terrain.tools.preview --seed my-seed --x -32 --y -16 --width
 
 可用参数：`--seed`（默认 `terrain-v2-preview`）、`--generator`（默认 `terrain-v2`）、`--x`、`--y`、`--width`（默认 64）、`--height`（默认 32）。输出符号为：草地 `.`、河流 `R`、湿地 `w`、小溪 `s`、江 `J`、海洋 `~`。预览只读字段和生成器，不写存档。
 
-### 迁移 `terrain-v1` 世界
-
-```powershell
-python -m adventure.terrain.tools.migrate_worlds
-python -m adventure.terrain.tools.migrate_worlds --saves-dir saves --dry-run
-python -m adventure.terrain.tools.migrate_worlds saves\worlds\my-world\world.json
-```
-
-`python -m adventure.terrain.tools.migrate_worlds` 的行为：
-
-- 不传路径时扫描 `--saves-dir` 下的 `worlds/*/world.json`；`--saves-dir` 默认是应用的存档目录。也可以显式传一个或多个 `world.json` 路径。
-- 只迁移 format 5、`chunkSize` 为 16、generator 为 `terrain-v1` 的世界；generator 已经是 `terrain-v2` 的世界会跳过。对 `terrain-v1`，格式或区块大小不符会报错；其他 generator 也会报错。
-- 迁移时保留 `worldId`、`worldName`、`seed`、角色 `actorId`/`kind`/`name`/`steps`，把 generator 改为 `terrain-v2`，清空 `chunks`，并为每个角色重新定位：先在原位置 32 格范围内找最近的可走且未占用格，找不到时回退到 `find_initial_walkable`。角色顺序保持不变。
-- 写入前先写临时文件 `<world.json>.terrain-v2.tmp`，用正常加载路径校验；成功后把原文件复制为 `<world.json>.terrain-v1.bak`，再替换原文件。`--dry-run` 只报告，不改文件、不写备份。
-- 迁移会改变地形，旧区块全部丢弃；新位置按 `terrain-v2` 重新生成。建议在对应世界服务停止时运行，工具本身不检查运行中的进程。
-
 ## 测试
 
 只跑地形测试：
@@ -215,7 +199,7 @@ python -m unittest discover -s adventure/tests -v
 .\scripts\test-adventure.ps1
 ```
 
-地形测试覆盖：纬度布局的种子确定性、带宽范围与独立性、赤道范围和南北对称、五带顺序、无限遥远之地与 `y=0` 不特殊；板块场的确定性、无限坐标、边界邻居和边界类型、熵所有权；高程的板块内部/边界连续性和噪声键；气候的五带平台/连续边界/对称性、高程递减、风、湿度、source/retention 以及无区块依赖；D8 的洼地填平、汇流相加、source 不再平方、retention、瓦片交叉淡化、缓存、海平面以下输出为零且不调用 source；模块契约、生境、相合性和变体；逐格 claim、支持采样和仲裁顺序无关；显示元数据与迁移工具。
+地形测试覆盖：纬度布局的种子确定性、带宽范围与独立性、赤道范围和南北对称、五带顺序、无限遥远之地与 `y=0` 不特殊；板块场的确定性、无限坐标、边界邻居和边界类型、熵所有权；高程的板块内部/边界连续性和噪声键；气候的五带平台/连续边界/对称性、高程递减、风、湿度、source/retention 以及无区块依赖；D8 的洼地填平、汇流相加、source 不再平方、retention、瓦片交叉淡化、缓存、海平面以下输出为零且不调用 source；模块契约、生境、相合性和变体；逐格 claim、支持采样和仲裁顺序无关；显示元数据。
 
 ## 已知限制
 

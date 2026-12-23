@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from adventure.tests._save import read_save_payload, write_save_payload
 from adventure.errors import InvalidSeedError, SaveError, WorldError
 from adventure.seeds import normalize_seed, seed_value
 from adventure.terrain import (
@@ -28,7 +29,7 @@ class WorldGenerationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.save_path = Path(self.temp.name) / "world.json"
+        self.save_path = Path(self.temp.name) / "world.msgpack"
 
     def test_chunk_generation_is_deterministic_and_seed_dependent(self) -> None:
         generator = get_generator(DEFAULT_GENERATOR_ID)
@@ -66,7 +67,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(world.generator_id, DEFAULT_GENERATOR_ID)
         self.assertEqual(world.chunk_count, 1)
         self.assertEqual((world.actors[0].x, world.actors[0].y), (0, 0))
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(payload["format"], SAVE_FORMAT)
         self.assertEqual(payload["generator"], DEFAULT_GENERATOR_ID)
         self.assertEqual(set(payload["chunks"]), {"0,0"})
@@ -85,12 +86,12 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(world.view_snapshot(center, 31, 17)["lastViewGenerated"], 0)
         expected_chunks = {(cx, cy) for cx in (-1, 0) for cy in (-1, 0)}
         self.assertEqual(set(world.chunks), expected_chunks)
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertEqual(set(payload["chunks"]), {chunk_key(cx, cy) for cx, cy in expected_chunks})
 
         world.tile_code(-17, 40)
         self.assertIn((-2, 2), world.chunks)
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         self.assertIn(chunk_key(-2, 2), payload["chunks"])
 
     def test_initial_spawn_falls_back_to_land_when_the_origin_is_ocean(self) -> None:
@@ -201,20 +202,20 @@ class WorldGenerationTests(unittest.TestCase):
 
         world = World.create("performance", self.save_path)
         world.view_snapshot(world.actors[0].actor_id, 31, 17)
-        payload = json.loads(self.save_path.read_text(encoding="utf-8"))
+        payload = read_save_payload(self.save_path)
         payload["format"] = SAVE_FORMAT + 1
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
         payload["format"] = SAVE_FORMAT
         for unsupported in (DEFAULT_GENERATOR_ID + "-future", "empty-v1"):
             payload["generator"] = unsupported
-            self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+            write_save_payload(self.save_path, payload)
             with self.assertRaises(SaveError):
                 World.load(self.save_path)
         payload["generator"] = DEFAULT_GENERATOR_ID
         payload["chunks"]["0,0"]["tiles"][0][0] = 99
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 
@@ -316,23 +317,23 @@ class WorldGenerationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     world.view_snapshot(ai.actor_id, width, height)
 
-    def test_format_five_requires_world_identity_name_and_unique_actors(self) -> None:
+    def test_format_six_requires_world_identity_name_and_unique_actors(self) -> None:
         World.create("missing-id", self.save_path)
-        original = json.loads(self.save_path.read_text(encoding="utf-8"))
+        original = read_save_payload(self.save_path)
         for field in ("worldId", "worldName"):
             payload = dict(original)
             payload.pop(field)
-            self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+            write_save_payload(self.save_path, payload)
             with self.assertRaises(SaveError):
                 World.load(self.save_path)
         payload = json.loads(json.dumps(original))
         payload["actors"].append(dict(payload["actors"][0]))
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
         payload = json.loads(json.dumps(original))
         payload["format"] = SAVE_FORMAT - 1
-        self.save_path.write_text(json.dumps(payload), encoding="utf-8")
+        write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
 

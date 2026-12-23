@@ -69,7 +69,6 @@ from .lifecycle import (
 )
 from .manager import (
     ECOLOGY_VERSION,
-    SUPPORTED_ECOLOGY_VERSIONS,
     EcologyConfig,
     EcologyManager,
     EcologyTickOutcome,
@@ -98,7 +97,6 @@ __all__ = [
     "DEFAULT_MAX_ACTIVE_LOCAL_REGIONS",
     "DEFAULT_SPECIES_MODULES",
     "ECOLOGY_VERSION",
-    "SUPPORTED_ECOLOGY_VERSIONS",
     "EcologyConfig",
     "EcologyManager",
     "EcologyTickOutcome",

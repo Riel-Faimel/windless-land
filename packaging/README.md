@@ -27,7 +27,7 @@ not extract a `_MEI…` temporary directory at startup.
 Inside the packaged build, the manager launches the same file as:
 
 ```text
-YamAdventure.exe server --save <world.json> --session-file <session.json>
+YamAdventure.exe server --save <world.msgpack> --session-file <session.json>
 YamAdventure.exe client --session <session.json> [--name Alice]
 ```
 
@@ -86,11 +86,11 @@ python scripts\smoke-adventure-exe.py
 The exe build refuses to package without an importable native extension. The
 smoke starts the frozen server with `YAM_NATIVE_DIAGNOSTICS=1`, checks
 `native acceleration: mode=native available=True` in its log, exercises the
-binary API v4 world/ecology routes and shuts it down. No onefile output is
+binary API v5 world/ecology routes and shuts it down. No onefile output is
 produced.
 
 The smoke script creates a temporary world under `.cache\`, starts the frozen
-server, verifies `GET /api/world`, `GET /api/world/ecology` and binary API v4
+server, verifies `GET /api/world`, `GET /api/world/ecology` and binary API v5
 shutdown, and waits for a clean exit.
 
 ## MSIX

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .accounts import AccountError
 from .actors import normalize_actor_id
 from .controllers import (
     Controller,
@@ -33,7 +34,7 @@ from .world import (
 from .wire import WIRE_CONTENT_TYPE, WireDecodeError, pack_wire, unpack_wire
 
 APP_NAME = "yam-adventure"
-API_VERSION = 4
+API_VERSION = 5
 API_CAPABILITIES = (
     "world.identity",
     "observe.compact",
@@ -42,6 +43,10 @@ API_CAPABILITIES = (
     "actor.commands",
     "controllers",
     "control.shutdown",
+    "accounts",
+    "accounts.resume",
+    "accounts.heartbeat",
+    "accounts.join-code",
 )
 DEFAULT_SESSION_FILE = default_session_file()
 DEFAULT_VIEW_WIDTH = 21
@@ -160,6 +165,23 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             return ("host", None)
         controller = self.server.controllers.resolve(token)
         if controller is not None:
+            world = self.server.world
+            world.expire_account_presence()
+            if world.is_account_actor(controller.actor_id):
+                path = urlparse(self.path).path
+                if world.is_actor_hidden(controller.actor_id):
+                    if path not in (
+                        "/api/accounts/heartbeat",
+                        "/api/accounts/logout",
+                    ):
+                        self._reject(
+                            409,
+                            "ACCOUNT_OFFLINE",
+                            "Account actor is offline; login, resume, or heartbeat first.",
+                        )
+                        return None
+                else:
+                    world.touch_account_presence(controller.actor_id)
             if allow_controller:
                 return ("controller", controller)
             self._reject(403, "FORBIDDEN", "This route requires the host session token.")
@@ -237,6 +259,25 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib API name
         path = urlparse(self.path).path
         command_actor_id = _command_actor_id(path)
+        if path in (
+            "/api/accounts/register",
+            "/api/accounts/login",
+            "/api/accounts/resume",
+        ):
+            if not self._require_world():
+                return
+            self._dispatch(lambda: self._account_public(path))
+            return
+        if path in ("/api/accounts/logout", "/api/accounts/heartbeat"):
+            principal = self._authorize(allow_host=False, allow_controller=True)
+            if principal is None or not self._require_world():
+                return
+            controller = principal[1]
+            if controller is None:
+                self._reject(403, "ACCOUNT_REQUIRED", "A controller token is required.")
+                return
+            self._dispatch(lambda: self._account_controller(path, controller))
+            return
         if path == "/api/controllers":
             principal = self._authorize(allow_host=True, allow_controller=False)
             if principal is None or not self._require_world():
@@ -279,6 +320,8 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         except _HttpError as error:
             self._send_error_wire(error.status, error.code, error.message)
         except ControllerError as error:
+            self._send_error_wire(error.status, error.code, error.message)
+        except AccountError as error:
             self._send_error_wire(error.status, error.code, error.message)
         except ValueError as error:
             self._send_error_wire(400, "INVALID_REQUEST", str(error))
@@ -351,7 +394,7 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
         width = self._query_integer(query, "width", DEFAULT_VIEW_WIDTH, 1, CLIENT_VIEW_MAX_WIDTH)
         height = self._query_integer(query, "height", DEFAULT_VIEW_HEIGHT, 1, CLIENT_VIEW_MAX_HEIGHT)
         world = self.server.world
-        if world.actor(center_id) is None:
+        if world.visible_actor(center_id) is None:
             raise _HttpError(404, "ACTOR_NOT_FOUND", f"Unknown actor {center_id!r}.")
         state = world.view_snapshot(center_id, width, height)
         self._send_wire(200, {"ok": True, "state": state})
@@ -442,6 +485,170 @@ class _AdventureRequestHandler(BaseHTTPRequestHandler):
             "revision": world.revision,
         })
 
+    def _account_response(
+        self,
+        account: Any,
+        outcome: Any,
+        resume_token: str,
+        actor: Any,
+        *,
+        created: bool = False,
+    ) -> dict[str, Any]:
+        world = self.server.world
+        return {
+            "ok": True,
+            "apiVersion": API_VERSION,
+            "token": outcome.controller.token,
+            "controllerId": outcome.controller.controller_id,
+            "resumeToken": resume_token,
+            "resumeRevision": account.resume_revision,
+            "actor": world._actor_payload(actor),
+            "created": created,
+            "reclaimed": outcome.reclaimed,
+            "worldId": world.world_id,
+            "worldName": world.name,
+            "generator": world.generator_id,
+            "seed": world.seed,
+            "revision": world.revision,
+        }
+
+    def _account_public(self, path: str) -> None:
+        body = self._read_wire_body()
+        world = self.server.world
+        if path == "/api/accounts/register":
+            allowed = {"joinCode", "name", "password", "kind"}
+            unknown = set(body) - allowed
+            if unknown:
+                raise _HttpError(
+                    400,
+                    "INVALID_REQUEST",
+                    f"Unknown account fields: {', '.join(sorted(unknown))}",
+                )
+            missing = sorted(allowed - set(body))
+            if missing:
+                raise _HttpError(
+                    400,
+                    "INVALID_REQUEST",
+                    f"account fields missing: {', '.join(missing)}",
+                )
+            join_code = body.get("joinCode")
+            if not isinstance(join_code, str) or not hmac.compare_digest(
+                join_code, self.server.join_code
+            ):
+                raise _HttpError(
+                    403,
+                    "INVALID_JOIN_CODE",
+                    "The join code is invalid for this server.",
+                )
+            account, resume_token, actor = world.register_account(
+                body.get("name"), body.get("password"), body.get("kind")
+            )
+            outcome = self.server.controllers.claim_account(
+                actor.actor_id, account.kind
+            )
+            _account, actor, _restored, _generated = world.heartbeat_account(
+                actor.actor_id
+            )
+            self._send_wire(
+                201,
+                self._account_response(
+                    account, outcome, resume_token, actor, created=True
+                ),
+            )
+            return
+        if path == "/api/accounts/login":
+            allowed = {"name", "password"}
+            unknown = set(body) - allowed
+            if unknown:
+                raise _HttpError(
+                    400,
+                    "INVALID_REQUEST",
+                    f"Unknown account fields: {', '.join(sorted(unknown))}",
+                )
+            missing = sorted(allowed - set(body))
+            if missing:
+                raise _HttpError(
+                    400,
+                    "INVALID_REQUEST",
+                    f"account fields missing: {', '.join(missing)}",
+                )
+            account, resume_token, actor, _restored = world.login_account(
+                body.get("name"), body.get("password")
+            )
+            outcome = self.server.controllers.claim_account(
+                actor.actor_id, account.kind
+            )
+            self._send_wire(
+                200, self._account_response(account, outcome, resume_token, actor)
+            )
+            return
+        if path == "/api/accounts/resume":
+            allowed = {"resumeToken"}
+            unknown = set(body) - allowed
+            if unknown:
+                raise _HttpError(
+                    400,
+                    "INVALID_REQUEST",
+                    f"Unknown account fields: {', '.join(sorted(unknown))}",
+                )
+            token = body.get("resumeToken")
+            if not isinstance(token, str) or not token:
+                raise _HttpError(
+                    401, "INVALID_RESUME_TOKEN", "Resume token is missing or invalid."
+                )
+            account, resume_token, actor, _restored = world.resume_account(token)
+            outcome = self.server.controllers.claim_account(
+                actor.actor_id, account.kind
+            )
+            self._send_wire(
+                200, self._account_response(account, outcome, resume_token, actor)
+            )
+            return
+        raise _HttpError(404, "NOT_FOUND", "Unknown account path.")
+
+    def _account_controller(self, path: str, controller: Controller) -> None:
+        self._read_wire_body()
+        world = self.server.world
+        if path == "/api/accounts/logout":
+            account = world.account_for_actor(controller.actor_id)
+            if account is None:
+                raise _HttpError(
+                    403,
+                    "ACCOUNT_REQUIRED",
+                    "A controller for an account actor is required.",
+                )
+            world.logout_account(controller.actor_id)
+            self.server.controllers.release_actor(controller.actor_id)
+            self._send_wire(
+                200,
+                {
+                    "ok": True,
+                    "loggedOut": True,
+                    "actorId": controller.actor_id,
+                    "resumeRevision": account.resume_revision,
+                },
+            )
+            return
+        if path == "/api/accounts/heartbeat":
+            account, actor, restored, generated = world.heartbeat_account(
+                controller.actor_id
+            )
+            self._send_wire(
+                200,
+                {
+                    "ok": True,
+                    "heartbeat": True,
+                    "actorId": actor.actor_id,
+                    "actor": world._actor_payload(actor),
+                    "restored": restored,
+                    "generated": generated,
+                    "resumeRevision": account.resume_revision,
+                    "revision": world.revision,
+                },
+            )
+            return
+        raise _HttpError(404, "NOT_FOUND", "Unknown account path.")
+
     def _release_controller(self, principal: tuple[str, Controller | None]) -> None:
         self._read_wire_body()
         controller = self._principal_actor(principal)
@@ -489,11 +696,13 @@ class _AdventureHTTPServer(ThreadingHTTPServer):
         world_provider: Callable[[], World],
         token: str,
         controllers: ControllerManager,
+        join_code: str,
         shutdown_callback: Callable[[], None] | None = None,
     ) -> None:
         self._world_provider = world_provider
         self.token = token
         self.controllers = controllers
+        self.join_code = join_code
         self.shutdown_callback = shutdown_callback
         super().__init__(server_address, _AdventureRequestHandler)
 
@@ -520,12 +729,28 @@ class GameApiServer:
         port: int = 0,
         shutdown_callback: Callable[[], None] | None = None,
         controller_ttl_seconds: float = DEFAULT_CONTROLLER_TTL_SECONDS,
+        join_code: str | None = None,
+        presence_grace_seconds: float | None = None,
     ) -> None:
         self._world_source = world
         self.session_file = Path(session_file)
         self.host = host
         self.requested_port = port
         self.shutdown_callback = shutdown_callback
+        if join_code is None:
+            self.join_code = secrets.token_urlsafe(12)
+        elif isinstance(join_code, str) and join_code.strip() != "":
+            self.join_code = join_code
+        else:
+            raise ValueError("join_code must be a non-empty string or None")
+        if presence_grace_seconds is not None:
+            if (
+                isinstance(presence_grace_seconds, bool)
+                or not isinstance(presence_grace_seconds, (int, float))
+                or float(presence_grace_seconds) <= 0.0
+            ):
+                raise ValueError("presence_grace_seconds must be a positive number")
+            self.world.account_grace_seconds = float(presence_grace_seconds)
         self.token = secrets.token_urlsafe(32)
         self.controllers = ControllerManager(
             lambda: self.world,
@@ -551,6 +776,7 @@ class GameApiServer:
             lambda: self.world,
             self.token,
             self.controllers,
+            self.join_code,
             self.shutdown_callback,
         )
         self._server = server
@@ -598,6 +824,8 @@ class GameApiServer:
             "generator": self.world.generator_id,
             "seed": self.world.seed,
             "controllerTtlSeconds": self.controllers.ttl_seconds,
+            "joinCode": self.join_code,
+            "presenceGraceSeconds": self.world.account_grace_seconds,
         }
         temp_path = self.session_file.with_name(self.session_file.name + f".{os.getpid()}.tmp")
         try:
