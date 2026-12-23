@@ -7,6 +7,9 @@ server; the manager itself only discovers and organizes saves.
 
 from __future__ import annotations
 
+import json
+import os
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +38,13 @@ from PySide6.QtWidgets import (
 
 from .actors import normalize_actor_name
 from .api import DEFAULT_SESSION_FILE
+from .client import (
+    RemoteWorld,
+    account_error_text,
+    parse_server_address,
+    read_session,
+    run_account_client,
+)
 from .errors import WorldError
 from .paths import application_root
 from .processes import GameSessionError, LocalGameSession
@@ -266,6 +276,216 @@ class NewWorldDialog(QDialog):
         self.accept()
 
 
+def local_ipv4_addresses() -> tuple[str, ...]:
+    """Best-effort LAN IPv4 addresses, always including loopback last."""
+    addresses: list[str] = []
+    # Ask the routing table which address would reach the default gateway.
+    # UDP connect() only selects a route; it sends no packets.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))
+            routed = probe.getsockname()[0]
+        if (
+            isinstance(routed, str)
+            and routed
+            and not routed.startswith("127.")
+            and routed not in addresses
+        ):
+            addresses.append(routed)
+    except OSError:
+        pass
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            address = info[4][0]
+            if isinstance(address, str) and address not in addresses:
+                addresses.append(address)
+        for address in socket.gethostbyname_ex(hostname)[2]:
+            if address not in addresses:
+                addresses.append(address)
+    except OSError:
+        pass
+    lan = [address for address in addresses if not address.startswith("127.")]
+    loopback = [address for address in addresses if address.startswith("127.")] or ["127.0.0.1"]
+    return tuple(lan + loopback)
+
+
+def _remote_address_key(address: str) -> str:
+    try:
+        host, port = parse_server_address(address)
+    except ValueError:
+        return address.strip()
+    return f"{host}:{port}"
+
+
+class JoinRemoteDialog(QDialog):
+    """Address + join code + nickname + password for a remote account world."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        saved_remote: dict | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("加入远程世界")
+        self.setModal(True)
+        self.setMinimumWidth(500)
+        self.world: RemoteWorld | None = None
+        self.mode: str | None = None
+        saved = saved_remote if isinstance(saved_remote, dict) else {}
+
+        title = QLabel("加入远程世界", self)
+        title.setObjectName("dialogTitle")
+        hint = QLabel(
+            "登录已有账号只需地址、昵称、密码；注册新账号还需要管理员提供的加入码。\n"
+            "同一局域网请填写管理员界面显示的 host:port；连不上时检查防火墙是否允许该端口。",
+            self,
+        )
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+
+        self.address_edit = QLineEdit(str(saved.get("address") or ""), self)
+        self.address_edit.setObjectName("field")
+        self.address_edit.setPlaceholderText("host:port，例如 192.168.1.20:8765")
+        self.address_edit.setAccessibleName("服务器地址")
+        self.join_code_edit = QLineEdit(self)
+        self.join_code_edit.setObjectName("field")
+        self.join_code_edit.setPlaceholderText("仅注册新账号时需要；登录可留空")
+        self.join_code_edit.setAccessibleName("加入码")
+        self.name_edit = QLineEdit(str(saved.get("name") or ""), self)
+        self.name_edit.setObjectName("field")
+        self.name_edit.setPlaceholderText("账号昵称")
+        self.name_edit.setAccessibleName("昵称")
+        self.password_edit = QLineEdit(self)
+        self.password_edit.setObjectName("field")
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("密码")
+        self.password_edit.setAccessibleName("密码")
+        self.error_label = QLabel("", self)
+        self.error_label.setObjectName("dialogError")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 22, 26, 22)
+        layout.setSpacing(7)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+        layout.addSpacing(8)
+        for label_text, widget in (
+            ("服务器地址（host:port）", self.address_edit),
+            ("加入码（仅注册需要）", self.join_code_edit),
+            ("昵称", self.name_edit),
+            ("密码", self.password_edit),
+        ):
+            label = QLabel(label_text, self)
+            label.setObjectName("fieldLabel")
+            layout.addWidget(label)
+            layout.addWidget(widget)
+        layout.addWidget(self.error_label)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.resume_button: QPushButton | None = None
+        if isinstance(saved.get("resumeToken"), str) and saved.get("resumeToken"):
+            self.resume_button = QPushButton("恢复上次", self)
+            self.resume_button.setObjectName("button")
+            self.resume_button.clicked.connect(self._attempt_resume)
+            buttons.addWidget(self.resume_button)
+        self.cancel_button = QPushButton("取消", self)
+        self.cancel_button.setObjectName("button")
+        self.cancel_button.clicked.connect(self.reject)
+        self.login_button = QPushButton("登录", self)
+        self.login_button.setObjectName("primaryButton")
+        self.login_button.setDefault(True)
+        self.login_button.clicked.connect(lambda: self._attempt(False))
+        self.register_button = QPushButton("注册并进入", self)
+        self.register_button.setObjectName("button")
+        self.register_button.clicked.connect(lambda: self._attempt(True))
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.login_button)
+        buttons.addWidget(self.register_button)
+        layout.addSpacing(10)
+        layout.addLayout(buttons)
+        self._resume_token = (
+            str(saved["resumeToken"])
+            if isinstance(saved.get("resumeToken"), str) and saved.get("resumeToken")
+            else None
+        )
+        if self.address_edit.text():
+            self.name_edit.setFocus()
+            if not self.name_edit.text():
+                self.address_edit.setFocus()
+        else:
+            self.address_edit.setFocus()
+
+    def _show_error(self, message: str) -> None:
+        self.error_label.setText(message)
+        self.error_label.show()
+
+    def _run(self, action, *, mode: str) -> None:
+        self.error_label.hide()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            address = self.address_edit.text().strip()
+            host, port = parse_server_address(address)
+            world = RemoteWorld.for_address(f"{host}:{port}")
+            action(world)
+        except (WorldError, OSError, ValueError) as error:
+            QApplication.restoreOverrideCursor()
+            self._show_error(account_error_text(error))
+            self.password_edit.selectAll()
+            self.password_edit.setFocus()
+            return
+        except BaseException:
+            QApplication.restoreOverrideCursor()
+            raise
+        QApplication.restoreOverrideCursor()
+        self.world = world
+        self.mode = mode
+        self.accept()
+
+    def _attempt(self, register: bool) -> None:
+        address = self.address_edit.text().strip()
+        name = self.name_edit.text().strip()
+        password = self.password_edit.text()
+        join_code = self.join_code_edit.text().strip()
+        try:
+            parse_server_address(address)
+        except ValueError as error:
+            self._show_error(str(error))
+            self.address_edit.setFocus()
+            return
+        if not name:
+            self._show_error("请输入账号昵称。")
+            self.name_edit.setFocus()
+            return
+        if not password:
+            self._show_error("请输入密码。")
+            self.password_edit.setFocus()
+            return
+        if register and not join_code:
+            self._show_error("注册需要加入码；已有账号请直接登录。")
+            self.join_code_edit.setFocus()
+            return
+        if not register:
+            self._run(lambda world: world.login_account(name, password), mode="login")
+        else:
+            self._run(
+                lambda world: world.register_account(
+                    join_code, name, password, kind="human"
+                ),
+                mode="register",
+            )
+
+    def _attempt_resume(self) -> None:
+        if not self._resume_token:
+            self._show_error("没有保存的远程登录凭据，请使用昵称和密码登录。")
+            return
+        token = self._resume_token
+        self._run(lambda world: world.resume_account(token), mode="resume")
+
+
 class WorldListWindow(QMainWindow):
     """World list and server/client lifecycle control."""
 
@@ -276,12 +496,19 @@ class WorldListWindow(QMainWindow):
         session_file: str | Path = DEFAULT_SESSION_FILE,
         root: str | Path | None = None,
         log_dir: str | Path | None = None,
+        resume_file: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.catalog = catalog or WorldCatalog()
         self.session_file = Path(session_file)
         self.root = Path(root) if root is not None else application_root()
         self.log_dir = Path(log_dir) if log_dir is not None else self.catalog.saves_dir / "logs"
+        self.resume_file = (
+            Path(resume_file)
+            if resume_file is not None
+            else self.session_file.with_name("remote_resume.json")
+        )
+        self._remote_game_active = False
         self._session: LocalGameSession | None = None
         self._active_summary: WorldSummary | None = None
         self._client_exit_seen_at: float | None = None
@@ -558,6 +785,13 @@ class WorldListWindow(QMainWindow):
         self.detail_body.setObjectName("detailBody")
         self.detail_body.setWordWrap(True)
         self.detail_body.setTextFormat(Qt.TextFormat.PlainText)
+        self.network_label = QLabel("", card)
+        self.network_label.setObjectName("detailSeed")
+        self.network_label.setWordWrap(True)
+        self.network_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.network_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         self.detail_path = QLabel("", card)
         self.detail_path.setObjectName("detailPath")
         self.detail_path.setWordWrap(True)
@@ -571,6 +805,7 @@ class WorldListWindow(QMainWindow):
         divider.setObjectName("divider")
         layout.addWidget(divider)
         layout.addWidget(self.detail_body)
+        layout.addWidget(self.network_label)
         layout.addStretch(1)
         layout.addWidget(self.detail_path)
 
@@ -605,6 +840,14 @@ class WorldListWindow(QMainWindow):
         self.add_player_button.clicked.connect(self._add_player)
         self.add_player_button.hide()
         layout.addWidget(self.add_player_button)
+
+        self.join_remote_button = QPushButton("加入远程世界", card)
+        self.join_remote_button.setObjectName("button")
+        self.join_remote_button.setAccessibleName("加入远程账号世界")
+        self.join_remote_button.setToolTip("通过地址、加入码、昵称和密码登录或注册远程世界")
+        self.join_remote_button.setAutoDefault(False)
+        self.join_remote_button.clicked.connect(self._open_join_remote_dialog)
+        layout.addWidget(self.join_remote_button)
 
         self.delete_button = QPushButton("删除世界", card)
         self.delete_button.setObjectName("dangerButton")
@@ -679,6 +922,29 @@ class WorldListWindow(QMainWindow):
         self.status_label.setText(text)
         self.status_label.setStyleSheet(f"color: {color};")
 
+    def _running_network_info(self) -> str:
+        """Describe how other machines can reach the currently running server."""
+        try:
+            session = read_session(self.session_file)
+        except (WorldError, OSError):
+            return ""
+        if session.host in ("0.0.0.0", "::", "[::]"):
+            addresses = [
+                address
+                for address in local_ipv4_addresses()
+                if not address.startswith("127.")
+            ]
+            if not addresses:
+                addresses = ["127.0.0.1"]
+            lines = ["局域网地址（其他玩家填写 host:port）："]
+            lines.extend(f"  {address}:{session.port}" for address in addresses)
+        else:
+            lines = [f"服务器地址  {session.host}:{session.port}"]
+        if session.join_code:
+            lines.append(f"加入码  {session.join_code}")
+        lines.append("其他设备连不上时，请允许 Windows 防火墙通过该端口。")
+        return "\n".join(lines)
+
     def _update_detail(self) -> None:
         running = self._session is not None
         summary = self.selected_summary()
@@ -750,6 +1016,9 @@ class WorldListWindow(QMainWindow):
         self.add_player_button.setVisible(running)
         if running:
             self._set_status("正在启动世界…", "#8fd5ac")
+        network_text = self._running_network_info() if running else ""
+        self.network_label.setText(network_text)
+        self.network_label.setVisible(bool(network_text))
         self.empty_label.setVisible(self.world_list.count() == 0)
         self.footer_label.setText(
             f"存档目录  {_display_path(self.catalog.saves_dir)}   ·   "
@@ -861,6 +1130,92 @@ class WorldListWindow(QMainWindow):
         QApplication.restoreOverrideCursor()
         self._update_detail()
         self._set_status("已打开新的客户端窗口。", "#8fd5ac")
+
+    # -------------------------------------------------------------- remote accounts
+
+    def _load_remote_resume(self) -> dict[str, str]:
+        """Read optional saved login details (never a password)."""
+        try:
+            payload = json.loads(self.resume_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        saved: dict[str, str] = {}
+        for key in ("address", "name", "resumeToken"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                saved[key] = value
+        if saved.get("resumeToken") and not saved.get("address"):
+            saved.pop("resumeToken", None)
+        return saved
+
+    def _write_remote_resume(self, payload: dict[str, str]) -> None:
+        clean = {
+            key: payload[key]
+            for key in ("address", "name", "resumeToken")
+            if isinstance(payload.get(key), str) and payload[key]
+        }
+        try:
+            self.resume_file.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.resume_file.with_name(self.resume_file.name + ".tmp")
+            temporary.write_text(
+                json.dumps(clean, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(temporary, self.resume_file)
+            if os.name != "nt":
+                os.chmod(self.resume_file, 0o600)
+        except OSError:
+            # Losing the optional auto-resume convenience must never stop play.
+            pass
+
+    def _remember_remote_login(self, world, dialog: JoinRemoteDialog) -> None:
+        address = _remote_address_key(dialog.address_edit.text())
+        name = str(
+            getattr(world, "account_name", None)
+            or dialog.name_edit.text().strip()
+        )
+        payload = {"address": address, "name": name}
+        token = getattr(world, "resume_token", None)
+        if isinstance(token, str) and token:
+            payload["resumeToken"] = token
+        self._write_remote_resume(payload)
+
+    def _open_join_remote_dialog(self) -> None:
+        if self._remote_game_active:
+            return
+        saved = self._load_remote_resume()
+        while True:
+            dialog = JoinRemoteDialog(self, saved_remote=saved)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            world = dialog.world
+            if world is None:
+                return
+            address = _remote_address_key(dialog.address_edit.text())
+            name = str(
+                getattr(world, "account_name", None)
+                or dialog.name_edit.text().strip()
+            )
+            self._remember_remote_login(world, dialog)
+            self._remote_game_active = True
+            try:
+                run_account_client(world)
+            except (WorldError, OSError) as error:
+                QMessageBox.warning(
+                    self,
+                    "无法打开远程世界",
+                    account_error_text(error),
+                )
+            finally:
+                self._remote_game_active = False
+            if not getattr(world, "logged_out", False):
+                return
+            # Explicit logout revoked the resume token. Keep only the address
+            # and nickname so the login dialog opens again prefilled.
+            saved = {"address": address, "name": name}
+            self._write_remote_resume(saved)
 
     def _stop_session(self) -> None:
         if self._session is None or self._stopping:

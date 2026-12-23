@@ -2100,5 +2100,97 @@ class ChatSessionEndToEndTests(_LiveChatUiTestBase):
         self.assertIn("session hello", plain)
 
 
+class AccountCharacterUiTests(unittest.TestCase):
+    """Explicit logout versus ordinary window close for a real account actor."""
+
+    JOIN_CODE = "JOIN-ui-7788"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        apply_dark_theme(cls.app)
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.msgpack"
+        self.session_file = Path(self.temp.name) / "session.json"
+        world = World.create("performance", self.save_path, name="账号 UI 世界")
+        self.server = GameApiServer(
+            world, self.session_file, join_code=self.JOIN_CODE
+        )
+        self.server.start()
+        self.addCleanup(self._stop_server)
+        self.remote = RemoteWorld.for_address(f"127.0.0.1:{self.server.port}")
+        registered = self.remote.register_account(
+            self.JOIN_CODE, "账号玩家", "pw-ui-123"
+        )
+        self.actor_id = registered["actor"]["actorId"]
+        self.remote.refresh_view(33, 20)
+        self.window = MainWindow(self.remote)
+        self.window.show()
+        self.app.processEvents()
+
+    def _stop_server(self) -> None:
+        self.window.close()
+        self.app.processEvents()
+        self.remote.release_controller()
+        self.server.stop()
+
+    def test_explicit_logout_hides_actor_and_revokes_resume(self) -> None:
+        self.assertIsNotNone(self.window.logout_button)
+        self.assertTrue(self.server.world.is_actor_visible(self.actor_id))
+        signals: list[bool] = []
+        self.window.accountLoggedOut.connect(lambda: signals.append(True))
+
+        self.window.logout_button.click()
+        self.app.processEvents()
+
+        self.assertEqual(signals, [True])
+        self.assertTrue(self.remote.logged_out)
+        self.assertIsNone(self.remote.account_name)
+        self.assertIsNone(self.remote.resume_token)
+        self.assertIsNone(self.remote._controller_token)
+        self.assertFalse(self.server.world.is_actor_visible(self.actor_id))
+        self.assertFalse(self.window.isVisible())
+
+    def test_normal_window_close_does_not_logout_and_keeps_resume_token(self) -> None:
+        resume_token = self.remote.resume_token
+        self.assertIsNotNone(resume_token)
+
+        self.window.close()
+        self.app.processEvents()
+
+        self.assertFalse(self.window._account_logged_out)
+        self.assertFalse(self.remote.logged_out)
+        self.assertEqual(self.remote.account_name, "账号玩家")
+        self.assertEqual(self.remote.resume_token, resume_token)
+        self.assertTrue(self.server.world.is_actor_visible(self.actor_id))
+
+        resumed = RemoteWorld.for_address(f"127.0.0.1:{self.server.port}")
+        try:
+            resumed.resume_account(resume_token)
+            self.assertEqual(resumed.actor_id, self.actor_id)
+            resumed.refresh_view(21, 11)
+        finally:
+            resumed.release_controller()
+
+    def test_local_host_token_human_has_no_logout_control(self) -> None:
+        local = RemoteWorld(self.session_file)
+        local.join_as_human()
+        local.refresh_view(33, 20)
+        window = MainWindow(local)
+        window.show()
+        self.app.processEvents()
+        try:
+            self.assertIsNone(window.logout_button)
+            self.assertIsNone(local.account_name)
+        finally:
+            window.close()
+            local.release_controller()
+            self.app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

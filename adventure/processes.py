@@ -150,13 +150,7 @@ class LocalGameSession:
             }
             self._server_log = open(self.server_log_path, "wb")
             self._server = subprocess.Popen(
-                self._mode_command(
-                    "server",
-                    "--save",
-                    str(self.world_path),
-                    "--session-file",
-                    str(self.session_file),
-                ),
+                self._server_command(),
                 stdout=self._server_log,
                 **server_kwargs,
             )
@@ -214,6 +208,18 @@ class LocalGameSession:
         if getattr(sys, "frozen", False):
             return [sys.executable, mode, *arguments]
         return [self.python, "-m", f"adventure.{mode}", *arguments]
+
+    def _server_command(self) -> list[str]:
+        """Bind managed worlds to all interfaces so LAN accounts can join."""
+        return self._mode_command(
+            "server",
+            "--save",
+            str(self.world_path),
+            "--session-file",
+            str(self.session_file),
+            "--host",
+            "0.0.0.0",
+        )
 
     def _wait_for_server(self) -> None:
         assert self._server is not None
