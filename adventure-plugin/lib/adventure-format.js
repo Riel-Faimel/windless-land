@@ -96,6 +96,50 @@ export function describeSolar(solar) {
   return `Local solar time: ${localClock} (${period}), daylight ${Math.round(daylight * 100)}%.`
 }
 
+const STRUCTURE_KINDS = Object.freeze(['wall', 'pillar', 'floor', 'rubble'])
+
+/**
+ * One compact read-only summary of the visible ruin blocks in state.structures.
+ * Only well-formed entries with a known kind and integer coordinates count;
+ * an absent, invalid or empty payload yields null so legacy output is unchanged.
+ */
+export function describeStructures(structures, self) {
+  if (!Array.isArray(structures)) return null
+  const counts = new Map(STRUCTURE_KINDS.map((kind) => [kind, 0]))
+  const hasSelf = Boolean(self) && Number.isInteger(self.x) && Number.isInteger(self.y)
+  let nearest = null
+  for (const raw of structures) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    if (!STRUCTURE_KINDS.includes(raw.kind)) continue
+    if (!Number.isInteger(raw.x) || !Number.isInteger(raw.y)) continue
+    counts.set(raw.kind, counts.get(raw.kind) + 1)
+    if (!hasSelf) continue
+    const distance = Math.max(Math.abs(raw.x - self.x), Math.abs(raw.y - self.y))
+    if (
+      nearest === null
+      || distance < nearest.distance
+      || (distance === nearest.distance && (
+        raw.y < nearest.y
+        || (raw.y === nearest.y && (
+          raw.x < nearest.x
+          || (raw.x === nearest.x && STRUCTURE_KINDS.indexOf(raw.kind) < STRUCTURE_KINDS.indexOf(nearest.kind))
+        ))
+      ))
+    ) {
+      nearest = { kind: raw.kind, x: raw.x, y: raw.y, distance }
+    }
+  }
+  const parts = STRUCTURE_KINDS
+    .filter((kind) => counts.get(kind) > 0)
+    .map((kind) => `${kind} ${counts.get(kind)}`)
+  if (parts.length === 0) return null
+  let line = `Structure blocks in view: ${parts.join(', ')}.`
+  if (nearest) {
+    line += ` Nearest: ${nearest.kind} at (${nearest.x}, ${nearest.y}), distance ${nearest.distance}.`
+  }
+  return line
+}
+
 export function directionName(dx, dy) {
   let vertical = ''
   let horizontal = ''
@@ -471,6 +515,8 @@ export function formatState(state) {
     lines.push(...describeOthers(state))
     lines.push(...describeRecentChat(state.chat))
     lines.push(...describeVisibleObjects(state, self))
+    const structures = describeStructures(state.structures, self)
+    if (structures) lines.push(structures)
   }
 
   const view = state.view

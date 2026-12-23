@@ -5,6 +5,7 @@ import {
   MAP_LEGEND,
   VISIBLE_DETAIL_LIMIT,
   VISIBLE_KIND_LIMIT,
+  describeStructures,
   describeVisibleObjects,
   formatState,
 } from '../lib/adventure-format.js'
@@ -544,4 +545,130 @@ test('adventure_get_state snapshot includes the solar line when the view state p
   const description = harness.tools.get('adventure_get_state').description
   assert.match(description, /local solar time/i)
   assert.match(description, /longitude/)
+})
+
+test('formatState summarizes valid structure blocks once after the visible-object summary', () => {
+  const state = baseState({
+    structures: [
+      { kind: 'wall', x: 1, y: 2, variant: 0 },
+      { kind: 'wall', x: 3, y: 2, variant: 1 },
+      { kind: 'wall', x: -2, y: 0, variant: 2 },
+      { kind: 'wall', x: 4, y: 1, variant: 0 },
+      { kind: 'pillar', x: -1, y: 0, variant: 0 },
+      { kind: 'pillar', x: 2, y: 2, variant: 1 },
+      { kind: 'pillar', x: 2, y: 2, variant: 1 },
+      { kind: 'floor', x: 1, y: 0, variant: 0 },
+      { kind: 'floor', x: 0, y: 0, variant: 3 },
+      { kind: 'rubble', x: 0, y: 1, variant: 0 },
+      { kind: 'rubble', x: 2, y: 1, variant: 2 },
+    ],
+  })
+  const text = formatState(state)
+  const lines = text.split('\n')
+  assert.equal(lines.filter((line) => line.startsWith('Structure blocks in view:')).length, 1)
+  assert.ok(lines.includes(
+    'Structure blocks in view: wall 4, pillar 3, floor 2, rubble 2. Nearest: floor at (1, 0), distance 0.',
+  ))
+  const summaryIndex = lines.findIndex((line) => line.startsWith('Visible entities & creatures:'))
+  const structureIndex = lines.findIndex((line) => line.startsWith('Structure blocks in view:'))
+  const legendIndex = lines.findIndex((line) => line.startsWith('Legend:'))
+  assert.ok(summaryIndex >= 0 && structureIndex > summaryIndex && legendIndex > structureIndex)
+  assert.equal(text.includes('undefined'), false)
+  assert.equal(text.includes('NaN'), false)
+})
+
+test('absent, invalid or empty structures leave formatState output unchanged', () => {
+  const state = baseState()
+  const baseline = formatState(state)
+  assert.equal(baseline.includes('Structure blocks in view:'), false)
+  for (const value of [undefined, null, 'wall', 42, true, {}, { wall: 1 }, []]) {
+    const text = formatState({ ...state, structures: value })
+    assert.equal(text, baseline)
+    assert.equal(text.includes('Structure blocks in view:'), false)
+  }
+  assert.equal(describeStructures(undefined, state.self), null)
+  assert.equal(describeStructures(null, state.self), null)
+  assert.equal(describeStructures([], state.self), null)
+})
+
+test('malformed structure entries are ignored without NaN or undefined', () => {
+  const state = baseState()
+  const baseline = formatState(state)
+  const malformed = [
+    null,
+    5,
+    'wall',
+    [],
+    {},
+    { kind: 'wall' },
+    { kind: 'wall', x: 1 },
+    { kind: 'wall', x: 1.5, y: 0 },
+    { kind: 'wall', x: '1', y: 0 },
+    { kind: 'wall', x: NaN, y: 0 },
+    { kind: 'wall', x: Infinity, y: 0 },
+    { kind: 'torch', x: 1, y: 0 },
+    { kind: 9, x: 1, y: 0 },
+  ]
+  assert.equal(formatState({ ...state, structures: malformed }), baseline)
+  const text = formatState({
+    ...state,
+    structures: [...malformed, { kind: 'pillar', x: 2, y: -1, variant: 1 }],
+  })
+  const line = 'Structure blocks in view: pillar 1. Nearest: pillar at (2, -1), distance 1.'
+  assert.ok(text.split('\n').includes(line))
+  assert.equal(text.includes('undefined'), false)
+  assert.equal(text.includes('NaN'), false)
+  assert.equal(text.split('\n').filter((l) => l.startsWith('Structure blocks in view:')).length, 1)
+})
+
+test('structure nearest block is deterministic on distance ties and when self is missing', () => {
+  const state = baseState()
+  const one = formatState({
+    ...state,
+    structures: [
+      { kind: 'pillar', x: 1, y: 1, variant: 0 },
+      { kind: 'wall', x: 0, y: 0, variant: 0 },
+    ],
+  })
+  const two = formatState({
+    ...state,
+    structures: [
+      { kind: 'wall', x: 0, y: 0, variant: 0 },
+      { kind: 'pillar', x: 1, y: 1, variant: 0 },
+    ],
+  })
+  assert.ok(one.split('\n').includes(
+    'Structure blocks in view: wall 1, pillar 1. Nearest: wall at (0, 0), distance 1.',
+  ))
+  assert.equal(one, two)
+  assert.equal(
+    describeStructures([{ kind: 'rubble', x: 2, y: 2 }], null),
+    'Structure blocks in view: rubble 1.',
+  )
+})
+
+test('structure summary appears in get_state output and prompt/tool text documents it', async () => {
+  const state = baseState({
+    structures: [
+      { kind: 'wall', x: 1, y: 2, variant: 0 },
+      { kind: 'pillar', x: -1, y: 0, variant: 0 },
+      { kind: 'floor', x: 1, y: 0, variant: 0 },
+      { kind: 'floor', x: 0, y: 0, variant: 2 },
+      { kind: 'floor', x: 0, y: 1, variant: 3 },
+      { kind: 'rubble', x: 2, y: 1, variant: 0 },
+    ],
+    solar: null,
+  })
+  const harness = makeToolHarness(state)
+  const got = await callTool(harness, 'adventure_get_state')
+  assert.ok(got.text.split('\n').includes(
+    'Structure blocks in view: wall 1, pillar 1, floor 3, rubble 1. Nearest: floor at (1, 0), distance 0.',
+  ))
+  assert.equal(got.text.includes('Local solar time:'), false)
+  assert.match(harness.tools.get('adventure_get_state').description, /Structure blocks in view:/)
+  assert.match(harness.tools.get('adventure_get_state').description, /wall and pillar are blocking/)
+  const prompt = buildControlPrompt(defaultPolicy(), { worldId: 'world-7', actorId: 'ai-1' })
+  assert.match(prompt, /Structure blocks in view:/)
+  assert.match(prompt, /wall and pillar are blocking; floor and rubble are walkable/)
+  assert.match(prompt, /independent ruins, not quests, tasks, NPCs or items/)
 })
