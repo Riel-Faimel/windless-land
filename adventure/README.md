@@ -34,6 +34,16 @@
 - 不再按区块计算整体性、相合性组成或出现概率，也不存在区块生成顺序依赖。旧 `terrain-v1` 世界和迁移工具已删除，运行时只接受 `terrain-v2`。
 - 预览使用 `python -m adventure.terrain.tools.preview`。
 
+## 结构后层与荒原残垣（structures）
+
+结构（ruin / structure block）是**独立于地形的后层**，不是地形模块，也不参与地形生成或仲裁。地形区块照原有流程生成完成后，`World._populate_chunk` 才调用 `StructureManager` 处理该区块；结构模块只读取最终地形 key、纯字段样本和占用格，返回结构块，不改写 terrain。代码在 [`adventure/structures/`](structures/)，独立协议与限制见 [`structures/README.md`](structures/README.md)。
+
+- **独立协议**：`StructureBlockSpec`（key、name、variants、blocking）和默认调色板（`wall` 残墙、`pillar` 石柱、`floor` 石板、`rubble` 碎石；前两者阻挡、后两者可走）；`StructureSpec` 声明 key、name、`seed_label`、每区块 `chance` 和允许引用的 `block_kinds`；`StructureModule` Protocol 只要求 `.spec` 和 `generate(ctx) -> sequence[BlockPlacement]`，模块必须纯粹确定（用 `ctx.unit(...)` 的 `SeedTree` 派生值，不用全局 RNG，可返回空）。`StructureRegistry` 校验唯一模块/块 key、spec 类型、可调用 generate 和引用块是否存在；`StructureContext` 提供 chunk 坐标、16×16 地形 key、`world_x/world_y` 转换、`field_sample`、`unit`、chunk-local `occupied` 和 `place` helper。`StructureManager` 按注册顺序逐模块用 `SeedTree.unit(seed_label + "/chunk", cx, cy) < chance` 掷骰，校验边界/重复/已知块/变体/与 actor 及先前模块不重叠后再原子写入 `StructureBlock` 缓存。
+- **第一个模块 `ruined_foundation`（荒原残垣）**：9×7 残破石基，4 种朝向；一侧是始终完整的柱廊背墙（5 个石柱 + 4 段残墙，全部阻挡），其余墙段确定性 decay 成残墙/碎石/空缺，正面有 3 格门洞，核心 12 格石板和门洞通道始终可走，周围有稀疏碎石。只放在可走的草地/湿地（`grass`/`wetland`），不落在水或阻挡地形；actor 或先前结构占用的格直接留洞。频率常量 `RUINED_FOUNDATION_CHANCE = 0.06`（每区块约 6%；平均约 17 区块一处），可调；其他 decay/尺寸常量在模块顶部。本批只有这一种结构，没有 instances、地牢、任务、NPC 或美术重做。
+- **World 接入**：`World.structure_manager`、`World.structure_registry`、`World.structures`（按 `(y, x)` 排序的 `tuple[StructureBlock, ...]`）只读；`World(structure_registry=...)`、`World.create/open_or_create/load(..., structure_registry=...)` 可注入注册表（测试用）；`world.structures_at(x, y)` / `world.blocking_structure_at(x, y)` 是按需物化区块的只读 helper。结构层先于实体层运行：`EntityManager.populate_chunk` 的占用集合为 actor 格 ∪ 结构格，树/石/树桩/树莓不会长在结构块上。区块首次 pop 会递增 revision 并随 `ensure_rect`/view 等保存；已 populated 的区块（含读档恢复的）绝不重掷或重生，第二次请求不改变 revision。
+- **阻挡与快照**：`_probe_surface` 与 `_probe_creature_surface` 在已生成区块上同时检查 blocking 结构块、地形和实体；未生成区块仍只用高程陆地代理，tick 不会为结构生成区块。`view_snapshot` / `observation_snapshot` 顶层新增 `structures` 列表（仅矩形内、按 `(y, x)` 排序），每项恰好 `{"kind", "x", "y", "variant"}`；中心角色缺失时 observation 的列表为空。`world_snapshot` 不含 `structures`；`view.walkable` 仍只描述地形可走性（与既有实体约定一致），blocking 由服务端探测和 `structures` 列表表达。API 版本仍为 **v5**（additive 字段）。客户端/UI 绘制由后续提交接入，本次不改 `ui.py`、`client.py`、`adventure-plugin/**`。
+- **第一版限制**：严格 chunk-local，模块只能写当前 16×16 区块；跨区块残垣尚未实现。没有运行时建造/拆除。完整说明见 [`structures/README.md`](structures/README.md)。
+
 ## 世界实体与生物
 
 世界里有服务端权威的静态实体 **树（`tree`）**、**树莓丛（`raspberry_bush`）**、**碎石（`rock`）** 和 **木桩（`stump`）**，以及由区域生态（local 256×256 / macro 1024×1024）决定的生物 **兔子（`rabbit`）**、**鸟（`bird`）** 和 **狐狸（`fox`）**。静态实体由世界种子经 `SeedTree` 按区块惰性生成；生物由 `SeedTree` + 区域坐标确定性初始化，使用稳定的实体/生物 ID，同一 seed 的结果可复现。新世界会立即生成出生区块的静态实体，生物区域在 view/observe 登记兴趣时按需生成。
@@ -52,7 +62,7 @@
 - **P8 兴趣持久化**：`InterestTracker` 的 records（`x/y/lastAt/sequence`）、TTL、cap、sequence 和累计 evictions 写入 `ecology.interest`；读档时按当前 clock prune，超限恢复时按同一确定性顺序淘汰。可调用 `EcologyManager.clear_interest()` 清空。`updatedAt` 也写入每个已模拟 region。真实服务端进程运行 `WorldSimulation` 后台线程（默认每 0.25 秒 tick，最多每 15 秒保存一次，停服时最终保存）；`World` 本身不启动线程。
 - 区域生态通过 `World.ecology` 访问（`EcologyConfig` / `World(interest_ttl_seconds=..., max_active_local_regions=..., ecology_clock=..., ecology_config=..., ecology_registry=...)` 配置）：`region_state(RegionKey)`、`region_habitat(RegionKey)`、`carrying_capacity(region, species)`、`active_local_regions()`、`consume_forage(region, forage_key, amount)`、`scale_registry(scale)`、`scale_species_keys(scale)`、`registry`、`to_payload()`、`debug_summary()`、`clear_interest()`。`RegionState.food_web` 是保存的 `FoodWeb`，`RegionState.habitat` 是运行时的近似 `RegionHabitat`。`EcologyConfig(food_web_config=FoodWebConfig(...))` 可调整未来区域的 P4 抽样。`World` 也提供 `active_local_regions()`、`register_interest_rect(...)` 和 `consume_forage(...)` 的便捷入口。区域状态由稀疏确定性高程采样估计陆地/草场/habitat（elevation/slope 来自样本；temperature 取 field_model 的 `ClimateField.temperature(区域中心)`；humidity/flow 是陆地比例粗代理；wind 为 0；地形只近似为 grass/wetland/ocean），不为了估计资源生成整区区块或逐格模拟。
 - 花丛再生通过 `World.add_tick_listener(callback)` 接入同一个 tick 循环（`World` 初始化时已注册）；回调签名是 `callback(world, now) -> int | bool`，返回状态变化数量。其他周期系统也应使用这个机制，不要另起线程。
-- `view` 和 `observation` 快照新增顶层 `entities`、`creatures` 列表，只包含该视野/观察区域内的项；两个请求都会登记对应矩形的区域兴趣。两者还包含顶层 `chat` 列表，见下方“附近公开聊天”；顶层 `solar` 是按当前请求/位置派生的本地太阳时（见“经度太阳时与昼夜”）。`world` 快照保持原来的字段，不带 `solar`。
+- `view` 和 `observation` 快照顶层有 `entities`、`creatures`、`structures` 列表，只包含该视野/观察区域内的项（结构项恰好 `{kind, x, y, variant}`）；两个请求都会登记对应矩形的区域兴趣。两者还包含顶层 `chat` 列表，见下方“附近公开聊天”；顶层 `solar` 是按当前请求/位置派生的本地太阳时（见“经度太阳时与昼夜”）。`world` 快照保持原来的字段，不带 `solar` 或 `structures`。
 
 ## 附近公开聊天
 
@@ -67,7 +77,7 @@
 - 本地相位 `phase = ((epoch / SOLAR_DAY_SECONDS) + (x / LONGITUDE_PERIOD_CELLS)) % 1.0`：0 = 本地午夜，0.25 = 日出，0.5 = 正午，0.75 = 日落；向东（x 更大）本地时间更晚，所有 y 共用同一相位。`epoch` 是服务端快照的绝对时间基准（ecology 时钟使用的 Unix 秒），**不存在**每世界可变的 `is_day` 或 phase 字段；每个请求/位置都从当前时间重新派生。
 - `sun_elevation(phase) = sin(tau * (phase - 0.25))`（午夜 -1，正午 +1）。`daylight` 在太阳高度 -0.12..+0.12 之间用 smoothstep 平滑地从 0 到 1；`period` 在高度 ≤ -0.12 时为 `night`，≥ +0.12 时为 `day`，其间为 `twilight`。`longitudeDegrees(x)` 绕回 `[0, 360)`；`localHour` 在 `[0, 24)`；`localClock` 向下取整到分钟并格式化成 24 小时制 `HH:MM`（`00:00`..`23:59`）。
 - `SolarSnapshot.sample(epoch, x)` 是 frozen dataclass；`sample_at(x)` 在同一 epoch 重采样任意其他列，`advance(seconds)` 前进时间，`daylight_at(snapshot, x)` 是给 UI 的任意列白昼辅助函数。`to_payload()` / `from_payload()` 处理可 JSON/MessagePack 的字符串键对象；`from_payload()` 对缺失、截断、类型错误或与 epoch/x 不一致的数据返回 `None`，不会破坏正常视野。
-- `World.view_snapshot` 与 `observation_snapshot` 在顶层加入 `solar`，用登记兴趣时同一个显式 `now`/默认 ecology 时钟和中心角色 x 生成。其键恰好是 `epoch`、`x`、`longitudeDegrees`、`longitudePeriodCells`、`dayLengthSeconds`、`phase`、`localHour`、`localClock`、`sunElevation`、`daylight`、`period`。中心角色不存在时观察快照的 `solar` 为 `null`。`world_snapshot` 不加 `solar`；**不改变 `SAVE_FORMAT`（仍为 6）或 `API_VERSION`（仍为 5），也不向存档写入任何太阳时字段**。
+- `World.view_snapshot` 与 `observation_snapshot` 在顶层加入 `solar`，用登记兴趣时同一个显式 `now`/默认 ecology 时钟和中心角色 x 生成。其键恰好是 `epoch`、`x`、`longitudeDegrees`、`longitudePeriodCells`、`dayLengthSeconds`、`phase`、`localHour`、`localClock`、`sunElevation`、`daylight`、`period`。中心角色不存在时观察快照的 `solar` 为 `null`。`world_snapshot` 不加 `solar`；太阳时本身不写任何存档字段。**当前 `SAVE_FORMAT` 为 7（结构层新增，见下），`API_VERSION` 仍为 5**。
 - 客户端 `RemoteWorld.solar` 解析为 `SolarSnapshot | None`，缺失或非法 `solar` 的 mock/旧状态视为 `None` 且不影响其他状态；`fetch_map()` 仍返回原始 state。`RemoteWorld.solar_at(x)` / `daylight_at(x)` 可在最近一次快照的同一 epoch 对任意 x 重采样。
 - 桌面 UI 不等待世界 revision 或网络变化：`MainWindow` 顶栏新增紧凑 `solar_label` 芯片（例如 `太阳时 12:34 · 昼`；`暮` 为晨昏，`夜` 为夜），提示说明经度、每宏观区域列 1 太阳时和 24 分钟一昼夜；专用 0.5 秒计时器推动标签与重绘，关闭窗口时停止。主画布在绘制完地形/景物/角色等最上层按每个可见世界 x 的白昼计算 28 段水平半透明夜色渐变（低饱和冷蓝灰、峰值 alpha 128，白昼为 0，晨昏平滑）；不是整张统一的全局开关。地图窗口在标记下方对地图矩形用同一规则着色，并在信息标签追加太阳时/时段；其计时器在关闭时停止。没有 `solar` 的假世界不显示芯片、不染色、不报错。本次只在已有画面上叠加夜色和太阳时，不改变现有地形/美术风格，不做整体美术重做。
 
@@ -80,8 +90,8 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/world` | 世界元数据和全部角色 |
-| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`、最近可见 `chat`、该角色的 `inventory` 和按请求派生的顶层 `solar` |
-| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`、最近可见 `chat`、该角色的 `inventory` 和顶层 `solar`（无中心角色时为 `null`） |
+| `GET /api/world/view?center=<actorId>&width=&height=` | 以指定角色为中心的视野、全部角色、可见的 `entities`/`creatures`/`structures`、最近可见 `chat`、该角色的 `inventory` 和按请求派生的顶层 `solar` |
+| `GET /api/world/observe?center=<actorId>&radius=&since=&waitMs=` | 紧凑观察、长轮询、可见的 `entities`/`creatures`/`structures`、最近可见 `chat`、该角色的 `inventory` 和顶层 `solar`（无中心角色时为 `null`） |
 | `GET /api/world/ecology` | 只读生态调试摘要（`EcologyManager.debug_summary()`；host/controller 均可，受世界头守卫）；不触发模拟、登记兴趣或写盘 |
 | `POST /api/controllers` | 领取或创建角色，返回 controller token |
 | `POST /api/controllers/release` | 释放 controller |
@@ -111,9 +121,10 @@
 
 ## 存档格式
 
-当前只支持 **format 6** 的二进制世界存档 **`world.msgpack`**（世界目录下的标准文件名）。存档由 `adventure.wire.pack_wire` 写出、`unpack_wire` 读入，顶层是一个字符串键 map；不再写、也不再读 JSON 世界存档。**旧 format 5、旧 JSON、旧 `creatures` 顶层键、旧 ecology version 1–4、legacy foodWeb/旧 agent 字段迁移、缺省字段/top-level key fallback、旧 `terrain-v1` 迁移工具均已删除**；读档只接受当前 schema，缺失必需 key、旧版本、错误类型或损坏的 MessagePack 都抛 `SaveError`。
+当前只支持 **format 7** 的二进制世界存档 **`world.msgpack`**（世界目录下的标准文件名）。存档由 `adventure.wire.pack_wire` 写出、`unpack_wire` 读入，顶层是一个字符串键 map；不再写、也不再读 JSON 世界存档。**旧 format 6、旧 format 5、旧 JSON、旧 `creatures` 顶层键、旧 ecology version 1–4、legacy foodWeb/旧 agent 字段迁移、缺省字段/top-level key fallback、旧 `terrain-v1` 迁移工具均已删除**；读档只接受当前 schema，缺失必需 key、旧版本、错误类型或损坏的 MessagePack 都抛 `SaveError`。
 
-- 必需顶层键：`format`（=6）、`worldId`、`worldName`、`generator`、`seed`、`chunkSize`、`actors`、`chat`、`entities`、`ecology`、`chunks`、`inventories`、`flower_regrowth`、`accounts`、`createdAt`、`updatedAt`。新存档总是全部写出；未知/缺失/损坏字段直接报错，不做兼容填充。
+- 必需顶层键：`format`（=7）、`worldId`、`worldName`、`generator`、`seed`、`chunkSize`、`actors`、`chat`、`entities`、`structures`、`ecology`、`chunks`、`inventories`、`flower_regrowth`、`accounts`、`createdAt`、`updatedAt`。新存档总是全部写出；未知/缺失/损坏字段直接报错，不做兼容填充。
+- `structures` 固定为 `{"version": 1, "populatedChunks": ["cx,cy", ...], "blocks": [{"kind", "x", "y", "variant"}, ...]}`；`populatedChunks` 是已处理区块（含没有落块的已掷骰区块），读档后这些区块不再重掷/重生成，已有块原样恢复。读档校验 version、chunk key、块字段（缺失/额外字段、未知 kind、越界 variant、重复格、非整数坐标都拒绝）；没有旧结构字段 fallback。
 - `actors` 是角色列表（`actorId/kind/name/x/y/steps`）。`accounts` 为 `{"version":1,"accounts":[{"name","kind","actorId","passwordHash","resumeRevision","resumeTokenHash"}]}`；每账号绑定恰好一个角色，密码只存 PBKDF2-HMAC-SHA256 verifier，resumeToken 只存 SHA-256 hash。账号角色在所有读档/重启后初始 hidden，直到 login/resume/heartbeat。
 - `chunks` 以 `"cx,cy"` 为键保存当前 `terrain-v2` 区块；`entities` 为 `{"populatedChunks":[...],"list":[...]}`；`ecology` 当前 `version=5`，每个 local/macro 区域必需 `x/y/forage/populations/updatedAt/migrationCooldown/homeLocal/foodWeb`（local 还必需 `agents`），顶层必需 `interest`（TTL/cap/sequence/evictions/records）；new region 不重抽 web，旧 ecology 不读取。
 - `chat` 是最近至多 `CHAT_HISTORY_LIMIT=200` 条消息，每条必需公共字段和 `audience`（缺失 audience 不再 fallback）；`inventories` 必须为当前每个 actorId 提供完整 9 格 hotbar + 27 格 backpack（未知/缺失 actor 条目报错）；`flower_regrowth` 是 `"x,y" -> 墙钟秒` map；`entities`、`chat`、`inventories`、`flower_regrowth`、`accounts` 等都必需，不再有“缺 key 按空状态”分支。
@@ -210,5 +221,5 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-adventure-exe.ps1 -Msix
 - 桌面界面已接入账号登录、注册、恢复和“退出角色”。登录/注册成功后只在本机保存服务器地址、昵称与 `resumeToken`（不保存密码），明确退出会清除已保存的 `resumeToken`。正常关闭客户端窗口只会停止心跳/释放 controller，角色在在线宽限期（默认 30 秒）后隐藏，不会吊销账号凭据；需要立即退出账号时请点击顶栏“退出角色”。本地 host-token 人类角色不显示该按钮。
 - 一个 controller 只控制一个角色；一个角色同时只属于一个 controller。controller 是运行时的；host token 不能领取账号角色。
 - 多个客户端同时运行时，关闭所有客户端会停止服务端；如果只想保留服务端，请直接运行 `python -m adventure.server`。
-- 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集与再生。固定 `follow` 是一个事件处理动作。
+- 没有战斗、通用寻路、食用/使用/丢弃物品或物品合成；采集目前只支持花簇和服务端 `harvest_entity_at` hook 接入的树莓丛，地形变化只限花丛采集与再生。固定 `follow` 是一个事件处理动作。结构目前是 chunk-local 的静态残垣（`ruined_foundation`），没有跨区块结构、建造/拆除或客户端绘制。
 - 旧版 API（`/api/state`、`/api/observe`、`/api/join`、`/api/move`、`/api/say`）、旧版世界存档和 `empty-v1` generator 不在运行时兼容；`terrain-v1` 迁移工具已删除。旧版插件事件策略（v2/v3）也不再迁移，读取时按无效处理并使用当前 v4 默认策略。

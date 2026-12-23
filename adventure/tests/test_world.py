@@ -422,8 +422,8 @@ class WorldGenerationTests(unittest.TestCase):
 
         world.save()
         payload = read_save_payload(self.save_path)
-        self.assertEqual(payload["format"], 6)
-        self.assertEqual(SAVE_FORMAT, 6)
+        self.assertEqual(payload["format"], 7)
+        self.assertEqual(SAVE_FORMAT, 7)
 
         def has_solar_key(value: object) -> bool:
             if isinstance(value, dict):
@@ -440,7 +440,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(again["solar"], west["solar"])
         self.assertEqual(self.save_path.read_bytes(), before)
 
-    def test_format_six_requires_world_identity_name_and_unique_actors(self) -> None:
+    def test_format_seven_requires_world_identity_name_and_unique_actors(self) -> None:
         World.create("missing-id", self.save_path)
         original = read_save_payload(self.save_path)
         for field in ("worldId", "worldName"):

@@ -143,7 +143,7 @@ K_F     = P_R × η_C / d_F                    # 狐的承载量；d_F 用兔当
 
 ## 8. 存档格式（当前）
 
-- 世界存档是 **format 6** 的二进制 **`world.msgpack`**（`adventure.wire` MessagePack），不是 JSON。`World.load` 只支持当前 format/ecology 版本；旧 format、旧 ecology v1–v4、旧字段迁移、缺少必需 key 和缺失字段 fallback 全部删除并报 `SaveError`；旧存档请直接删除，不做迁移。
+- 世界存档是 **format 7** 的二进制 **`world.msgpack`**（`adventure.wire` MessagePack），不是 JSON。`World.load` 只支持当前 format/ecology 版本；旧 format（含 format 6）、旧 ecology v1–v4、旧字段迁移、缺少必需 key 和缺失字段 fallback 全部删除并报 `SaveError`；旧存档请直接删除，不做迁移。
 - 顶层 **`ecology`** 是必需键，`version=5`，必需 `local`、`macro`、`interest`。每个 local/macro 区域必需 `x`、`y`、`forage`、`populations`、`updatedAt`、`migrationCooldown`、`homeLocal`、`foodWeb`（local 还必需 `agents`）。新区域创建时抽样并持久化 `FoodWeb`，读档不重抽。
 - P8 把区域 `updatedAt`、macro `migrationCooldown` 和顶层 `interest`（TTL/cap/sequence/evictions/records）写入当前 schema；load 时按当前 clock prune，重启后 TTL/cap 与 touch sequence 保持，可显式清空。`agents` 的当前生命史/flock 字段必须完整（P5/P7 旧字段迁移已删除）。
 - **静态实体仍在顶层 `entities`**（必需 `populatedChunks`/`list`）；**新存档不写顶层 `creatures`**，但**视图/观察响应仍使用 `creatures` 字段**，其值从活跃生态区/活跃兴趣投影得到，客户端与 API 字段名保持。

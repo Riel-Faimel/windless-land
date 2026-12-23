@@ -1,7 +1,8 @@
 """The top-level world manager.
 
-``World`` composes a terrain manager and an actor manager. It coordinates their
-shared concerns (locking, revision accounting, persistence and snapshots) while
+``World`` composes a terrain manager, an independent post-terrain structure
+layer, an entity manager and an actor manager. It coordinates their shared
+concerns (locking, revision accounting, persistence and snapshots) while
 leaving chunk ownership and actor behavior to the managers themselves. Actors
 are addressed by stable IDs; there is no special human or AI code path.
 
@@ -59,6 +60,11 @@ from .inventory import (
 )
 from .seeds import normalize_seed, random_seed
 from .solar import SolarSnapshot
+from .structures import (
+    StructureBlock,
+    StructureManager,
+    StructureRegistry,
+)
 from .terrain import (
     CHUNK_SIZE,
     DEFAULT_GENERATOR_ID,
@@ -70,7 +76,7 @@ from .terrain import (
 from .terrain.root.derive import SeedTree
 from .wire import WireDecodeError, WireEncodeError, pack_wire, unpack_wire
 
-SAVE_FORMAT = 6
+SAVE_FORMAT = 7
 WORLD_SAVE_FILENAME = "world.msgpack"
 ACCOUNT_GRACE_SECONDS = 30.0
 CHAT_RADIUS = chat_module.CHAT_RADIUS
@@ -195,6 +201,8 @@ class World:
         flower_regrowth_seconds: float | None = None,
         entities: Mapping[str, Any] | None = None,
         entity_registry: EntityRegistry | None = None,
+        structures: Mapping[str, Any] | None = None,
+        structure_registry: StructureRegistry | None = None,
         ecology: Mapping[str, Any] | None = None,
         ecology_config: EcologyConfig | Mapping[str, Any] | None = None,
         ecology_clock: Callable[[], float] | None = None,
@@ -230,6 +238,16 @@ class World:
         else:
             default_actors = list(actors)
         self._seed_tree = SeedTree(self.seed_int, self.generator_id)
+        # The independent structure layer runs after terrain generation.  It
+        # reads finalized terrain keys and pure field samples but never edits
+        # chunks or participates in terrain arbitration.
+        self._structure_manager = StructureManager(
+            self._seed_tree,
+            registry=structure_registry,
+            terrain_key_for_code=self._terrain_key_for_code,
+            field_sampler=self._field_sample_at,
+            state=structures,
+        )
         self._entity_manager = EntityManager(
             self._seed_tree,
             self._chunk_manager,
@@ -368,6 +386,16 @@ class World:
         return self._entity_manager.registry
 
     @property
+    def structure_manager(self) -> StructureManager:
+        """The independent post-terrain structure layer."""
+        return self._structure_manager
+
+    @property
+    def structure_registry(self) -> StructureRegistry:
+        """The structure module/block registry used for placement."""
+        return self._structure_manager.registry
+
+    @property
     def creature_manager(self) -> EcologyManager:
         """Compatibility facade: region ecology now owns individual creatures."""
         return self._ecology
@@ -397,6 +425,7 @@ class World:
         ecology_clock: Callable[[], float] | None = None,
         ecology_registry: EcologyRegistry | None = None,
         entity_registry: EntityRegistry | None = None,
+        structure_registry: StructureRegistry | None = None,
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
@@ -412,13 +441,15 @@ class World:
             ecology_clock=ecology_clock,
             ecology_registry=ecology_registry,
             entity_registry=entity_registry,
+            structure_registry=structure_registry,
             interest_ttl_seconds=interest_ttl_seconds,
             max_active_local_regions=max_active_local_regions,
             raspberry_regrow_seconds=raspberry_regrow_seconds,
         )
-        # The spawn chunk is the first "visible" region; its entities are
-        # materialized immediately.  Regional creature populations are created
-        # lazily when the region becomes an active view/observe interest.
+        # The spawn chunk is the first "visible" region; its structures and
+        # static entities are materialized immediately.  Regional creature
+        # populations are created lazily when the region becomes an active
+        # view/observe interest.
         with world._lock:
             spawn_actor = world.actors[0]
             world._populate_chunk(
@@ -439,6 +470,7 @@ class World:
         ecology_clock: Callable[[], float] | None = None,
         ecology_registry: EcologyRegistry | None = None,
         entity_registry: EntityRegistry | None = None,
+        structure_registry: StructureRegistry | None = None,
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
@@ -452,6 +484,7 @@ class World:
                 ecology_clock=ecology_clock,
                 ecology_registry=ecology_registry,
                 entity_registry=entity_registry,
+                structure_registry=structure_registry,
                 interest_ttl_seconds=interest_ttl_seconds,
                 max_active_local_regions=max_active_local_regions,
                 raspberry_regrow_seconds=raspberry_regrow_seconds,
@@ -462,6 +495,7 @@ class World:
             ecology_clock=ecology_clock,
             ecology_registry=ecology_registry,
             entity_registry=entity_registry,
+            structure_registry=structure_registry,
             interest_ttl_seconds=interest_ttl_seconds,
             max_active_local_regions=max_active_local_regions,
             raspberry_regrow_seconds=raspberry_regrow_seconds,
@@ -476,6 +510,7 @@ class World:
         ecology_clock: Callable[[], float] | None = None,
         ecology_registry: EcologyRegistry | None = None,
         entity_registry: EntityRegistry | None = None,
+        structure_registry: StructureRegistry | None = None,
         interest_ttl_seconds: float | None = None,
         max_active_local_regions: int | None = None,
         raspberry_regrow_seconds: float | None = None,
@@ -506,6 +541,7 @@ class World:
             "actors",
             "chat",
             "entities",
+            "structures",
             "ecology",
             "chunks",
             "inventories",
@@ -608,6 +644,14 @@ class World:
         except (TypeError, ValueError) as error:
             raise SaveError(f"存档中的账号无效: {error}") from error
 
+        # ``None`` is the in-memory "fresh manager" default, so the persisted
+        # structures object must be checked for object-ness before it is
+        # passed to the constructor (a null structures value is not a fresh
+        # world, it is a malformed save).
+        raw_structures = payload["structures"]
+        if not isinstance(raw_structures, Mapping):
+            raise SaveError("存档中的 structures 必须是一个对象。")
+
         try:
             world = cls(
                 seed=seed,
@@ -624,6 +668,8 @@ class World:
                 flower_regrowth=flower_regrowth,
                 entities=payload["entities"],
                 entity_registry=entity_registry,
+                structures=raw_structures,
+                structure_registry=structure_registry,
                 ecology=payload["ecology"],
                 ecology_config=ecology_config,
                 ecology_clock=ecology_clock,
@@ -634,7 +680,9 @@ class World:
                 accounts=accounts,
             )
         except (TypeError, ValueError) as error:
-            raise SaveError(f"存档中的实体、生态或账号数据无效: {error}") from error
+            raise SaveError(
+                f"存档中的实体、结构、生态或账号数据无效: {error}"
+            ) from error
         return world
 
     # -------------------------------------------------------------- geometry
@@ -836,6 +884,12 @@ class World:
             return self._entity_manager.entities
 
     @property
+    def structures(self) -> tuple[StructureBlock, ...]:
+        """All materialized structure blocks, ordered by ``(y, x)``."""
+        with self._lock:
+            return self._structure_manager.blocks
+
+    @property
     def creatures(self) -> tuple[Creature, ...]:
         with self._lock:
             return self._ecology.creatures
@@ -909,6 +963,15 @@ class World:
     def _actor_positions(self) -> set[tuple[int, int]]:
         return {(actor.x, actor.y) for actor in self._actor_manager.visible_actors}
 
+    def _terrain_key_for_code(self, code: int) -> str:
+        """Read-only terrain key lookup for the structure layer."""
+        module, _variant = self._chunk_manager.registry.decode(code)
+        return module.spec.key
+
+    def _field_sample_at(self, x: int, y: int):
+        """Pure finalized field sample lookup for the structure layer."""
+        return self._chunk_manager.field_model.sample(x, y)
+
     def _populate_chunk(
         self,
         cx: int,
@@ -916,19 +979,28 @@ class World:
         *,
         populate_entities: bool = True,
     ) -> bool:
-        """Lazily materialize one chunk's static entities; return whether it changed.
+        """Lazily materialize one chunk's structures and static entities.
 
         Creatures are regional-ecology state in P2 and are not spawned per
-        chunk; chunk generation only materializes terrain and static entities.
+        chunk.  Terrain is generated first (unchanged); only afterwards does
+        the independent structure layer run.  Entity placement then skips
+        every cell occupied by an actor or by any structure block.
+        Returns whether this call newly populated structures or entities.
         """
         with self._lock:
             chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
             if created:
                 self._bump_revision(1)
                 self._dirty = True
-            occupied = self._actor_positions()
+            actor_cells = self._actor_positions()
             changed = False
-            if populate_entities and self._entity_manager.populate_chunk(chunk, occupied):
+            # Structure layer first, reading finalized terrain and actor cells.
+            if self._structure_manager.populate_chunk(chunk, actor_cells):
+                changed = True
+            structure_cells = self._structure_manager.cells_in_chunk(cx, cy)
+            if populate_entities and self._entity_manager.populate_chunk(
+                chunk, actor_cells | structure_cells
+            ):
                 changed = True
             if changed:
                 self._bump_revision(1)
@@ -947,21 +1019,25 @@ class World:
             return changed
 
     def _probe_surface(self, x: int, y: int) -> tuple[bool, bool]:
-        """Terrain + tree blocking probe used by actors and ground creatures."""
+        """Terrain + structure + entity blocking probe for actors."""
         with self._lock:
             walkable, created = self._chunk_manager.probe_walkable(x, y)
             if walkable:
                 self._populate_chunk(x // CHUNK_SIZE, y // CHUNK_SIZE)
-                if self._entity_manager.blocking_at(x, y) is not None:
+                if (
+                    self._structure_manager.blocking_at(x, y) is not None
+                    or self._entity_manager.blocking_at(x, y) is not None
+                ):
                     walkable = False
             return walkable, created
 
     def _probe_creature_surface(self, x: int, y: int) -> tuple[bool, bool]:
         """Cheap ground-agent probe that never materializes terrain chunks.
 
-        Already-generated chunks keep exact terrain/tree checks.  Outside them
-        the elevation-only land proxy is used, so a tick cannot trigger
-        expensive chunk generation for agents scattered across a region.
+        Already-generated chunks keep exact terrain/structure/entity checks.
+        Outside them the elevation-only land proxy is used, so a tick cannot
+        trigger expensive chunk generation for agents scattered across a
+        region.
         """
         with self._lock:
             cx, cy = x // CHUNK_SIZE, y // CHUNK_SIZE
@@ -971,9 +1047,15 @@ class World:
                     chunk.tile(x % CHUNK_SIZE, y % CHUNK_SIZE)
                 )
                 if walkable:
-                    if not self._entity_manager.is_populated(cx, cy):
+                    if (
+                        not self._structure_manager.is_populated(cx, cy)
+                        or not self._entity_manager.is_populated(cx, cy)
+                    ):
                         self._populate_chunk(cx, cy)
-                    if self._entity_manager.blocking_at(x, y) is not None:
+                    if (
+                        self._structure_manager.blocking_at(x, y) is not None
+                        or self._entity_manager.blocking_at(x, y) is not None
+                    ):
                         walkable = False
                 return walkable, False
             key = (x, y)
@@ -1246,6 +1328,18 @@ class World:
         with self._lock:
             self.ensure_rect(x, y, 1, 1, save=False)
             return self._entity_manager.blocking_at(x, y)
+
+    def structures_at(self, x: int, y: int) -> tuple[StructureBlock, ...]:
+        """Return structure blocks on one cell, materializing the chunk if needed."""
+        with self._lock:
+            self.ensure_rect(x, y, 1, 1, save=False)
+            return self._structure_manager.structures_at(x, y)
+
+    def blocking_structure_at(self, x: int, y: int) -> StructureBlock | None:
+        """Return a blocking structure block on one cell, or None."""
+        with self._lock:
+            self.ensure_rect(x, y, 1, 1, save=False)
+            return self._structure_manager.blocking_at(x, y)
 
     def creatures_at(self, x: int, y: int) -> tuple[Creature, ...]:
         """Return creatures currently standing on one cell."""
@@ -1649,6 +1743,14 @@ class World:
         walkable = [[self._chunk_manager.is_walkable(code) for code in row] for row in tiles]
         return tiles, walkable
 
+    def _structures_payload(
+        self, x0: int, y0: int, x1: int, y1: int
+    ) -> list[dict[str, Any]]:
+        return [
+            block.to_dict()
+            for block in self._structure_manager.blocks_in_rect(x0, y0, x1, y1)
+        ]
+
     def world_snapshot(self) -> dict[str, Any]:
         with self._lock:
             self.expire_account_presence()
@@ -1723,6 +1825,7 @@ class World:
                     entity.to_dict()
                     for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
                 ],
+                "structures": self._structures_payload(x0, y0, x1, y1),
                 "creatures": [
                     creature.to_dict()
                     for creature in self._ecology.creatures_in_rect(
@@ -1768,6 +1871,7 @@ class World:
             center = self.visible_actor(center_actor_id)
             area = None
             entities_payload: list[dict[str, Any]] = []
+            structures_payload: list[dict[str, Any]] = []
             creatures_payload: list[dict[str, Any]] = []
             if center is not None:
                 width = radius * 2 + 1
@@ -1795,6 +1899,7 @@ class World:
                     entity.to_dict()
                     for entity in self._entity_manager.in_rect(x0, y0, x1, y1)
                 ]
+                structures_payload = self._structures_payload(x0, y0, x1, y1)
                 creatures_payload = [
                     creature.to_dict()
                     for creature in self._ecology.creatures_in_rect(
@@ -1827,6 +1932,7 @@ class World:
                     else None
                 ),
                 "entities": entities_payload,
+                "structures": structures_payload,
                 "creatures": creatures_payload,
                 "radius": radius,
                 "area": area,
@@ -1848,6 +1954,7 @@ class World:
                 "actors": [actor.to_dict() for actor in self._actor_manager.actors],
                 "chat": self._chat.to_payload(),
                 "entities": self._entity_manager.to_payload(),
+                "structures": self._structure_manager.to_payload(),
                 "ecology": self._ecology.to_payload(),
                 "chunks": self._chunk_manager.save_payload(),
                 "inventories": self._inventories.to_payload(actor_ids),

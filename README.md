@@ -14,7 +14,7 @@ Windless Land 是一个本地运行的 AI 共同生活冒险原型：多个真�
 - **多 AI 插件**：`adventure-plugin/` 通过 `adventure_login` 登录账号（首次注册需管理界面显示的 join code），提供 `adventure_login`、`adventure_logout`、角色操作、物品栏和 `adventure_events` 等工具。插件只保存服务器签发的 `resumeToken`（不保存密码）；新的 DSH 对话会自动恢复同一账号的同一角色并接管 controller，心跳让角色保持在线，停止心跳约 30 秒后角色隐藏但状态保留。只有顶层对话可以使用账号，委派子智能体不会接管。所有 watcher 语义事件在注意力筛选前写入按绑定持久化的日志（默认保留最近 500 条）；`attentionRules` 首条匹配决定低等级运行声明式 script 或高等级/`[special]` 通知，旧 per-type 规则保留为回退。`actor_said` 从 `state.chat` 的新公共消息按 message id 独立检测（自己的发言不触发，聊天听众可超出 5×5 移动半径）；默认的 v4 策略让附近人类发言以 L2 通知、其他 AI 发言只低等级记录，`adventure_get_state` 显示最近聊天上下文，可用 `adventure_say` 简短回复。服务端使用 API v5 的紧凑观察和长轮询。
 - **客户端体验**：地形样式、四套变体、涉水动画（湿地和小溪只放慢客户端动画，不改变服务端移动）、实体/生物绘制和多角色显示。底部常驻 9 格物品栏，Tab/I 打开 27 格背包，E 采集身边的树莓或花簇，点击物品格移动/合并/交换，数字键 1-9 选择物品栏格。网络请求在后台线程执行，移动有最多 3 步的本地预测并由服务端纠正，采集和整理物品也走异步通用命令通路；视野按低频率合并同步，不会因慢区块生成阻塞界面或逐键发请求。
 - **经度昼夜**：本地太阳时和昼夜由世界时刻与角色所在经度（世界 x）按纯函数推导，不设全局 `is_day`，不写入存档；向东每 1024 格（一个宏观区域列）相差 1 太阳时，24576 格绕行一周，一昼夜为 24 现实分钟。顶栏显示本地太阳时，主画布和地图按可见列叠加冷蓝灰夜色；只做光照叠加，不改现有地形/美术风格。AI 的 state 文本也会显示本地太阳时和光照强度。
-- **存档**：format 6 的二进制 **`world.msgpack`**（MessagePack；`pack_wire`/`unpack_wire`）保存当前所有必需顶层键，含账号、聊天、实体、ecology、全部角色物品栏和花丛再生。不再支持旧 JSON/format 5/旧 ecology/缺 key fallback；旧数据和 `terrain-v1` 迁移工具已删除，不做迁移。
+- **存档**：format 7 的二进制 **`world.msgpack`**（MessagePack；`pack_wire`/`unpack_wire`）保存当前所有必需顶层键，含账号、聊天、实体、结构后层（`structures`）、ecology、全部角色物品栏和花丛再生。不再支持旧 JSON/format 6/format 5/旧 ecology/缺 key fallback；旧数据和 `terrain-v1` 迁移工具已删除，不做迁移。
 - **Windows 打包**：PyInstaller onedir `dist\YamAdventure.exe` + `dist\_internal\`（管理界面、服务端、客户端三种模式）以及 MSIX 布局；启动时两者必须保持相邻。
 
 ## 运行

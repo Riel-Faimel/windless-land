@@ -13,7 +13,7 @@
 
 ## 账号多人已完成（2026-12-23）
 
-- **服务端**：API v5、`SAVE_FORMAT=6` 的二进制 `world.msgpack`；昵称+密码账号（PBKDF2-HMAC-SHA256，resumeToken 只存 hash），每账号每世界一个角色；注册需要 join code，登录/恢复不需要；`logout` 立即隐藏并撤销 controller/resumeToken，无心跳约 30 秒后隐藏但保留状态；心跳可恢复；隐藏角色不进入公开快照/聊天/阻挡/碰撞；`--host 0.0.0.0` 与 `--presence-grace-seconds`；服务端启动时生成 joinCode 并写入 session JSON。
+- **服务端**：API v5、`SAVE_FORMAT=7` 的二进制 `world.msgpack`（含独立 post-terrain 结构后层 `structures`）；昵称+密码账号（PBKDF2-HMAC-SHA256，resumeToken 只存 hash），每账号每世界一个角色；注册需要 join code，登录/恢复不需要；`logout` 立即隐藏并撤销 controller/resumeToken，无心跳约 30 秒后隐藏但保留状态；心跳可恢复；隐藏角色不进入公开快照/聊天/阻挡/碰撞；`--host 0.0.0.0` 与 `--presence-grace-seconds`；服务端启动时生成 joinCode 并写入 session JSON。
 - **桌面 UI**：管理界面“加入远程世界”对话框（地址、join code 仅注册需要、昵称、密码、登录、注册并进入、恢复上次）；运行时显示 LAN IPv4:port、joinCode 和防火墙提示；本地世界启动命令固定 `--host 0.0.0.0`；账号窗口有“退出角色”（立即 logout），普通关闭只释放 controller；本地 host-token 角色不显示退出角色。远程 UI 只保存地址/昵称/resumeToken（不保存密码）。
 - **DSH 插件**：`adventure_login` / `adventure_logout`；`adventure_join` 和 host-token 创建/认领角色已删除；插件只保存 resumeToken 和必要元数据；新 DSH 对话自动恢复同一账号角色并接管 controller；旧对话不自动反抢，新对话退出后旧对话的一次显式工具调用可恢复；10 秒心跳（上限 10 秒，可随 grace 缩短）；watcher/agent dispose/插件卸载时停止心跳；只有 subagent-tree root（顶层对话）可使用/自动恢复账号，子智能体被拒绝且不会接管；同世界重启一次性自动恢复，换世界需重新登录；`INVALID_RESUME_TOKEN` 清本地凭据；已加 heartbeat 被新对话接管的竞态回归测试。
 - **旧数据清理**：Python 旧存档/旧 ecology/旧角色迁移/旧地形迁移工具、插件旧策略迁移和 host 认领入口均已删除；主工作区旧 JSON 世界和 `saves/adventure.format3.bak` 已删除，旧存档不做迁移。
@@ -57,7 +57,7 @@
 
 ## 关键设计决定（接手不要改错）
 
-- 纯 Python + 可选 C++ native 加速；`SAVE_FORMAT=6`（二进制 `world.msgpack`，不兼容旧存档）；`ECOLOGY_VERSION=5`（不读取旧 v1–v4）；`API_VERSION=5`；策略库仅当前 v4（不迁移旧版）。账号存于世界存档 `accounts` v1，密码只存 verifier，resumeToken 只存 hash。
+- 纯 Python + 可选 C++ native 加速；`SAVE_FORMAT=7`（二进制 `world.msgpack`，含独立结构后层，不兼容旧存档）；`ECOLOGY_VERSION=5`（不读取旧 v1–v4）；`API_VERSION=5`；策略库仅当前 v4（不迁移旧版）。账号存于世界存档 `accounts` v1，密码只存 verifier，resumeToken 只存 hash。
 - 1 cell=1 m²；local 256×256、macro 1024×1024；目标 local 4–10 兔、1–3 对鸟（P7 后按存活个体数记录）、macro 0–1 狐；资源不足可 0。P6 校准：兔 min_age=8/interval=10；狐 `metabolic_scale=2.5/23`、hunger_fraction=.3、feeding_interval_days=.75；基因变异 .02/.04 未上调。
 - 注意力：所有事件先写持久日志、低等级不能丢；`actor_said` 自身不触发自己；附近 human 默认 L2、其他 AI 默认 L1 只记录；策略只接受当前 v4，旧版本拒绝而不是迁移。
 - 聊天：15×15 公开；持久 200、快照 50；Enter 打开/发送，发送后保持，Esc/失焦关闭；默认完全隐藏，关闭时新消息不会自动弹出。

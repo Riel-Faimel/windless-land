@@ -381,6 +381,10 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
         world.ensure_rect(0, 0, 32, 32)
         seed_tree = SeedTree(world.seed_int, world.generator_id)
         occupied = {(actor.x, actor.y) for actor in world.actors}
+        # The independent structure layer populates first and entity placement
+        # skips every structure cell (tuning RUINED_FOUNDATION_CHANCE must not
+        # invalidate this expected-placement calculation).
+        occupied |= {(block.x, block.y) for block in world.structures}
         terrain_registry = world.chunk_manager.registry
         expected: dict[str, dict] = {}
         for chunk in world.chunk_manager.chunks.values():
