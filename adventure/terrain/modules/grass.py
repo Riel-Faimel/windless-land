@@ -29,6 +29,7 @@ class GrassTerrain:
         compatibility={
             "wetland": COMPATIBILITY_HIGH,
             "stream": COMPATIBILITY_HIGH,
+            "tundra": COMPATIBILITY_HIGH,
         },
     )
 
