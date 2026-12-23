@@ -9,16 +9,20 @@ modules are tree, raspberry bush, rock and stump.
 
 Entities are still materialized lazily per chunk from the world's
 :class:`SeedTree`, so the same seed produces the same entities at the same
-places.  Tree and raspberry placement keeps the original seed labels,
-densities, variants and per-chunk ID counters, so already populated chunks and
-their saved payloads remain authoritative.  Rocks and stumps only use the
-remaining free cells of a chunk populated by P3 or later.
+places.  Trees additionally read the world's pure climate fields: their local
+suitability comes from solar energy, temperature and humidity, is modulated by
+a low-frequency, seed-derived forest-cover field, and selects broadleaf or
+conifer canopy variants by climate.  Raspberry, rock and stump placement
+keeps the original seed labels, densities, variants and per-chunk ID
+counters, so already populated chunks and their saved payloads remain
+authoritative.  Rocks and stumps only use the remaining free cells of a chunk
+populated by P3 or later.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
@@ -54,8 +58,35 @@ STUMP_VARIANTS = 3
 HARVEST_ITEM_ID = "raspberry"
 #: Default wall-clock seconds until a picked raspberry bush is mature again.
 RASPBERRY_REGROW_SECONDS = 60.0
-#: Per-cell probabilities on eligible terrain.  Tree/bush values are unchanged.
+#: Per-cell probabilities on eligible terrain.  ``TREE_DENSITY`` is the
+#: optimal-condition upper bound for climate-aware trees; bush/rock/stump
+#: densities are unchanged.
 TREE_DENSITY = 0.012
+#: Climate-dependent tree placement.  ``TREE_DENSITY`` stays the upper bound:
+#: at optimal climate and full forest cover the per-cell probability equals it.
+#: Each climate factor is a smoothstep from zero at the minimum to one at the
+#: optimum, so no hard climate branch is needed for density itself.
+TREE_TEMPERATURE_MIN = 0.22
+TREE_TEMPERATURE_OPTIMUM = 0.50
+TREE_HUMIDITY_MIN = 0.15
+TREE_HUMIDITY_OPTIMUM = 0.55
+TREE_SOLAR_ENERGY_MIN = 4.70
+TREE_SOLAR_ENERGY_OPTIMUM = 6.30
+#: Below either threshold a tree uses the layered conifer canopy variants
+#: (1/3); otherwise it uses the broadleaf variants (0/2).  This is an
+#: appearance/adaptation split, not a second suitability gate.
+TREE_CONIFER_BELOW_TEMPERATURE = 0.42
+TREE_CONIFER_BELOW_SOLAR_ENERGY = 5.80
+#: Low-frequency forest-cover lattice, in world cells (~6 chunks wide).  Raw
+#: value noise is smoothly interpolated between lattice corners and shaped by
+#: the open/closed thresholds; trees cluster where the cover field is high.
+FOREST_COVER_CELL_SIZE = 96
+FOREST_COVER_OPEN = 0.28
+FOREST_COVER_CLOSED = 0.72
+FOREST_COVER_LABEL = "entities/v2/forest-cover"
+#: Tree habitat is limited to open grassland and cold tundra; snow is never a
+#: tree habitat and the climate envelope keeps polar cells treeless.
+TREE_TERRAINS = ("grass", "tundra")
 RASPBERRY_BUSH_DENSITY = 0.010
 ROCK_DENSITY = 0.008
 STUMP_DENSITY = 0.005
@@ -142,16 +173,150 @@ def _materialize(items: Iterable[Any], label: str) -> tuple[Any, ...]:
         raise TypeError(f"{label} must be an iterable") from error
 
 
+def _smoothstep01(value: float) -> float:
+    if value <= 0.0:
+        return 0.0
+    if value >= 1.0:
+        return 1.0
+    return value * value * (3.0 - 2.0 * value)
+
+
+def _climate_ramp(value: float, minimum: float, optimum: float) -> float:
+    """Return zero at or below ``minimum`` and one at or above ``optimum``."""
+    if value <= minimum:
+        return 0.0
+    if value >= optimum:
+        return 1.0
+    return _smoothstep01((value - minimum) / (optimum - minimum))
+
+
+def tree_suitability(
+    sample: Any,
+    terrain_key: str | None = None,
+    terrains: Sequence[str] | None = None,
+) -> float:
+    """Return deterministic local tree suitability in ``0..1``.
+
+    ``sample`` is a field sample with ``solar_energy``, ``temperature`` and
+    ``humidity`` (normally a
+    :class:`~adventure.terrain.fields.sample.FieldSample`).  The result is the
+    product of three climate ramps: annual clear-sky insolation, temperature
+    and humidity.  When ``terrain_key`` is supplied, terrain outside ``terrains``
+    (default :data:`TREE_TERRAINS`) is an immediate zero.  The function is
+    pure and deterministic: the same sample always yields the same value.
+    """
+    if terrain_key is not None:
+        allowed = TREE_TERRAINS if terrains is None else terrains
+        if terrain_key not in allowed:
+            return 0.0
+    temperature = float(getattr(sample, "temperature"))
+    humidity = float(getattr(sample, "humidity"))
+    solar_energy = float(getattr(sample, "solar_energy"))
+    if not (
+        math.isfinite(temperature)
+        and math.isfinite(humidity)
+        and math.isfinite(solar_energy)
+    ):
+        return 0.0
+    return (
+        _climate_ramp(temperature, TREE_TEMPERATURE_MIN, TREE_TEMPERATURE_OPTIMUM)
+        * _climate_ramp(humidity, TREE_HUMIDITY_MIN, TREE_HUMIDITY_OPTIMUM)
+        * _climate_ramp(
+            solar_energy, TREE_SOLAR_ENERGY_MIN, TREE_SOLAR_ENERGY_OPTIMUM
+        )
+    )
+
+
+def forest_cover(seed_tree: SeedTree, x: int, y: int) -> float:
+    """Return the low-frequency forest-cover field in ``0..1``.
+
+    Raw value noise lives on a 96-cell lattice derived from the world's
+    :class:`SeedTree`; bilinear smoothstep interpolation gives continuous
+    patches several chunks wide and independent of chunk boundaries.  The
+    open/closed thresholds shape the raw noise into sparse clearings and
+    closed-canopy patches.  Pure and deterministic per seed/coordinate.
+    """
+    size = FOREST_COVER_CELL_SIZE
+    index_x, fraction_x = divmod(int(x), size)
+    index_y, fraction_y = divmod(int(y), size)
+    u = _smoothstep01(fraction_x / size)
+    v = _smoothstep01(fraction_y / size)
+    v00 = seed_tree.unit(FOREST_COVER_LABEL, index_x, index_y)
+    v10 = seed_tree.unit(FOREST_COVER_LABEL, index_x + 1, index_y)
+    v01 = seed_tree.unit(FOREST_COVER_LABEL, index_x, index_y + 1)
+    v11 = seed_tree.unit(FOREST_COVER_LABEL, index_x + 1, index_y + 1)
+    top = v00 + (v10 - v00) * u
+    bottom = v01 + (v11 - v01) * u
+    raw = top + (bottom - top) * v
+    return _smoothstep01(
+        (raw - FOREST_COVER_OPEN) / (FOREST_COVER_CLOSED - FOREST_COVER_OPEN)
+    )
+
+
+def tree_probability(
+    sample: Any,
+    cover: float,
+    *,
+    density: float = TREE_DENSITY,
+    terrain_key: str | None = None,
+    terrains: Sequence[str] | None = None,
+) -> float:
+    """Return the per-cell tree probability ``density * suitability * cover``.
+
+    ``cover`` is clamped to ``0..1``.  Because both factors are in ``0..1``,
+    ``density`` remains the upper bound attained only at optimal climate and
+    full cover.
+    """
+    if not 0.0 <= float(cover) <= 1.0:
+        cover = max(0.0, min(1.0, float(cover)))
+    return (
+        float(density)
+        * tree_suitability(sample, terrain_key, terrains)
+        * float(cover)
+    )
+
+
+def tree_is_conifer(sample: Any) -> bool:
+    """Return whether *sample*'s climate selects conifer canopy variants."""
+    return (
+        float(getattr(sample, "temperature")) < TREE_CONIFER_BELOW_TEMPERATURE
+        or float(getattr(sample, "solar_energy"))
+        < TREE_CONIFER_BELOW_SOLAR_ENERGY
+    )
+
+
+def tree_variant(
+    seed_tree: SeedTree,
+    variant_label: str,
+    x: int,
+    y: int,
+    sample: Any,
+) -> int:
+    """Pick a deterministic tree variant: conifer 1/3 in cold, broadleaf 0/2 warm.
+
+    The seed draw selects one of the two canopy shapes in the appropriate
+    family, so cool and warm trees differ only by the low bit and never mix
+    broadleaf and conifer art within the wrong climate.
+    """
+    half = TREE_VARIANTS // 2
+    shape = min(half - 1, int(seed_tree.unit(variant_label, x, y) * half))
+    return shape * 2 + (1 if tree_is_conifer(sample) else 0)
+
+
 @dataclass(frozen=True, slots=True)
 class EntitySpec:
     """Static declaration of one entity kind.
 
-    Placement is data-driven: a cell with terrain in ``terrains`` gets this
-    kind when ``SeedTree.unit(seed_label, x, y) < density``.  The variant uses
-    ``SeedTree.unit(variant_label, x, y)``.  ``blocking``, ``harvestable``,
-    ``regrows`` and ``regrowth_seconds`` replace previous per-kind branches.
-    ``ecology_role`` / ``ecology_behavior`` must match the same-key entity
-    species in an ecology registry linked to the entity registry.
+    Placement is data-driven.  Most kinds place when
+    ``SeedTree.unit(seed_label, x, y) < density`` and choose a variant with
+    ``SeedTree.unit(variant_label, x, y)``.  Trees instead use the climate
+    suitability and forest-cover field (see :func:`tree_probability`) with
+    ``density`` as the optimal-condition upper bound, and
+    :func:`tree_variant` for their climate-appropriate canopy family.
+    ``blocking``, ``harvestable``, ``regrows`` and ``regrowth_seconds`` replace
+    previous per-kind branches.  ``ecology_role`` / ``ecology_behavior`` must
+    match the same-key entity species in an ecology registry linked to the
+    entity registry.
     """
 
     key: str
@@ -391,7 +556,7 @@ TREE_SPEC = EntitySpec(
     key=TREE_KIND,
     name="Tree",
     variants=TREE_VARIANTS,
-    terrains=("grass",),
+    terrains=TREE_TERRAINS,
     density=TREE_DENSITY,
     blocking=True,
     harvestable=False,
@@ -597,6 +762,7 @@ class EntityManager:
         state: Mapping[str, Any] | None = None,
         regrow_seconds: float | None = None,
         registry: EntityRegistry | None = None,
+        field_sampler: Callable[[int, int], Any] | None = None,
     ) -> None:
         self._seed_tree = seed_tree
         self._terrain = terrain
@@ -605,6 +771,9 @@ class EntityManager:
         )
         if not isinstance(self._registry, EntityRegistry):
             raise TypeError("entity registry must be an EntityRegistry or None")
+        if field_sampler is not None and not callable(field_sampler):
+            raise TypeError("field_sampler must be callable or None")
+        self._field_sampler = field_sampler
         self._regrow_seconds = (
             None if regrow_seconds is None else _normalize_regrow_seconds(regrow_seconds)
         )
@@ -641,6 +810,16 @@ class EntityManager:
         if spec.regrowth_seconds is None:
             raise ValueError(f"entity {spec.key!r} has no regrowth_seconds")
         return spec.regrowth_seconds
+
+    def _field_sample_at(self, x: int, y: int) -> Any:
+        """Return the pure climate sample at one cell, or ``None`` if absent."""
+        if self._field_sampler is not None:
+            return self._field_sampler(x, y)
+        field_model = getattr(self._terrain, "field_model", None)
+        sampler = getattr(field_model, "sample", None)
+        if callable(sampler):
+            return sampler(x, y)
+        return None
 
     # -------------------------------------------------------------- access
 
@@ -705,15 +884,37 @@ class EntityManager:
                     spec = entity_module.spec
                     if terrain_key not in spec.terrains:
                         continue
-                    if (
-                        self._seed_tree.unit(spec.seed_label, x, y)
-                        >= spec.density
-                    ):
+                    roll = self._seed_tree.unit(spec.seed_label, x, y)
+                    if roll >= spec.density:
                         continue
-                    variant = int(
-                        self._seed_tree.unit(spec.variant_label, x, y)
-                        * spec.variants
-                    )
+                    if spec.key == TREE_KIND:
+                        # Trees use actual climate fields and the low-frequency
+                        # cover field; see tree_suitability/tree_probability.
+                        sample = self._field_sample_at(x, y)
+                        if sample is None:
+                            continue
+                        cover = forest_cover(self._seed_tree, x, y)
+                        chance = tree_probability(
+                            sample,
+                            cover,
+                            density=spec.density,
+                            terrain_key=terrain_key,
+                            terrains=spec.terrains,
+                        )
+                        if roll >= chance:
+                            continue
+                        variant = tree_variant(
+                            self._seed_tree,
+                            spec.variant_label,
+                            x,
+                            y,
+                            sample,
+                        )
+                    else:
+                        variant = int(
+                            self._seed_tree.unit(spec.variant_label, x, y)
+                            * spec.variants
+                        )
                     index = next_indices.get(spec.key, 0)
                     next_indices[spec.key] = index + 1
                     entity = Entity(
@@ -840,6 +1041,10 @@ __all__ = [
     "ENTITY_KINDS",
     "ENTITY_TERRAINS",
     "ENTITY_VARIANTS",
+    "FOREST_COVER_CELL_SIZE",
+    "FOREST_COVER_CLOSED",
+    "FOREST_COVER_LABEL",
+    "FOREST_COVER_OPEN",
     "Entity",
     "EntityManager",
     "EntityModule",
@@ -859,6 +1064,20 @@ __all__ = [
     "STUMP_KIND",
     "STUMP_LABEL",
     "TREE_DENSITY",
+    "TREE_CONIFER_BELOW_SOLAR_ENERGY",
+    "TREE_CONIFER_BELOW_TEMPERATURE",
+    "TREE_HUMIDITY_MIN",
+    "TREE_HUMIDITY_OPTIMUM",
     "TREE_KIND",
     "TREE_LABEL",
+    "TREE_SOLAR_ENERGY_MIN",
+    "TREE_SOLAR_ENERGY_OPTIMUM",
+    "TREE_TEMPERATURE_MIN",
+    "TREE_TEMPERATURE_OPTIMUM",
+    "TREE_TERRAINS",
+    "forest_cover",
+    "tree_is_conifer",
+    "tree_probability",
+    "tree_suitability",
+    "tree_variant",
 ]

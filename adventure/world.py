@@ -257,6 +257,7 @@ class World:
             state=entities,
             regrow_seconds=raspberry_regrow_seconds,
             registry=entity_registry,
+            field_sampler=self._field_sample_at,
         )
         self._actor_manager = ActorManager(
             default_actors, terrain=_WorldTerrainProbe(self)

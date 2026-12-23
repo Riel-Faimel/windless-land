@@ -34,6 +34,7 @@ from adventure.entities import (
     TREE_DENSITY,
     TREE_KIND,
     TREE_LABEL,
+    TREE_TERRAINS,
     TREE_VARIANTS,
     RASPBERRY_BUSH_DENSITY,
     RASPBERRY_BUSH_KIND,
@@ -43,11 +44,20 @@ from adventure.entities import (
     EntityModuleData,
     EntityRegistry,
     EntitySpec,
+    forest_cover,
+    tree_is_conifer,
+    tree_probability,
+    tree_variant,
 )
 from adventure.errors import SaveError
 from adventure.terrain import CHUNK_SIZE, DEFAULT_GENERATOR_ID, get_generator
 from adventure.terrain.root.derive import SeedTree
 from adventure.world import SAVE_FORMAT, World
+
+#: A seed whose origin is mild/tropical grassland.  The original "performance"
+#: seed has its origin in the snow/polar belt, where climate-aware trees are
+#: deliberately absent; natural-placement tests that need trees use this seed.
+WARM_SEED = "forest-warm-197"
 
 
 def _spec(**overrides) -> EntitySpec:
@@ -151,7 +161,7 @@ class EntityRegistryTests(_EntityP3TestCase):
              tree.ecology_behavior, tree.seed_label),
             (
                 TREE_VARIANTS,
-                ("grass",),
+                ("grass", "tundra"),
                 TREE_DENSITY,
                 True,
                 False,
@@ -202,7 +212,7 @@ class EntityRegistryTests(_EntityP3TestCase):
         self.assertEqual(
             ENTITY_TERRAINS,
             {
-                "tree": frozenset({"grass"}),
+                "tree": frozenset(TREE_TERRAINS),
                 "raspberry_bush": frozenset({"grass", "wetland"}),
                 "rock": frozenset({"grass", "wetland"}),
                 "stump": frozenset({"grass", "wetland"}),
@@ -376,10 +386,11 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
                 registry=registry,
             )
 
-    def test_tree_bush_placements_still_match_the_legacy_algorithm(self) -> None:
-        world = self._world()
+    def test_tree_placements_follow_climate_and_bushes_keep_legacy_algorithm(self) -> None:
+        world = self._world(seed=WARM_SEED)
         world.ensure_rect(0, 0, 32, 32)
         seed_tree = SeedTree(world.seed_int, world.generator_id)
+        field_model = world.chunk_manager.field_model
         occupied = {(actor.x, actor.y) for actor in world.actors}
         # The independent structure layer populates first and entity placement
         # skips every structure cell (tuning RUINED_FOUNDATION_CHANCE must not
@@ -400,26 +411,34 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
                         chunk.tile(local_x, local_y)
                     )
                     terrain_key = module.spec.key
-                    if (
-                        terrain_key == "grass"
-                        and seed_tree.unit(TREE_LABEL, x, y) < TREE_DENSITY
-                    ):
-                        variant = int(
-                            seed_tree.unit(
-                                f"entities/v1/variant/{TREE_KIND}", x, y
-                            )
-                            * TREE_VARIANTS
+                    if terrain_key in TREE_TERRAINS:
+                        sample = field_model.sample(x, y)
+                        cover = forest_cover(seed_tree, x, y)
+                        chance = tree_probability(
+                            sample,
+                            cover,
+                            density=TREE_DENSITY,
+                            terrain_key=terrain_key,
+                            terrains=TREE_TERRAINS,
                         )
-                        tree_id = f"{TREE_KIND}:{chunk.cx}:{chunk.cy}:{tree_index}"
-                        tree_index += 1
-                        expected[tree_id] = {
-                            "id": tree_id,
-                            "kind": TREE_KIND,
-                            "x": x,
-                            "y": y,
-                            "variant": variant,
-                        }
-                        continue
+                        if seed_tree.unit(TREE_LABEL, x, y) < chance:
+                            variant = tree_variant(
+                                seed_tree,
+                                f"entities/v1/variant/{TREE_KIND}",
+                                x,
+                                y,
+                                sample,
+                            )
+                            tree_id = f"{TREE_KIND}:{chunk.cx}:{chunk.cy}:{tree_index}"
+                            tree_index += 1
+                            expected[tree_id] = {
+                                "id": tree_id,
+                                "kind": TREE_KIND,
+                                "x": x,
+                                "y": y,
+                                "variant": variant,
+                            }
+                            continue
                     if (
                         terrain_key in {"grass", "wetland"}
                         and seed_tree.unit(RASPBERRY_BUSH_LABEL, x, y)
@@ -452,6 +471,16 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
             if entity.entity_kind in (TREE_KIND, RASPBERRY_BUSH_KIND)
         }
         self.assertEqual(actual, expected)
+        self.assertTrue(
+            any(entity.entity_kind == TREE_KIND for entity in world.entities)
+        )
+        self.assertTrue(
+            all(
+                entity.variant in (0, 2)
+                for entity in world.entities
+                if entity.entity_kind == TREE_KIND
+            )
+        )
         # The P3 registry also generated the new structure kinds in a fresh area.
         self.assertTrue(
             {ROCK_KIND, STUMP_KIND}
@@ -459,8 +488,8 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
         )
 
     def test_four_kinds_are_deterministic_and_data_driven(self) -> None:
-        first = self._world(path=Path(self.temp.name) / "first.json")
-        second = self._world(path=Path(self.temp.name) / "second.json")
+        first = self._world(seed=WARM_SEED, path=Path(self.temp.name) / "first.json")
+        second = self._world(seed=WARM_SEED, path=Path(self.temp.name) / "second.json")
         first_view = first.view_snapshot("actor-1", 61, 41)
         second_view = second.view_snapshot("actor-1", 61, 41)
         self.assertEqual(first_view["entities"], second_view["entities"])
@@ -471,6 +500,7 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
         )
         seed_tree = SeedTree(first.seed_int, first.generator_id)
         terrain_registry = first.chunk_manager.registry
+        field_model = first.chunk_manager.field_model
         seen_variants: dict[str, set[int]] = {key: set() for key in ENTITY_KINDS}
         for item in first_view["entities"]:
             spec = first.entity_registry.get_spec(item["kind"])
@@ -484,13 +514,29 @@ class EntityModuleBehaviorTests(_EntityP3TestCase):
                 seed_tree.unit(spec.seed_label, item["x"], item["y"]),
                 spec.density,
             )
-            self.assertEqual(
-                item["variant"],
-                int(
-                    seed_tree.unit(spec.variant_label, item["x"], item["y"])
-                    * spec.variants
-                ),
-            )
+            if item["kind"] == TREE_KIND:
+                sample = field_model.sample(item["x"], item["y"])
+                self.assertEqual(
+                    item["variant"],
+                    tree_variant(
+                        seed_tree,
+                        spec.variant_label,
+                        item["x"],
+                        item["y"],
+                        sample,
+                    ),
+                )
+                self.assertEqual(
+                    item["variant"] in (1, 3), tree_is_conifer(sample)
+                )
+            else:
+                self.assertEqual(
+                    item["variant"],
+                    int(
+                        seed_tree.unit(spec.variant_label, item["x"], item["y"])
+                        * spec.variants
+                    ),
+                )
         # A reasonably sized view is expected to exercise multiple variants.
         self.assertTrue(all(seen_variants[key] for key in ENTITY_KINDS))
 
@@ -675,6 +721,10 @@ class EntityEcologyRegistrationTests(_EntityP3TestCase):
         behavior_keys = {module.spec.key for module in DEFAULT_BEHAVIOR_MODULES}
         self.assertIn("sessile_producer", behavior_keys)
         self.assertIn("structure", behavior_keys)
+        self.assertEqual(
+            DEFAULT_ECOLOGY_REGISTRY.get_species(TREE_KIND).spec.habitat.terrains,
+            DEFAULT_ENTITY_REGISTRY.get_spec(TREE_KIND).terrains,
+        )
 
     def test_default_p4b_scale_pools_and_webs_are_unchanged(self) -> None:
         world = self._world()

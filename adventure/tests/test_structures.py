@@ -782,8 +782,9 @@ class WorldStructureIntegrationTests(unittest.TestCase):
     def test_entity_population_skips_structure_cells(self) -> None:
         empty_registry = StructureRegistry(modules=[])
         baseline_path = Path(self.temp.name) / "baseline.msgpack"
+        # A mild-grassland seed so climate-aware trees exist at the origin.
         baseline = World.create(
-            "performance", baseline_path, structure_registry=empty_registry
+            "forest-warm-197", baseline_path, structure_registry=empty_registry
         )
         self.assertEqual(baseline.structures, ())
         entity = next(
@@ -803,7 +804,7 @@ class WorldStructureIntegrationTests(unittest.TestCase):
 
         fixed = _CallbackModule(_spec("test_entity_skip"), place_on_entity)
         world = World.create(
-            "performance",
+            "forest-warm-197",
             self.save_path,
             structure_registry=StructureRegistry(modules=[fixed]),
         )

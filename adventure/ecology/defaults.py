@@ -385,7 +385,7 @@ TREE_SPECIES = _SpeciesModule(
         name="Tree",
         role=ROLE_PRODUCER,
         representation=REPRESENTATION_ENTITY,
-        habitat=HabitatRule(terrains=("grass",)),
+        habitat=HabitatRule(terrains=("grass", "tundra")),
         mass=500.0,
         behavior="sessile_producer",
         render_key="tree",

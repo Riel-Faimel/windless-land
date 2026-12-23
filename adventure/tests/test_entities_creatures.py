@@ -55,6 +55,10 @@ def _natural_world(seed: str, path: Path, **kwargs) -> World:
         **kwargs,
     )
 
+#: Mild grassland seed (origin is not in the snow/polar belt) so natural
+#: climate-aware trees are present near the test actor.
+WARM_SEED = "forest-warm-197"
+
 
 def _local_state(
     x: int = 0,
@@ -220,11 +224,11 @@ class EntityGenerationTests(_TempDirTestCase):
     def test_same_seed_generates_the_same_entities_and_creatures(self) -> None:
         # P8 persists interest lastAt; use one fixed clock on both worlds.
         first = _natural_world(
-            "performance", Path(self.temp.name) / "first.json",
+            WARM_SEED, Path(self.temp.name) / "first.json",
             ecology_clock=lambda: 1000.0,
         )
         second = _natural_world(
-            "performance", Path(self.temp.name) / "second.json",
+            WARM_SEED, Path(self.temp.name) / "second.json",
             ecology_clock=lambda: 1000.0,
         )
         first_view = first.view_snapshot(first.actors[0].actor_id, 31, 17)
@@ -251,7 +255,9 @@ class EntityGenerationTests(_TempDirTestCase):
         self.assertEqual(len(entity_ids), len(set(entity_ids)))
         self.assertEqual(len(creature_ids), len(set(creature_ids)))
 
-        other = _natural_world("other-entities", Path(self.temp.name) / "other.json")
+        other = _natural_world(
+            "other-warm-entities", Path(self.temp.name) / "other.json"
+        )
         other_view = other.view_snapshot(other.actors[0].actor_id, 31, 17)
         self.assertNotEqual(first_view["entities"], other_view["entities"])
         self.assertNotEqual(
@@ -259,7 +265,7 @@ class EntityGenerationTests(_TempDirTestCase):
         )
 
     def test_new_world_populates_spawn_entities_but_not_per_chunk_creatures(self) -> None:
-        world = World.create("performance", self.save_path)
+        world = World.create(WARM_SEED, self.save_path)
         actor = world.actors[0]
         self.assertTrue(world.entities)
         self.assertEqual(world.creatures, ())
@@ -273,7 +279,7 @@ class EntityGenerationTests(_TempDirTestCase):
             )
 
     def test_entities_avoid_actors_and_sit_on_matching_terrain(self) -> None:
-        world = _natural_world("performance", self.save_path)
+        world = _natural_world(WARM_SEED, self.save_path)
         state = world.view_snapshot(world.actors[0].actor_id, 31, 17)
         occupied = {(actor.x, actor.y) for actor in world.actors}
         registry = world.chunk_manager.registry
