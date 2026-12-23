@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 from adventure.actors import Actor
 from adventure.errors import SaveError
+from adventure.inventory import FLOWER_ITEM_ID
 from adventure.structures import (
     DEFAULT_STRUCTURE_BLOCKS,
     DEFAULT_STRUCTURE_REGISTRY,
@@ -41,7 +42,14 @@ from adventure.terrain import CHUNK_SIZE, Chunk, chunk_key
 from adventure.terrain.fields.sample import FieldSample
 from adventure.terrain.root.derive import SeedTree
 from adventure.tests._save import read_save_payload, write_save_payload
-from adventure.world import SAVE_FORMAT, World
+from adventure.world import (
+    FLOWER_PICKED_VARIANT,
+    FLOWER_TERRAIN_ID,
+    FLOWER_VARIANT,
+    INTERACT_OFFSETS,
+    SAVE_FORMAT,
+    World,
+)
 
 STRUCTURE_TREE = SeedTree(20261223, "structures-tests")
 OTHER_TREE = SeedTree(20261224, "structures-tests")
@@ -941,6 +949,235 @@ class WorldStructureIntegrationTests(unittest.TestCase):
             [block.to_dict() for block in concurrent.structures],
             concurrent_payload["structures"]["blocks"],
         )
+
+
+class WorldStructureFlowerTests(unittest.TestCase):
+    """Flowers never hide under structure blocks or regrow through them."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.save_path = Path(self.temp.name) / "world.msgpack"
+        self.empty_registry = StructureRegistry(modules=[])
+        self.baseline = World.create(
+            "performance",
+            Path(self.temp.name) / "baseline.msgpack",
+            structure_registry=self.empty_registry,
+        )
+        registry = self.baseline.generator.registry
+        self.flower_code = registry.encode(FLOWER_TERRAIN_ID, FLOWER_VARIANT)
+        self.plain_code = registry.encode(
+            FLOWER_TERRAIN_ID, FLOWER_PICKED_VARIANT
+        )
+
+    def _flower_cells(self) -> list[tuple[int, int]]:
+        chunk = self.baseline.chunks[(0, 0)]
+        return [
+            (x, y)
+            for y in range(CHUNK_SIZE)
+            for x in range(CHUNK_SIZE)
+            if chunk.tile(x, y) == self.flower_code
+        ]
+
+    def test_wall_and_floor_on_flower_grass_clears_only_structure_cells(self) -> None:
+        actor = self.baseline.actors[0]
+        flowers = [cell for cell in self._flower_cells() if cell != (actor.x, actor.y)]
+        self.assertGreaterEqual(len(flowers), 5)
+        kinds = (WALL_KIND, PILLAR_KIND, FLOOR_KIND, RUBBLE_KIND)
+        occupied = flowers[: len(kinds)]
+        untouched = flowers[len(kinds)]
+        placements = dict(zip(kinds, occupied))
+
+        def place_on_flowers(ctx: StructureContext):
+            if (ctx.chunk_x, ctx.chunk_y) != (0, 0):
+                return ()
+            return tuple(
+                ctx.place(kind, x, y, 0)
+                for kind, (x, y) in placements.items()
+            )
+
+        module = _CallbackModule(
+            _spec("test_flower_clear", blocks=kinds), place_on_flowers
+        )
+        registry = StructureRegistry(modules=[module])
+        world = World.create(
+            "performance", self.save_path, structure_registry=registry
+        )
+        self.assertEqual({block.kind for block in world.structures}, set(kinds))
+        for kind, cell in placements.items():
+            block = world.structure_manager.at(*cell)
+            self.assertIsNotNone(block)
+            self.assertEqual(block.kind, kind)
+            self.assertEqual(world.tile_code(*cell), self.plain_code)
+        self.assertEqual(world.tile_code(*untouched), self.flower_code)
+
+        payload = read_save_payload(self.save_path)
+        tiles = payload["chunks"]["0,0"]["tiles"]
+        for x, y in occupied:
+            self.assertEqual(tiles[y][x], self.plain_code)
+        self.assertEqual(tiles[untouched[1]][untouched[0]], self.flower_code)
+        self.assertEqual(
+            payload["structures"]["blocks"],
+            [block.to_dict() for block in world.structures],
+        )
+
+        loaded = World.load(self.save_path, structure_registry=registry)
+        for x, y in occupied:
+            self.assertEqual(loaded.tile_code(x, y), self.plain_code)
+        self.assertEqual(loaded.tile_code(*untouched), self.flower_code)
+        self.assertEqual(
+            [block.to_dict() for block in loaded.structures],
+            payload["structures"]["blocks"],
+        )
+
+    def test_interact_skips_flower_under_structure_and_harvests_other_flowers(self) -> None:
+        target = (5, 1)
+        actor_cell = (4, 1)
+        other = (3, 1)
+        self.assertIn(target, self._flower_cells())
+        self.assertTrue(
+            self.baseline.chunk_manager.is_walkable(
+                self.baseline.chunks[(0, 0)].tile(*actor_cell)
+            )
+        )
+
+        def place_floor(ctx: StructureContext):
+            if (ctx.chunk_x, ctx.chunk_y) != (0, 0):
+                return ()
+            return (ctx.place(FLOOR_KIND, *target),)
+
+        module = _CallbackModule(
+            _spec("test_flower_interact", blocks=(FLOOR_KIND,)), place_floor
+        )
+        world = World(
+            seed="performance",
+            save_path=self.save_path,
+            actors=[Actor("flower-test", "human", "Flower Test", *actor_cell, 0)],
+            structure_registry=StructureRegistry(modules=[module]),
+        )
+        world.ensure_rect(actor_cell[0], actor_cell[1], 1, 1)
+        self.assertEqual(world.structure_manager.at(*target).kind, FLOOR_KIND)
+        self.assertEqual(world.tile_code(*target), self.plain_code)
+
+        for dx, dy in INTERACT_OFFSETS:
+            world.set_tile_code(
+                actor_cell[0] + dx, actor_cell[1] + dy, self.plain_code
+            )
+        world.set_tile_code(*other, self.flower_code)
+
+        response = world.apply_command("flower-test", {"action": "interact"})
+        collected = response["result"]["collected"]
+        self.assertIsNotNone(collected)
+        self.assertEqual(collected["item"], FLOWER_ITEM_ID)
+        self.assertEqual(collected["source"]["kind"], "flower")
+        self.assertEqual(
+            (collected["source"]["x"], collected["source"]["y"]), other
+        )
+        self.assertEqual(world.tile_code(*target), self.plain_code)
+        self.assertEqual(world.tile_code(*other), self.plain_code)
+        self.assertEqual(set(world.flower_regrowth_pending()), {other})
+
+        response = world.apply_command("flower-test", {"action": "interact"})
+        self.assertIsNone(response["result"]["collected"])
+        self.assertEqual(
+            [stack for stack in world.inventory_snapshot("flower-test")["hotbar"] if stack],
+            [{"item": FLOWER_ITEM_ID, "count": 1}],
+        )
+
+    def test_saved_existing_structures_clear_regrowth_and_survive_reload(self) -> None:
+        world = World.create(
+            "performance", self.save_path, structure_registry=self.empty_registry
+        )
+        actor = world.actors[0]
+        actor_id = actor.actor_id
+        structure_cell = (actor.x, actor.y)
+        other_cell = (actor.x + 1, actor.y)
+        world.set_tile_code(*structure_cell, self.flower_code)
+        world.set_tile_code(*other_cell, self.flower_code)
+        for expected_cell in (structure_cell, other_cell):
+            harvested = world.apply_command(actor_id, {"action": "interact"})
+            self.assertEqual(
+                harvested["result"]["collected"]["item"], FLOWER_ITEM_ID
+            )
+            source = harvested["result"]["collected"]["source"]
+            self.assertEqual((source["x"], source["y"]), expected_cell)
+        pending = world.flower_regrowth_pending()
+        self.assertEqual(set(pending), {structure_cell, other_cell})
+        due = pending[other_cell]
+
+        # Simulate an older save: the chunk was already populated and still
+        # carries a flower timer under a saved structure block.
+        payload = read_save_payload(self.save_path)
+        payload["structures"] = {
+            "version": 1,
+            "populatedChunks": ["0,0"],
+            "blocks": [
+                {
+                    "kind": FLOOR_KIND,
+                    "x": structure_cell[0],
+                    "y": structure_cell[1],
+                    "variant": 0,
+                }
+            ],
+        }
+        write_save_payload(self.save_path, payload)
+
+        loaded = World.load(
+            self.save_path, structure_registry=self.empty_registry
+        )
+        self.assertEqual(loaded.tile_code(*structure_cell), self.plain_code)
+        self.assertEqual(
+            loaded.flower_regrowth_pending(), {structure_cell: pending[structure_cell], other_cell: due}
+        )
+        revision_before = loaded.revision
+        self.assertEqual(loaded.ensure_rect(0, 0, CHUNK_SIZE, CHUNK_SIZE), 0)
+        self.assertGreater(loaded.revision, revision_before)
+        self.assertEqual(loaded.flower_regrowth_pending(), {other_cell: due})
+        self.assertEqual(loaded.tile_code(*structure_cell), self.plain_code)
+        self.assertEqual(loaded.tile_code(*other_cell), self.plain_code)
+        self.assertEqual(
+            loaded.structure_manager.at(*structure_cell).kind, FLOOR_KIND
+        )
+
+        saved = read_save_payload(self.save_path)
+        self.assertEqual(set(saved["flower_regrowth"]), {f"{other_cell[0]},{other_cell[1]}"})
+        self.assertEqual(
+            saved["chunks"]["0,0"]["tiles"][structure_cell[1] % CHUNK_SIZE][
+                structure_cell[0] % CHUNK_SIZE
+            ],
+            self.plain_code,
+        )
+        self.assertEqual(
+            saved["structures"]["blocks"], payload["structures"]["blocks"]
+        )
+
+        revision_after = loaded.revision
+        snapshot = self.save_path.read_bytes()
+        self.assertEqual(loaded.ensure_rect(0, 0, CHUNK_SIZE, CHUNK_SIZE), 0)
+        self.assertEqual(loaded.revision, revision_after)
+        self.assertEqual(self.save_path.read_bytes(), snapshot)
+
+        reloaded = World.load(
+            self.save_path, structure_registry=self.empty_registry
+        )
+        self.assertEqual(reloaded.flower_regrowth_pending(), {other_cell: due})
+        self.assertEqual(reloaded.tile_code(*structure_cell), self.plain_code)
+        self.assertEqual(reloaded.tick_flower_regrowth(due - 0.01), [])
+        self.assertEqual(reloaded.tile_code(*structure_cell), self.plain_code)
+        self.assertEqual(reloaded.tick_flower_regrowth(due), [other_cell])
+        self.assertEqual(reloaded.tile_code(*other_cell), self.flower_code)
+        self.assertEqual(reloaded.tile_code(*structure_cell), self.plain_code)
+        self.assertEqual(reloaded.flower_regrowth_pending(), {})
+        self.assertEqual(
+            reloaded.structure_manager.at(*structure_cell).kind, FLOOR_KIND
+        )
+
+        final = World.load(
+            self.save_path, structure_registry=self.empty_registry
+        )
+        self.assertEqual(final.flower_regrowth_pending(), {})
+        self.assertEqual(final.tile_code(*structure_cell), self.plain_code)
+        self.assertEqual(final.tile_code(*other_cell), self.flower_code)
 
 
 if __name__ == "__main__":

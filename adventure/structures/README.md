@@ -1,6 +1,6 @@
 # 结构后层（structures）
 
-这个包是 Windless Land 的独立 **结构（ruin / structure block）** 后置层，不并入地形生成模块或 `TerrainRegistry`：**地形先按原样生成，之后结构层才运行**。结构模块不能修改 terrain，也不参与地形候选、权重或仲裁；它们只读取已经生成完成的区块和纯字段样本，然后放置由 `StructureBlock` 组成的残垣。这里没有 instances、dungeon、任务、NPC 或新的地表美术系统。
+这个包是 Windless Land 的独立 **结构（ruin / structure block）** 后置层，不并入地形生成模块或 `TerrainRegistry`：**地形生成先按原样完成，之后结构层才运行**。结构模块不能修改 terrain，也不参与地形候选、权重或仲裁；它们只读取已经生成完成的区块和纯字段样本，然后放置由 `StructureBlock` 组成的残垣。结构层本身不写 `Chunk.tiles`；结构物化后、实体生成前，`World` 只把结构格上的花丛状态清成无花草地并移除对应的 `_flower_regrowth` 计时器（格状态更新，不改地形生成、规则或布局）。这里没有 instances、dungeon、任务、NPC 或新的地表美术系统。
 
 ## 生成顺序（World 集成）
 
@@ -8,9 +8,10 @@
 
 1. `ChunkManager.ensure_chunk` 生成或读取地形区块（地形生成逻辑完全未改）。
 2. 结构层 `StructureManager.populate_chunk(chunk, actor_cells)` 运行：按注册顺序逐模块做确定性区块概率 roll，调用 `generate(ctx)`，校验后把 `StructureBlock` 写入独立缓存。
-3. 实体层 `EntityManager.populate_chunk` 运行，`occupied = actor_cells ∪ 本区块全部结构格`，所以树、碎石、木桩、树莓丛都不会长到结构块上。
+3. `World._clear_flowers_under_structures` 清理本区块的结构格：grass variant 2（有花草地）换成既有的无花 variant 1，并删除该格的 `_flower_regrowth` 待再生条目。它每次 pop 都幂等执行（包括读档后结构已存在的区块），之后把更新后的 chunk 传下去。
+4. 实体层 `EntityManager.populate_chunk` 运行，`occupied = actor_cells ∪ 本区块全部结构格`，所以树、碎石、木桩、树莓丛都不会长到结构块上。
 
-结构层只把结构格当作阻挡/装饰数据；它不会写 `Chunk.tiles`。地形、实体、生态的 registry 和 spec 里没有结构分支。
+`StructureManager` 只把结构格当作阻挡/装饰数据；它不会写 `Chunk.tiles`。地块状态的唯一例外是 `World` 在结构物化后、实体生成前清除结构格上的花丛变体和待再生计时器（非结构格不受影响，无花草地复用 variant 1）。地形、实体、生态的 registry 和 spec 里没有结构分支。
 
 ## 模块文件
 
@@ -78,7 +79,7 @@ class MyStructure:
 }
 ```
 
-读档严格校验 `version == 1`、chunk key、block 字段（缺失、额外字段、未知 kind、越界 variant、重复格、非整数坐标都报错）。`populatedChunks` 决定哪些 chunk 已经处理过；读档后已保存的 chunk 绝不重新掷骰或重新生成，已有结构原样保留。读档时块所在的 chunk 也会并入 populated 集合。`SAVE_FORMAT=7` 不兼容 format 6，没有旧字段迁移。
+读档严格校验 `version == 1`、chunk key、block 字段（缺失、额外字段、未知 kind、越界 variant、重复格、非整数坐标都报错）。`populatedChunks` 决定哪些 chunk 已经处理过；读档后已保存的 chunk 绝不重新掷骰或重新生成，已有结构原样保留（区块再次进入 `_populate_chunk` 时仍会幂等清除结构格上残留的花丛状态）。读档时块所在的 chunk 也会并入 populated 集合。`SAVE_FORMAT=7` 不兼容 format 6，没有旧字段迁移。
 
 ## 第一个模块：荒原残垣（`ruined_foundation`）
 

@@ -239,8 +239,9 @@ class World:
             default_actors = list(actors)
         self._seed_tree = SeedTree(self.seed_int, self.generator_id)
         # The independent structure layer runs after terrain generation.  It
-        # reads finalized terrain keys and pure field samples but never edits
-        # chunks or participates in terrain arbitration.
+        # reads finalized terrain keys and pure field samples and never edits
+        # chunks or participates in terrain arbitration.  World itself clears
+        # flower state under materialized blocks in _populate_chunk.
         self._structure_manager = StructureManager(
             self._seed_tree,
             registry=structure_registry,
@@ -984,8 +985,10 @@ class World:
         Creatures are regional-ecology state in P2 and are not spawned per
         chunk.  Terrain is generated first (unchanged); only afterwards does
         the independent structure layer run.  Entity placement then skips
-        every cell occupied by an actor or by any structure block.
-        Returns whether this call newly populated structures or entities.
+        every cell occupied by an actor or by any structure block.  Flowering
+        grass and pending regrowth under structure blocks are cleared before
+        entity placement.  Returns whether this call changed structures,
+        entities or flower state.
         """
         with self._lock:
             chunk, created = self._chunk_manager.ensure_chunk(cx, cy)
@@ -998,6 +1001,13 @@ class World:
             if self._structure_manager.populate_chunk(chunk, actor_cells):
                 changed = True
             structure_cells = self._structure_manager.cells_in_chunk(cx, cy)
+            # Structure cells hide terrain resources: clear any flower or
+            # pending regrowth there before entity placement sees the chunk.
+            chunk, cleared = self._clear_flowers_under_structures(
+                chunk, structure_cells
+            )
+            if cleared:
+                changed = True
             if populate_entities and self._entity_manager.populate_chunk(
                 chunk, actor_cells | structure_cells
             ):
@@ -1006,6 +1016,43 @@ class World:
                 self._bump_revision(1)
                 self._dirty = True
             return changed
+
+    def _clear_flowers_under_structures(
+        self,
+        chunk: Chunk,
+        structure_cells: frozenset[tuple[int, int]],
+    ) -> tuple[Chunk, bool]:
+        """Clear flower state on cells occupied by structure blocks.
+
+        This is a post-terrain cell update, not terrain generation: flowering
+        grass becomes the existing plain (picked) grass variant and any
+        pending ``_flower_regrowth`` entry for the cell is dropped.  It is
+        idempotent and runs on every populate pass, including chunks whose
+        structures came from a save.  Returns the updated chunk and whether
+        anything changed; the caller holds ``self._lock`` and owns
+        revision/save accounting.
+        """
+        if not structure_cells:
+            return chunk, False
+        registry = self._generator.registry
+        flower_code = registry.encode(FLOWER_TERRAIN_ID, FLOWER_VARIANT)
+        plain_code = registry.encode(FLOWER_TERRAIN_ID, FLOWER_PICKED_VARIANT)
+        changed = False
+        tiles: list[list[int]] | None = None
+        for x, y in structure_cells:
+            if self._flower_regrowth.pop((x, y), None) is not None:
+                changed = True
+            local_x, local_y = x % CHUNK_SIZE, y % CHUNK_SIZE
+            if chunk.tile(local_x, local_y) != flower_code:
+                continue
+            if tiles is None:
+                tiles = [list(row) for row in chunk.tiles]
+            tiles[local_y][local_x] = plain_code
+            changed = True
+        if tiles is not None:
+            chunk = Chunk(chunk.cx, chunk.cy, tuple(tuple(row) for row in tiles))
+            self._chunk_manager.put_chunk(chunk)
+        return chunk, changed
 
     def _populate_rect(self, x0: int, y0: int, width: int, height: int) -> bool:
         with self._lock:
