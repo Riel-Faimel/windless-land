@@ -540,7 +540,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_get_state',
-    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). When the running world provides it, the state text also shows your character's local solar time, period (night/twilight/day), and daylight percentage; these follow your character's longitude (east-west position), not a single global world day/night flag. When body data is present, a single "Body:" line shows hydration, nutrition, temperature, energy (your 精力/fatigue; there is no attention stat) and morale, any condition names and phases (for example 流感), current symptoms, resting when true, and the sleep state: sleeping with its public sleep quality, or awake. Hidden health, sleep debt and sleep reserve are never shown. When the state includes visible ruin blocks (state.structures), a compact "Structure blocks in view:" line gives counts by kind (wall and pillar are blocking; floor and rubble are walkable) and the nearest block; these are independent ruins without quest, task or NPC meaning. Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
+    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). When the running world provides it, the state text also shows your character's local solar time, period (night/twilight/day), and daylight percentage; these follow your character's longitude (east-west position), not a single global world day/night flag. When body data is present, a single "Body:" line shows hydration, nutrition, temperature, energy (your 精力/fatigue; there is no attention stat) and morale, any condition names and phases (for example 流感), current symptoms, resting when true, and the sleep state: awake, or sleeping with its public sleep quality plus (when the server provides them) sleepElapsed/sleepCanWake progress, for example "...; sleeping (sleep quality 0.73; elapsed 1.5/4.0 game hours; remaining 2.5 game hours; cannot wake yet)." Sleep is a committed minimum of 4.0 game hours: before sleepCanWake is true, early wake requests and physical actions are refused; after it, call adventure_sleep {sleeping:false} to wake because sleep never auto-wakes. Hidden health, sleep debt and sleep reserve are never shown. When the state includes visible ruin blocks (state.structures), a compact "Structure blocks in view:" line gives counts by kind (wall and pillar are blocking; floor and rubble are walkable) and the nearest block; these are independent ruins without quest, task or NPC meaning. Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
     parameters: {
       type: 'object',
       properties: {},
@@ -687,6 +687,8 @@ export function defineAdventureTools({
           outcome.state.resting,
           outcome.state.sleeping,
           outcome.state.sleepQuality,
+          outcome.state.sleepElapsed,
+          outcome.state.sleepCanWake,
         )
         if (body) lines.push('', body)
       }
@@ -696,7 +698,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_rest',
-    description: 'Start, stop or toggle a short fire-side rest at a lit campfire (the R key in the human client). Pass resting=true to start resting (only possible within 2 tiles of a lit campfire; otherwise the server reports campfire_required and you stay not resting), resting=false to stop resting, or omit resting to toggle based on your current state. This is a short fire-side rest, not sleep: it requires a lit campfire, while adventure_sleep (Ctrl+R) can start anywhere. Resting improves energy and morale recovery; resting wakes a sleeping actor. Returns the rest outcome and the updated body line when available. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    description: 'Start, stop or toggle a short fire-side rest at a lit campfire (the R key in the human client). Pass resting=true to start resting (only possible within 2 tiles of a lit campfire; otherwise the server reports campfire_required and you stay not resting), resting=false to stop resting, or omit resting to toggle based on your current state. This is a short fire-side rest, not sleep: it requires a lit campfire, while adventure_sleep (Ctrl+R) can start anywhere. Resting improves energy and morale recovery. If the actor is asleep, physical actions (including rest) are refused before the 4.0-game-hour sleep minimum and the actor stays asleep; after the minimum they wake the actor first and then execute. Returns the rest outcome and the updated body line when available. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {
@@ -733,6 +735,8 @@ export function defineAdventureTools({
           outcome.state.resting,
           outcome.state.sleeping,
           outcome.state.sleepQuality,
+          outcome.state.sleepElapsed,
+          outcome.state.sleepCanWake,
         )
         if (body) lines.push('', body)
       }
@@ -742,13 +746,13 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_sleep',
-    description: 'Start or stop sleeping (the Ctrl+R sleep in the human client). Pass sleeping=true to start sleeping, sleeping=false to wake up, or omit sleeping to toggle based on your current state. Any actor can sleep anywhere; no campfire is required. Sleeping is separate from adventure_rest (R by a lit campfire), which is only a short fire-side rest. Sleep quality depends on your environment and is shown in the body line while sleeping; energy is your 精力/fatigue need, not an attention stat. Moving, harvesting, using an item or resting wakes you automatically. Returns the sleep outcome (sleeping or waking, with sleep quality when available) and the updated body line. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
+    description: 'Start or stop sleeping (the Ctrl+R sleep in the human client). Pass sleeping=true to start sleeping, sleeping=false to wake up after the minimum, or omit sleeping to toggle based on your current state. Any actor can sleep anywhere; no campfire is required. Sleep is a committed minimum of 4.0 game hours (4 real minutes): before that, a sleeping=false request and physical actions (move, interact, use_item, rest) are refused with the minimum-sleep message and the actor stays asleep. There is no automatic wake. After sleepElapsed reaches 4.0 game hours (sleepCanWake is true), call adventure_sleep {sleeping:false} to wake. Sleep restores energy strongly: 30 energy per game hour at sleep quality 1.0, independent of hidden health. Sleep quality depends on your environment and is shown in the body line while sleeping; energy is your 精力/fatigue need, not an attention stat. Sleeping is separate from adventure_rest (R by a lit campfire), which is only a short fire-side rest. Returns the sleep outcome (sleep quality, sleepElapsed and sleepCanWake when available) and the updated body line. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {
         sleeping: {
           type: 'boolean',
-          description: 'true to start sleeping, false to wake up; omit to toggle from your current state.',
+          description: 'true to start sleeping; false to wake up only after the 4.0-game-hour minimum (sleepCanWake true); omit to toggle from your current state.',
         },
       },
       additionalProperties: false,
@@ -779,6 +783,8 @@ export function defineAdventureTools({
           outcome.state.resting,
           outcome.state.sleeping,
           outcome.state.sleepQuality,
+          outcome.state.sleepElapsed,
+          outcome.state.sleepCanWake,
         )
         if (body) lines.push('', body)
       }

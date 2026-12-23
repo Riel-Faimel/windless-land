@@ -206,6 +206,8 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
     },
     resting: false,
     sleeping: false,
+    sleepElapsed: 0,
+    sleepCanWake: false,
     campfires: [],
     accounts: new Map(),
     actorSeq: 0,
@@ -293,6 +295,8 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
     next.body = state.body
     next.resting = state.resting
     next.sleeping = state.sleeping
+    next.sleepElapsed = state.sleeping ? state.sleepElapsed : 0
+    next.sleepCanWake = state.sleeping ? state.sleepCanWake : false
     next.sleepQuality = state.sleeping ? 0.72 : null
     next.campfires = state.campfires
     return next
@@ -513,9 +517,20 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
         account.actor = { ...account.actor, ...patch }
         if (state.self.actorId === account.actor.actorId) state.self = account.actor
       }
-      // Server v1.1: physical actions wake a sleeping actor before they run.
-      if (['move', 'interact', 'use_item', 'rest'].includes(body.action)) {
+      // Sleep is committed for at least 4.0 game hours: physical actions are
+      // refused before the minimum and wake the actor before running after it.
+      if (['move', 'interact', 'use_item', 'rest'].includes(body.action) && state.sleeping) {
+        if (!state.sleepCanWake) {
+          const remaining = Math.max(0, 4.0 - state.sleepElapsed)
+          return error(
+            409,
+            'GAME_ERROR',
+            `睡眠至少需要 4.0 游戏小时，还差 ${remaining.toFixed(1)} 游戏小时`,
+          )
+        }
         state.sleeping = false
+        state.sleepElapsed = 0
+        state.sleepCanWake = false
       }
       if (body.action === 'move') {
         updateActor({
@@ -659,9 +674,31 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = nul
         if (typeof body.sleeping !== 'boolean') {
           return error(400, 'INVALID_REQUEST', 'sleep.sleeping must be a boolean.')
         }
-        state.sleeping = body.sleeping
-        if (state.sleeping) state.resting = false
-        const result = { sleeping: state.sleeping }
+        if (body.sleeping) {
+          state.resting = false
+          if (!state.sleeping) {
+            state.sleeping = true
+            state.sleepElapsed = 0
+            state.sleepCanWake = false
+          }
+        } else if (state.sleeping) {
+          if (!state.sleepCanWake) {
+            const remaining = Math.max(0, 4.0 - state.sleepElapsed)
+            return error(
+              409,
+              'GAME_ERROR',
+              `睡眠至少需要 4.0 游戏小时，还差 ${remaining.toFixed(1)} 游戏小时`,
+            )
+          }
+          state.sleeping = false
+          state.sleepElapsed = 0
+          state.sleepCanWake = false
+        }
+        const result = {
+          sleeping: state.sleeping,
+          sleepElapsed: state.sleeping ? state.sleepElapsed : 0,
+          sleepCanWake: state.sleeping ? state.sleepCanWake : false,
+        }
         if (state.sleeping) result.sleepQuality = 0.72
         return {
           body: {

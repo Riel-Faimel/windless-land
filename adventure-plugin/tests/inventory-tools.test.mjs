@@ -62,6 +62,8 @@ function makeHarness() {
       body: sampleBody(),
       resting: false,
       sleeping: false,
+      sleepElapsed: 0,
+      sleepCanWake: false,
       sleepQuality: null,
       inventory: null,
     }),
@@ -113,12 +115,14 @@ function makeHarness() {
       harness.calls.push(['sleep', input])
       return harness.sleepOutcome ?? {
         result: input.sleeping
-          ? { sleeping: true, sleepQuality: 0.72 }
-          : { sleeping: false },
+          ? { sleeping: true, sleepQuality: 0.72, sleepElapsed: 0, sleepCanWake: false }
+          : { sleeping: false, sleepElapsed: 0, sleepCanWake: false },
         state: {
           ...harness.state,
           sleeping: input.sleeping === true,
           sleepQuality: input.sleeping === true ? 0.72 : null,
+          sleepElapsed: 0,
+          sleepCanWake: false,
         },
       }
     },
@@ -201,7 +205,16 @@ test('survival and inventory tools register with descriptions and schemas', () =
   assert.match(sleep.description, /Sleep quality depends on your environment/)
   assert.match(sleep.description, /separate from adventure_rest/)
   assert.match(sleep.description, /omit sleeping to toggle/)
-  assert.match(sleep.description, /wakes you automatically/)
+  assert.match(sleep.description, /committed minimum of 4\.0 game hours \(4 real minutes\)/)
+  assert.match(sleep.description, /refused with the minimum-sleep message and the actor stays asleep/)
+  assert.match(sleep.description, /There is no automatic wake/)
+  assert.match(sleep.description, /sleepCanWake is true\), call adventure_sleep \{sleeping:false\} to wake/)
+  assert.match(sleep.description, /30 energy per game hour at sleep quality 1\.0/)
+  assert.match(sleep.description, /independent of hidden health/)
+  assert.doesNotMatch(sleep.description, /wakes you automatically/)
+  const getState = harness.tools.get('adventure_get_state')
+  assert.match(getState.description, /sleepElapsed\/sleepCanWake progress/)
+  assert.match(getState.description, /never auto-wakes/)
 
   const inventory = harness.tools.get('adventure_inventory')
   assert.deepEqual(
@@ -590,8 +603,8 @@ test('adventure_sleep sends explicit state or toggles and validates arguments', 
   assert.equal(harness.calls[0][0], 'getState')
   assert.equal(harness.calls[1][0], 'sleep')
   assert.equal(harness.calls[1][1].sleeping, true)
-  assert.match(started.text, /^Sleeping: you are now sleeping \(sleep quality 0\.72\)\./)
-  assert.match(started.text, /\n\nBody: .*; sleeping \(sleep quality 0\.72\)\.$/)
+  assert.match(started.text, /^Sleeping: you are now sleeping \(sleep quality 0\.72; elapsed 0\.0\/4\.0 game hours; remaining 4\.0 game hours; cannot wake yet\)\./)
+  assert.match(started.text, /\n\nBody: .*; sleeping \(sleep quality 0\.72; elapsed 0\.0\/4\.0 game hours; remaining 4\.0 game hours; cannot wake yet\)\.$/)
   assert.equal(harness.observations.length, 1)
 
   harness.state = { ...harness.state, sleeping: true, sleepQuality: 0.72 }
@@ -616,6 +629,14 @@ test('adventure_sleep sends explicit state or toggles and validates arguments', 
   const refused = await callTool(harness, 'adventure_sleep', { sleeping: true })
   assert.match(refused.text, /^Could not start sleeping: downed\./)
   assert.match(refused.text, /Body: .*; awake\.$/)
+
+  harness.boundService.sleep = async () => {
+    throw new Error('睡眠至少需要 4.0 游戏小时，还差 2.0 游戏小时')
+  }
+  await assert.rejects(
+    () => callTool(harness, 'adventure_sleep', { sleeping: false }),
+    /睡眠至少需要 4\.0 游戏小时，还差 2\.0 游戏小时/,
+  )
 
   const seen = harness.calls.length
   await assert.rejects(
@@ -703,6 +724,31 @@ test('use item and rest formatting covers success and server refusals', () => {
     formatSleepResult({ sleeping: true, sleepQuality: 2 }, true),
     'Sleeping: you are now sleeping.',
   )
+  assert.equal(
+    formatSleepResult(
+      { sleeping: true, sleepQuality: 0.734, sleepElapsed: 1.5, sleepCanWake: false },
+      true,
+    ),
+    'Sleeping: you are now sleeping (sleep quality 0.73; elapsed 1.5/4.0 game hours; remaining 2.5 game hours; cannot wake yet).',
+  )
+  assert.equal(
+    formatSleepResult(
+      { sleeping: true, sleepQuality: 0.75, sleepElapsed: 4.5, sleepCanWake: true },
+      true,
+    ),
+    'Sleeping: you are now sleeping (sleep quality 0.75; elapsed 4.5 game hours; can wake now).',
+  )
+  assert.equal(
+    formatSleepResult({ sleeping: true, sleepElapsed: 1.5, sleepCanWake: false }, false),
+    'Sleeping: you are still sleeping (elapsed 1.5/4.0 game hours; remaining 2.5 game hours; cannot wake yet).',
+  )
+  assert.equal(
+    formatSleepResult(
+      { sleeping: true, sleepQuality: 0.75, sleepElapsed: -1, sleepCanWake: 'yes' },
+      true,
+    ),
+    'Sleeping: you are now sleeping (sleep quality 0.75).',
+  )
   assert.equal(formatSleepResult({ sleeping: true }, false), 'Sleeping: you are still sleeping.')
   assert.equal(formatSleepResult({ sleeping: false }, false), 'Sleeping: you woke up.')
   assert.equal(
@@ -733,6 +779,30 @@ test('describeBody formats the five public needs, conditions, symptoms, rest and
   assert.equal(describeBody(body, false, true, null), `${prefix}; sleeping.`)
   assert.equal(describeBody(body, false, true, 1.5), `${prefix}; sleeping.`)
   assert.equal(describeBody(body, false, true, 'high'), `${prefix}; sleeping.`)
+  assert.equal(
+    describeBody(body, false, true, 0.734, 1.5, false),
+    `${prefix}; sleeping (sleep quality 0.73; elapsed 1.5/4.0 game hours; remaining 2.5 game hours; cannot wake yet).`,
+  )
+  assert.equal(
+    describeBody(body, false, true, 0.75, 4.5, true),
+    `${prefix}; sleeping (sleep quality 0.75; elapsed 4.5 game hours; can wake now).`,
+  )
+  assert.equal(
+    describeBody(body, false, true, 0.73, undefined, false),
+    `${prefix}; sleeping (sleep quality 0.73; cannot wake yet; minimum 4.0 game hours).`,
+  )
+  assert.equal(
+    describeBody(body, false, true, 0.73, 1.5),
+    `${prefix}; sleeping (sleep quality 0.73; elapsed 1.5 game hours).`,
+  )
+  assert.equal(
+    describeBody(body, false, true, null, 1.5, false),
+    `${prefix}; sleeping (elapsed 1.5/4.0 game hours; remaining 2.5 game hours; cannot wake yet).`,
+  )
+  assert.equal(
+    describeBody(body, false, true, 0.73, -1, 'yes'),
+    `${prefix}; sleeping (sleep quality 0.73).`,
+  )
   assert.equal(describeBody(body, false, undefined, 0.5), `${prefix}.`)
   assert.equal(
     describeBody(sampleBody({ conditions: [], symptoms: [] }), false),
@@ -845,9 +915,41 @@ test('formatState shows the sleep state and quality without hidden sleep fields'
   assert.match(sleeping, /; symptoms: 发热, 乏力; sleeping \(sleep quality 0\.75\)\./)
   assert.doesNotMatch(sleeping, /sleepDebt|reserve|health/i)
 
+  const early = formatState(baseState({
+    body,
+    sleeping: true,
+    sleepQuality: 0.75,
+    sleepElapsed: 1.5,
+    sleepCanWake: false,
+    health: 2,
+    sleepDebt: 80,
+    reserve: 15,
+  }))
+  assert.match(early, /; symptoms: 发热, 乏力; sleeping \(sleep quality 0\.75; elapsed 1\.5\/4\.0 game hours; remaining 2\.5 game hours; cannot wake yet\)\./)
+  assert.doesNotMatch(early, /sleepDebt|reserve|health/i)
+
+  const readyToWake = formatState(baseState({
+    body,
+    sleeping: true,
+    sleepQuality: 0.75,
+    sleepElapsed: 4.5,
+    sleepCanWake: true,
+  }))
+  assert.match(readyToWake, /; symptoms: 发热, 乏力; sleeping \(sleep quality 0\.75; elapsed 4\.5 game hours; can wake now\)\./)
+
   const awake = formatState(baseState({ body, sleeping: false, sleepQuality: 0.75 }))
   assert.ok(awake.includes(describeBody(body, false, false)))
   assert.match(awake, /; symptoms: 发热, 乏力; awake\./)
+
+  const awakeStale = formatState(baseState({
+    body,
+    sleeping: false,
+    sleepQuality: 0.75,
+    sleepElapsed: 1.5,
+    sleepCanWake: false,
+  }))
+  assert.match(awakeStale, /; symptoms: 发热, 乏力; awake\./)
+  assert.doesNotMatch(awakeStale, /elapsed|remaining|cannot wake|can wake now/)
 
   const malformed = formatState(baseState({ body, sleeping: true, sleepQuality: 'great' }))
   assert.ok(malformed.includes(describeBody(body, false, true, 'great')))
@@ -863,10 +965,15 @@ test('prompt documents survival controls, body line and the new inventory', () =
   assert.match(prompt, /adventure_use_item: use one item from a hand/)
   assert.match(prompt, /adventure_rest: start, stop or toggle a short fire-side rest at a lit campfire/)
   assert.match(prompt, /Resting is not sleep/)
-  assert.match(prompt, /adventure_sleep: start, stop or toggle sleeping/)
+  assert.match(prompt, /adventure_sleep: start sleeping, request waking, or toggle sleeping/)
   assert.match(prompt, /Any actor can sleep anywhere; no campfire is required/)
   assert.match(prompt, /Sleep quality depends on your environment/)
   assert.match(prompt, /Ctrl\+R sleep/)
+  assert.match(prompt, /committed minimum of 4\.0 game hours \(4 real minutes\)/)
+  assert.match(prompt, /call adventure_sleep \{sleeping:false\} to wake/)
+  assert.match(prompt, /30 energy per game hour at sleep quality 1\.0/)
+  assert.match(prompt, /independent of hidden health/)
+  assert.match(prompt, /sleepElapsed\/sleepCanWake progress/)
   assert.match(prompt, /within 2 tiles/)
   assert.match(prompt, /adventure_inventory: view your two 3-slot hands/)
   assert.match(prompt, /right_hand and left_hand 1-3, backpack 1-27/)

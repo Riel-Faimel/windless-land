@@ -120,6 +120,15 @@ function formatBodyNumber(value) {
   return Object.is(rounded, -0) ? '0' : String(rounded)
 }
 
+/** A committed sleep lasts 4.0 game hours (4 real minutes) before waking is allowed. */
+const SLEEP_MIN_GAME_HOURS = 4.0
+
+function formatSleepHours(value) {
+  const rounded = Math.round(value * 100) / 100
+  if (Number.isInteger(rounded)) return rounded.toFixed(1)
+  return Object.is(rounded, -0) ? '0.0' : String(rounded)
+}
+
 /** Public sleep quality is a 0..1 number; anything else is simply omitted. */
 function formatSleepQuality(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
@@ -128,13 +137,60 @@ function formatSleepQuality(value) {
   return formatBodyNumber(value)
 }
 
+/** Public sleep elapsed is a non-negative number of game hours. */
+function readSleepElapsed(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return null
+  }
+  return value
+}
+
+/**
+ * Shared human-readable sleep detail used by the Body line and sleep command
+ * results. It only reads whitelisted public fields, and omits every part the
+ * server did not supply (so output from older servers is unchanged). The
+ * hidden sleepDebt, reserve and health fields are never accepted here.
+ */
+function describeSleepDetails(sleepQuality, sleepElapsed, sleepCanWake) {
+  const parts = []
+  const quality = formatSleepQuality(sleepQuality)
+  if (quality !== null) parts.push(`sleep quality ${quality}`)
+  const elapsed = readSleepElapsed(sleepElapsed)
+  const canWake = typeof sleepCanWake === 'boolean' ? sleepCanWake : null
+  if (elapsed !== null) {
+    if (canWake === false) {
+      parts.push(`elapsed ${formatSleepHours(elapsed)}/${formatSleepHours(SLEEP_MIN_GAME_HOURS)} game hours`)
+      parts.push(`remaining ${formatSleepHours(Math.max(0, SLEEP_MIN_GAME_HOURS - elapsed))} game hours`)
+      parts.push('cannot wake yet')
+    } else if (canWake === true) {
+      parts.push(`elapsed ${formatSleepHours(elapsed)} game hours`)
+      parts.push('can wake now')
+    } else {
+      parts.push(`elapsed ${formatSleepHours(elapsed)} game hours`)
+    }
+  } else if (canWake === false) {
+    parts.push('cannot wake yet')
+    parts.push(`minimum ${formatSleepHours(SLEEP_MIN_GAME_HOURS)} game hours`)
+  } else if (canWake === true) {
+    parts.push('can wake now')
+  }
+  return parts
+}
+
 /**
  * One compact line for the public body snapshot (needs, conditions, symptoms
  * and the top-level resting/sleeping flags). Only whitelisted public fields
  * are read; hidden health, sleep debt and sleep reserve are never printed.
  * Missing or malformed needs omit the whole line so legacy output is unchanged.
  */
-export function describeBody(body, resting = false, sleeping = undefined, sleepQuality = undefined) {
+export function describeBody(
+  body,
+  resting = false,
+  sleeping = undefined,
+  sleepQuality = undefined,
+  sleepElapsed = undefined,
+  sleepCanWake = undefined,
+) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null
   const needs = body.needs
   if (!needs || typeof needs !== 'object' || Array.isArray(needs)) return null
@@ -176,8 +232,8 @@ export function describeBody(body, resting = false, sleeping = undefined, sleepQ
     + `symptoms: ${symptoms.length > 0 ? symptoms.join(', ') : 'none'}`
   if (resting === true) line += '; resting'
   if (sleeping === true) {
-    const quality = formatSleepQuality(sleepQuality)
-    line += quality === null ? '; sleeping' : `; sleeping (sleep quality ${quality})`
+    const details = describeSleepDetails(sleepQuality, sleepElapsed, sleepCanWake)
+    line += details.length === 0 ? '; sleeping' : `; sleeping (${details.join('; ')})`
   } else if (sleeping === false) {
     line += '; awake'
   }
@@ -600,7 +656,14 @@ export function formatState(state) {
     lines.push(`You (${self.name}, ${actorKind(self)}, id ${self.actorId}) are at (${self.x}, ${self.y}), steps ${self.steps}.`)
     const solar = describeSolar(state.solar)
     if (solar) lines.push(solar)
-    const body = describeBody(state.body, state.resting, state.sleeping, state.sleepQuality)
+    const body = describeBody(
+      state.body,
+      state.resting,
+      state.sleeping,
+      state.sleepQuality,
+      state.sleepElapsed,
+      state.sleepCanWake,
+    )
     if (body) lines.push(body)
     lines.push(...describeOthers(state))
     lines.push(...describeRecentChat(state.chat))
@@ -781,11 +844,15 @@ export function formatRestResult(result, requested) {
 export function formatSleepResult(result, requested) {
   const outcome = result && typeof result === 'object' && !Array.isArray(result) ? result : null
   if (outcome?.sleeping === true) {
-    if (requested === false) return 'Sleeping: you are still sleeping.'
-    const quality = formatSleepQuality(outcome.sleepQuality)
-    return quality === null
-      ? 'Sleeping: you are now sleeping.'
-      : `Sleeping: you are now sleeping (sleep quality ${quality}).`
+    const details = describeSleepDetails(
+      outcome.sleepQuality,
+      outcome.sleepElapsed,
+      outcome.sleepCanWake,
+    )
+    const suffix = details.length === 0 ? '' : ` (${details.join('; ')})`
+    return requested === false
+      ? `Sleeping: you are still sleeping${suffix}.`
+      : `Sleeping: you are now sleeping${suffix}.`
   }
   if (outcome?.sleeping === false) {
     if (requested === true) {

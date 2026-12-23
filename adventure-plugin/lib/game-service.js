@@ -30,6 +30,8 @@
  * @property {{ needs: { hydration: number, nutrition: number, bodyTemperatureC: number, energy: number, morale: number }, conditions: { key: string, name: string, phase: string }[], symptoms: string[] }} [body]
  * @property {boolean} [resting]
  * @property {boolean} [sleeping]
+ * @property {number} [sleepElapsed] Game hours slept in the current sleep; 0 when awake.
+ * @property {boolean} [sleepCanWake] Whether the minimum sleep has been reached.
  * @property {number | null} [sleepQuality]
  * @property {{ id: string, x: number, y: number, expiresAt: number }[]} [campfires]
  *
@@ -47,7 +49,7 @@
  * @property {(input: { actorId: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { collected: object | null, reason?: string }, inventory?: object, state: AdventureState }>} [interact]
  * @property {(input: { actorId: string, hand: 'left' | 'right', slotIndex: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { used: boolean, item?: string, reason?: string }, inventory?: object, state: AdventureState }>} [useItem]
  * @property {(input: { actorId: string, resting: boolean, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { resting: boolean, reason?: string, campfireId?: string }, state: AdventureState }>} [rest]
- * @property {(input: { actorId: string, sleeping: boolean, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { sleeping: boolean, sleepQuality?: number, reason?: string }, state: AdventureState }>} [sleep]
+ * @property {(input: { actorId: string, sleeping: boolean, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { sleeping: boolean, sleepElapsed?: number, sleepCanWake?: boolean, sleepQuality?: number, reason?: string }, state: AdventureState }>} [sleep]
  * @property {(input: { actorId: string, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ inventory: object }>} [inventory]
  * @property {(input: { actorId: string, from: string, fromIndex: number, to: string, toIndex: number, signal?: AbortSignal, expectedWorldId?: string }) => Promise<{ result: { moved: boolean }, inventory: object }>} [inventoryMove]
  */

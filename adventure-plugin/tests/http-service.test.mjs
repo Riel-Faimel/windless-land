@@ -497,7 +497,7 @@ test('adapter sends use_item and rest commands and returns refreshed state', asy
   })
 })
 
-test('adapter sends sleep commands and returns refreshed sleep state', async () => {
+test('adapter sends sleep commands and passes sleep progress through views, observations and results', async () => {
   await withServer({}, async ({ service, server, state }) => {
     const registered = await service.registerAccount({
       joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
@@ -509,20 +509,66 @@ test('adapter sends sleep commands and returns refreshed sleep state', async () 
 
     const started = await bound.sleep({ sleeping: true })
     assert.equal(started.result.sleeping, true)
+    assert.equal(started.result.sleepElapsed, 0)
+    assert.equal(started.result.sleepCanWake, false)
     assert.equal(started.result.sleepQuality, 0.72)
     assert.equal(started.state.sleeping, true)
+    assert.equal(started.state.sleepElapsed, 0)
+    assert.equal(started.state.sleepCanWake, false)
     assert.equal(started.state.sleepQuality, 0.72)
 
+    // Before the minimum both waking and physical actions fail, keeping the actor asleep.
+    await assert.rejects(
+      () => bound.sleep({ sleeping: false }),
+      (error) => {
+        assert.equal(error.code, 'GAME_ERROR')
+        assert.equal(error.status, 409)
+        assert.match(error.message, /睡眠至少需要 4\.0 游戏小时，还差 4\.0 游戏小时/)
+        return true
+      },
+    )
+    assert.equal(state.sleeping, true)
+    await assert.rejects(
+      () => bound.move({ dx: 0, dy: 1 }),
+      /睡眠至少需要 4\.0 游戏小时/,
+    )
+    assert.equal(state.sleeping, true)
+
+    state.sleepElapsed = 1.5
+    state.sleepCanWake = false
+    const view = await bound.getState()
+    assert.equal(view.sleeping, true)
+    assert.equal(view.sleepElapsed, 1.5)
+    assert.equal(view.sleepCanWake, false)
+    assert.equal(view.sleepQuality, 0.72)
+    const observed = await bound.observe({ radius: 2, waitMs: 0 })
+    assert.equal(observed.observation.sleepElapsed, 1.5)
+    assert.equal(observed.observation.sleepCanWake, false)
+    assert.equal(observed.observation.sleepQuality, 0.72)
+
+    state.sleepElapsed = 4.5
+    state.sleepCanWake = true
+    const ready = await bound.getState()
+    assert.equal(ready.sleepElapsed, 4.5)
+    assert.equal(ready.sleepCanWake, true)
     const stopped = await bound.sleep({ sleeping: false })
     assert.equal(stopped.result.sleeping, false)
+    assert.equal(stopped.result.sleepElapsed, 0)
+    assert.equal(stopped.result.sleepCanWake, false)
     assert.equal(stopped.result.sleepQuality, undefined)
     assert.equal(stopped.state.sleeping, false)
+    assert.equal(stopped.state.sleepElapsed, 0)
+    assert.equal(stopped.state.sleepCanWake, false)
     assert.equal(stopped.state.sleepQuality, null)
 
-    // Server v1.1: ordinary physical actions wake a sleeping actor first.
+    // After the minimum, ordinary physical actions wake the actor first and then run.
     await bound.sleep({ sleeping: true })
+    state.sleepElapsed = 4.0
+    state.sleepCanWake = true
     const moved = await bound.move({ dx: 0, dy: 1 })
     assert.equal(moved.state.sleeping, false)
+    assert.equal(moved.state.sleepElapsed, 0)
+    assert.equal(moved.state.sleepCanWake, false)
     assert.equal(moved.state.sleepQuality, null)
 
     const commands = server.requests.filter((r) => r.url === '/api/actors/ai-1/commands')
@@ -530,6 +576,8 @@ test('adapter sends sleep commands and returns refreshed sleep state', async () 
       commands.map((r) => r.body),
       [
         { action: 'sleep', sleeping: true },
+        { action: 'sleep', sleeping: false },
+        { action: 'move', dx: 0, dy: 1 },
         { action: 'sleep', sleeping: false },
         { action: 'sleep', sleeping: true },
         { action: 'move', dx: 0, dy: 1 },
