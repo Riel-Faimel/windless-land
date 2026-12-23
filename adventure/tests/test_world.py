@@ -223,7 +223,9 @@ class WorldGenerationTests(unittest.TestCase):
             with self.assertRaises(SaveError):
                 World.load(self.save_path)
         payload["generator"] = DEFAULT_GENERATOR_ID
-        payload["chunks"]["0,0"]["tiles"][0][0] = 99
+        # With 16 variants per terrain, 99 is a valid tundra code; use a value
+        # outside the entire terrain encoding range to test rejection.
+        payload["chunks"]["0,0"]["tiles"][0][0] = 9999
         write_save_payload(self.save_path, payload)
         with self.assertRaises(SaveError):
             World.load(self.save_path)
