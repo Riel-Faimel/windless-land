@@ -7,8 +7,9 @@ leaving chunk ownership and actor behavior to the managers themselves. Actors
 are addressed by stable IDs; there is no special human or AI code path.
 
 View/observation snapshots include a derived, non-persisted ``solar`` object for
-the center actor's column (see :mod:`adventure.solar`); there is no global
-day/night state and nothing about local solar time is written to the save.
+the center actor's column and seeded-layout latitude (see
+:mod:`adventure.solar`); there is no global day/night or season state and
+nothing about local solar time, latitude or season is written to the save.
 """
 
 from __future__ import annotations
@@ -68,6 +69,7 @@ from .structures import (
 from .terrain import (
     CHUNK_SIZE,
     DEFAULT_GENERATOR_ID,
+    LatitudeLayout,
     Chunk,
     ChunkManager,
     get_generator,
@@ -702,6 +704,21 @@ class World:
     @property
     def generator(self):
         return self._generator
+
+    @property
+    def latitude_layout(self) -> LatitudeLayout:
+        """Seeded five-band latitude layout shared with the terrain model."""
+        return self._chunk_manager.field_model.latitude_layout
+
+    def latitude_degrees_at(self, y: float) -> float:
+        """Return signed latitude (north positive) for world row ``y``."""
+        return self.latitude_layout.latitude_degrees_at(y)
+
+    def _solar_snapshot(self, epoch: float, x: float, y: float) -> SolarSnapshot:
+        """Derive a solar snapshot from the world clock, column and row."""
+        return SolarSnapshot.sample(
+            epoch, x, latitude_degrees=self.latitude_degrees_at(y)
+        )
 
     @property
     def actors(self) -> tuple[Actor, ...]:
@@ -1814,8 +1831,8 @@ class World:
                 "generatedChunks": self._chunk_manager.count,
                 "lastViewGenerated": generated,
                 "selfActorId": center.actor_id,
-                "solar": SolarSnapshot.sample(
-                    registration_now, center.x
+                "solar": self._solar_snapshot(
+                    registration_now, center.x, center.y
                 ).to_payload(),
                 "self": self._actor_payload(center),
                 "actors": self._actors_payload(),
@@ -1915,8 +1932,8 @@ class World:
                 "generatedChunks": self._chunk_manager.count,
                 "selfActorId": center.actor_id if center is not None else None,
                 "solar": (
-                    SolarSnapshot.sample(
-                        registration_now, center.x
+                    self._solar_snapshot(
+                        registration_now, center.x, center.y
                     ).to_payload()
                     if center is not None
                     else None

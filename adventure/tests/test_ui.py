@@ -28,7 +28,12 @@ from adventure.client import (
 from adventure.client_session import ClientSession
 from adventure.ecology import ECOLOGY_VERSION
 from adventure.remote_worker import RemoteConnection, RemoteWorker
-from adventure.solar import CELLS_PER_SOLAR_HOUR, SOLAR_DAY_SECONDS, SolarSnapshot
+from adventure.solar import (
+    CELLS_PER_SOLAR_HOUR,
+    SOLAR_DAY_SECONDS,
+    SOLAR_YEAR_SECONDS,
+    SolarSnapshot,
+)
 from adventure.sprites import SpriteAssetError, get_sprite_bank
 from adventure.structures.palette import (
     FLOOR_VARIANTS,
@@ -535,6 +540,9 @@ class SolarUiTests(_QtTestCase):
             self.assertIn("经度", tooltip)
             self.assertIn("1024", tooltip)
             self.assertIn("24 分钟", tooltip)
+            self.assertIn("纬度 0.0°", tooltip)
+            self.assertIn("昼长 12.0 小时", tooltip)
+            self.assertIn("赤纬", tooltip)
             self.assertEqual(window._solar_timer.interval(), SOLAR_REFRESH_MS)
             self.assertTrue(window._solar_timer.isActive())
 
@@ -555,6 +563,33 @@ class SolarUiTests(_QtTestCase):
             window.deleteLater()
             self.app.processEvents()
         self.assertFalse(window._solar_timer.isActive())
+
+    def test_high_latitude_polar_day_uses_snapshot_values_in_chip_and_tooltip(
+        self,
+    ) -> None:
+        world = _FakeWorld([_actor("self", x=0, y=0)])
+        polar_day = SolarSnapshot.sample(SOLAR_YEAR_SECONDS / 4.0, 0.0, 80.0)
+        self.assertAlmostEqual(polar_day.day_length_hours, 24.0)
+        self.assertIsNone(polar_day.sunrise_local_hour)
+        world.solar = polar_day
+        # Every column has polar-day daylight, so the gradient stays untinted.
+        stops = solar_tint_stops(polar_day, -2048, 2048)
+        self.assertTrue(all(alpha == 0 for _, alpha in stops))
+        self.assertIsNone(solar_tint_gradient(polar_day, -2048, 2048, 0, 100))
+
+        window = MainWindow(world)
+        window.show()
+        self.app.processEvents()
+        try:
+            self.assertIn("昼", window.solar_label.text())
+            tooltip = window.solar_label.toolTip()
+            self.assertIn("纬度 80.0°", tooltip)
+            self.assertIn("昼长 24.0 小时", tooltip)
+            self.assertIn("昼长 24.0 小时", window.solar_label.accessibleName())
+        finally:
+            window.close()
+            window.deleteLater()
+            self.app.processEvents()
 
     def test_dedicated_timer_advances_label_without_network_or_revision(self) -> None:
         world = _FakeWorld([_actor("self", x=0)])

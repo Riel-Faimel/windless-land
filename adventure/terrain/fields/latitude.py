@@ -261,6 +261,22 @@ class LatitudeLayout:
             raise ValueError(f"unknown latitude band key {key!r}")
         return PLATEAU_TEMPERATURES[key]
 
+    def latitude_degrees_at(self, y: float) -> float:
+        """Return signed latitude in ``[-90, 90]`` for world row ``y``.
+
+        The equator is ``center``.  Rows below it (smaller ``y``, north on the
+        map) are positive northern latitude; rows above it are negative
+        southern latitude.  The polar / remote-lands boundary (the outermost
+        finite boundary, ``boundary_distances[3]``) maps to ``+/-90`` degrees
+        and remote lands beyond it stay clamped to the nearer pole.  This is a
+        pure O(1) classification like the band and temperature helpers; it
+        does not draw random numbers again.
+        """
+        y = _coordinate(y)
+        polar_distance = self.boundary_distances[3]
+        degrees = (self.center - float(y)) * 90.0 / polar_distance
+        return max(-90.0, min(90.0, degrees))
+
     def band_at(self, y: float) -> LatitudeBand:
         """Return the geometric band containing world y."""
         y = _coordinate(y)

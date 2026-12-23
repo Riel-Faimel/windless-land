@@ -621,6 +621,7 @@ class RemoteWorldTests(unittest.TestCase):
             {
                 "epoch",
                 "x",
+                "latitudeDegrees",
                 "longitudeDegrees",
                 "longitudePeriodCells",
                 "dayLengthSeconds",
@@ -630,10 +631,19 @@ class RemoteWorldTests(unittest.TestCase):
                 "sunElevation",
                 "daylight",
                 "period",
+                "seasonAngleDegrees",
+                "declinationDegrees",
+                "dayLengthHours",
+                "sunriseLocalHour",
+                "sunsetLocalHour",
             },
         )
         self.assertIs(remote.solar, remote_state_solar)
         self.assertIsInstance(SolarSnapshot.from_payload(state["solar"]), SolarSnapshot)
+        self.assertEqual(
+            SolarSnapshot.from_payload(state["solar"]).latitude_degrees,
+            state["solar"]["latitudeDegrees"],
+        )
 
     def test_view_without_or_with_invalid_solar_keeps_working(self) -> None:
         remote = RemoteWorld(self.session_file)

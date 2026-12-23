@@ -25,6 +25,8 @@ from adventure.terrain import (
     get_generator,
     parse_chunk_key,
 )
+from adventure.terrain.fields.latitude import LatitudeLayout
+from adventure.terrain.root.derive import SeedTree
 from adventure.world import SAVE_FORMAT, World
 
 
@@ -332,9 +334,12 @@ class WorldGenerationTests(unittest.TestCase):
             ecology_clock=lambda: clock[0],
         )
         center = world.actors[0].actor_id
+        latitude = world.latitude_degrees_at(world.actors[0].y)
         view = world.view_snapshot(center, 3, 3)
         observation = world.observation_snapshot(center, 1)
-        expected = SolarSnapshot.sample(clock[0], world.actors[0].x).to_payload()
+        expected = SolarSnapshot.sample(
+            clock[0], world.actors[0].x, latitude
+        ).to_payload()
         self.assertEqual(view["solar"], expected)
         self.assertEqual(observation["solar"], expected)
         self.assertEqual(
@@ -342,6 +347,7 @@ class WorldGenerationTests(unittest.TestCase):
             {
                 "epoch",
                 "x",
+                "latitudeDegrees",
                 "longitudeDegrees",
                 "longitudePeriodCells",
                 "dayLengthSeconds",
@@ -351,10 +357,16 @@ class WorldGenerationTests(unittest.TestCase):
                 "sunElevation",
                 "daylight",
                 "period",
+                "seasonAngleDegrees",
+                "declinationDegrees",
+                "dayLengthHours",
+                "sunriseLocalHour",
+                "sunsetLocalHour",
             },
         )
         self.assertEqual(view["solar"]["epoch"], clock[0])
         self.assertEqual(view["solar"]["x"], world.actors[0].x)
+        self.assertEqual(view["solar"]["latitudeDegrees"], latitude)
         self.assertEqual(observation["solar"], view["solar"])
 
         # Explicit ``now`` is the same clock used for interest; the next
@@ -365,7 +377,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(later["solar"]["x"], world.actors[0].x)
         self.assertEqual(
             later["solar"]["localClock"],
-            SolarSnapshot.sample(clock[0], world.actors[0].x).local_clock,
+            SolarSnapshot.sample(clock[0], world.actors[0].x, latitude).local_clock,
         )
         self.assertNotEqual(view["solar"]["localClock"], later["solar"]["localClock"])
         explicit = world.view_snapshot(center, 3, 3, now=clock[0] + 17.0)
@@ -373,7 +385,7 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(
             explicit["solar"],
             SolarSnapshot.sample(
-                clock[0] + 17.0, world.actors[0].x
+                clock[0] + 17.0, world.actors[0].x, latitude
             ).to_payload(),
         )
 
@@ -384,13 +396,27 @@ class WorldGenerationTests(unittest.TestCase):
 
     def test_solar_differs_by_longitude_repeats_and_is_not_saved(self) -> None:
         noon_epoch = SOLAR_DAY_SECONDS * 1_180_000.5
+        layout = LatitudeLayout.from_seed_tree(
+            SeedTree(seed_value("performance"), DEFAULT_GENERATOR_ID)
+        )
+        # Keep these actors on the seeded equator row so the longitude-only
+        # expectations (noon day, 18:00 twilight) hold in every season.
+        latitude_y = int(round(layout.center))
         world = World(
             seed="performance",
             save_path=self.save_path,
             actors=[
-                Actor("west", "human", "West", 0, 0),
-                Actor("east", "ai", "East", int(6 * CELLS_PER_SOLAR_HOUR), 0),
-                Actor("wrapped", "ai", "Wrapped", int(LONGITUDE_PERIOD_CELLS), 0),
+                Actor("west", "human", "West", 0, latitude_y),
+                Actor(
+                    "east", "ai", "East", int(6 * CELLS_PER_SOLAR_HOUR), latitude_y
+                ),
+                Actor(
+                    "wrapped",
+                    "ai",
+                    "Wrapped",
+                    int(LONGITUDE_PERIOD_CELLS),
+                    latitude_y,
+                ),
             ],
             ecology_clock=lambda: noon_epoch,
         )
@@ -407,6 +433,18 @@ class WorldGenerationTests(unittest.TestCase):
         self.assertEqual(west["solar"]["x"], 0)
         self.assertEqual(east["solar"]["x"], 6 * CELLS_PER_SOLAR_HOUR)
         self.assertEqual(wrapped["solar"]["x"], LONGITUDE_PERIOD_CELLS)
+        self.assertAlmostEqual(west["solar"]["latitudeDegrees"], 0.0, places=2)
+        self.assertAlmostEqual(east["solar"]["latitudeDegrees"], 0.0, places=2)
+        self.assertAlmostEqual(
+            east["solar"]["latitudeDegrees"], west["solar"]["latitudeDegrees"]
+        )
+        self.assertEqual(
+            east["solar"]["declinationDegrees"],
+            west["solar"]["declinationDegrees"],
+        )
+        self.assertEqual(
+            east["solar"]["dayLengthHours"], west["solar"]["dayLengthHours"]
+        )
         # One full longitude wrap repeats every derived value except its x.
         wrapped_fields = {
             key: value for key, value in wrapped["solar"].items() if key != "x"
@@ -439,6 +477,62 @@ class WorldGenerationTests(unittest.TestCase):
         again = world.view_snapshot("west", 1, 1)
         self.assertEqual(again["solar"], west["solar"])
         self.assertEqual(self.save_path.read_bytes(), before)
+
+    def test_solar_latitude_follows_seeded_layout_at_actor_y(self) -> None:
+        epoch = SOLAR_DAY_SECONDS * 0.5
+        layout = LatitudeLayout.from_seed_tree(
+            SeedTree(seed_value("performance"), DEFAULT_GENERATOR_ID)
+        )
+        polar = layout.boundary_distances[3]
+        equator_y = int(round(layout.center))
+        north_y = int(round(layout.center - polar / 2.0))
+        south_y = int(round(layout.center + polar / 2.0))
+        far_north_y = int(round(layout.center - 2.0 * polar))
+        world = World(
+            seed="performance",
+            save_path=self.save_path,
+            actors=[
+                Actor("equator", "human", "Equator", 0, equator_y),
+                Actor("north", "human", "North", 0, north_y),
+                Actor("south", "human", "South", 0, south_y),
+                Actor("far-north", "human", "Far North", 0, far_north_y),
+            ],
+            ecology_clock=lambda: epoch,
+        )
+        self.assertEqual(world.latitude_layout, layout)
+        self.assertIs(
+            world.latitude_layout, world._chunk_manager.field_model.latitude_layout
+        )
+        equator = world.view_snapshot("equator", 1, 1)["solar"]
+        north = world.view_snapshot("north", 1, 1)["solar"]
+        south = world.view_snapshot("south", 1, 1)["solar"]
+        far_north = world.view_snapshot("far-north", 1, 1)["solar"]
+        self.assertAlmostEqual(equator["latitudeDegrees"], 0.0, places=2)
+        self.assertAlmostEqual(north["latitudeDegrees"], 45.0, places=2)
+        self.assertAlmostEqual(south["latitudeDegrees"], -45.0, places=2)
+        self.assertEqual(far_north["latitudeDegrees"], 90.0)
+        self.assertAlmostEqual(
+            north["latitudeDegrees"], layout.latitude_degrees_at(north_y)
+        )
+        self.assertAlmostEqual(
+            south["latitudeDegrees"], layout.latitude_degrees_at(south_y)
+        )
+        self.assertNotEqual(north["latitudeDegrees"], south["latitudeDegrees"])
+        self.assertNotEqual(north["dayLengthHours"], south["dayLengthHours"])
+        # Just after the northern spring equinox: days lengthen in the north
+        # and shorten in the south, while longitude/time/declination agree.
+        self.assertEqual(north["epoch"], south["epoch"])
+        self.assertEqual(north["x"], south["x"])
+        self.assertEqual(north["localClock"], south["localClock"])
+        self.assertEqual(north["declinationDegrees"], south["declinationDegrees"])
+        self.assertGreater(north["dayLengthHours"], 12.0)
+        self.assertLess(south["dayLengthHours"], 12.0)
+        self.assertEqual(
+            world.observation_snapshot("north", 1)["solar"], north
+        )
+        self.assertEqual(
+            world.observation_snapshot("south", 1)["solar"], south
+        )
 
     def test_format_seven_requires_world_identity_name_and_unique_actors(self) -> None:
         World.create("missing-id", self.save_path)
