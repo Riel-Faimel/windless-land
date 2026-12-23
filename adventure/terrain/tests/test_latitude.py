@@ -126,6 +126,59 @@ class LatitudeLayoutTests(unittest.TestCase):
                 break
         self.assertEqual(found, set(BAND_KEYS))
 
+    def test_latitude_degrees_at_maps_center_to_equator_and_poles_to_polar_boundary(
+        self,
+    ) -> None:
+        for seed in ("latitude-alpha", "latitude-beta", "latitude-gamma"):
+            layout = _layout(seed)
+            polar = layout.boundary_distances[3]
+            with self.subTest(seed=seed):
+                self.assertEqual(layout.latitude_degrees_at(layout.center), 0.0)
+                self.assertAlmostEqual(
+                    layout.latitude_degrees_at(layout.center - polar), 90.0, places=10
+                )
+                self.assertAlmostEqual(
+                    layout.latitude_degrees_at(layout.center + polar), -90.0, places=10
+                )
+                # Smaller y is north of the equator and gets positive latitude.
+                self.assertAlmostEqual(
+                    layout.latitude_degrees_at(layout.center - polar / 2.0),
+                    45.0,
+                    places=10,
+                )
+                self.assertAlmostEqual(
+                    layout.latitude_degrees_at(layout.center + polar / 2.0),
+                    -45.0,
+                    places=10,
+                )
+                # Remote lands clamp to the nearby pole.
+                self.assertEqual(
+                    layout.latitude_degrees_at(layout.center - 10.0 * polar), 90.0
+                )
+                self.assertEqual(
+                    layout.latitude_degrees_at(layout.center + 10.0 * polar), -90.0
+                )
+                previous = 90.0
+                for step in range(41):
+                    y = layout.center - polar + 2.0 * polar * step / 40.0
+                    value = layout.latitude_degrees_at(y)
+                    self.assertLessEqual(value, previous + 1e-12)
+                    self.assertGreaterEqual(value, -90.0)
+                    self.assertLessEqual(value, 90.0)
+                    previous = value
+        # The equator and the degree scale come from the seeded layout, not a
+        # fixed world latitude; two seeds disagree at the same row.
+        first = _layout("latitude-alpha")
+        second = _layout("latitude-beta")
+        self.assertNotEqual(
+            first.latitude_degrees_at(0.0), second.latitude_degrees_at(0.0)
+        )
+        for bad in (True, "0"):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                first.latitude_degrees_at(bad)
+        with self.assertRaises(ValueError):
+            first.latitude_degrees_at(math.nan)
+
     def test_transition_widths_and_temperature_shape(self) -> None:
         layout = _layout()
         self.assertEqual(layout.transition_fraction, TRANSITION_FRACTION)

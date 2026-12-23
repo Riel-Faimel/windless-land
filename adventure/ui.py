@@ -130,6 +130,22 @@ SOLAR_TINT_STOPS = 28
 #: Dedicated wall-clock refresh so solar UI updates without revision changes.
 SOLAR_REFRESH_MS = 500
 SOLAR_PERIOD_LABELS = {"day": "昼", "twilight": "暮", "night": "夜"}
+SOLAR_CHIP_TOOLTIP = (
+    "本地太阳时：由经度、纬度与世界时刻推算；每个宏观区域列（1024 格）= 15° 经度 = 1 太阳时，"
+    "24 个这样的列绕行一周；一昼夜为 24 分钟。不同经度的本地时间自然不同。"
+    "纬度由世界种子的纬度布局和 y 推导（y 越小越北）；黄赤交角 23.44°、一年 365.2422 个游戏日，"
+    "季节由世界时刻推导（0 = 北半球春分），两者都不存档。"
+)
+
+
+def solar_chip_tooltip(snapshot: SolarSnapshot) -> str:
+    """Return the top-bar solar tooltip with this sample's latitude/season."""
+    return (
+        SOLAR_CHIP_TOOLTIP
+        + f"\n当前位置：纬度 {snapshot.latitude_degrees:.1f}°，"
+        f"太阳赤纬 {snapshot.declination_degrees:+.1f}°，"
+        f"昼长 {snapshot.day_length_hours:.1f} 小时（太阳高度 0° 的地平线交点）。"
+    )
 
 
 def solar_tint_alpha(daylight: float) -> int:
@@ -1613,7 +1629,11 @@ class MapWindow(QDialog):
         solar_text = ""
         if solar is not None:
             period_text = SOLAR_PERIOD_LABELS.get(solar.period, solar.period)
-            solar_text = f"   ·   太阳时 {solar.local_clock} · {period_text}"
+            solar_text = (
+                f"   ·   太阳时 {solar.local_clock} · {period_text}"
+                f"   ·   纬度 {solar.latitude_degrees:.1f}°"
+                f" · 昼长 {solar.day_length_hours:.1f} 小时"
+            )
         raw_structures = state.get("structures")
         structure_count = (
             len(raw_structures) if isinstance(raw_structures, (list, tuple)) else 0
@@ -4285,10 +4305,7 @@ class MainWindow(QMainWindow):
         self.solar_label.setObjectName("chip")
         self.solar_label.setTextFormat(Qt.TextFormat.PlainText)
         self.solar_label.setAccessibleName("本地太阳时")
-        self.solar_label.setToolTip(
-            "本地太阳时：由经度与世界时刻推算；每个宏观区域列（1024 格）= 15° 经度 = 1 太阳时，"
-            "24 个这样的列绕行一周；一昼夜为 24 分钟。不同经度的本地时间自然不同。"
-        )
+        self.solar_label.setToolTip(SOLAR_CHIP_TOOLTIP)
         self.solar_label.setVisible(False)
         layout.addWidget(self.solar_label)
 
@@ -4977,8 +4994,10 @@ class MainWindow(QMainWindow):
         period_text = SOLAR_PERIOD_LABELS.get(solar.period, solar.period)
         self.solar_label.setText(f"太阳时 {solar.local_clock} · {period_text}")
         self.solar_label.setAccessibleName(
-            f"本地太阳时 {solar.local_clock}，{period_text}"
+            f"本地太阳时 {solar.local_clock}，{period_text}，"
+            f"纬度 {solar.latitude_degrees:.1f}°，昼长 {solar.day_length_hours:.1f} 小时"
         )
+        self.solar_label.setToolTip(solar_chip_tooltip(solar))
         self.solar_label.setVisible(True)
         self.canvas.update()
 
