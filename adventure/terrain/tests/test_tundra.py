@@ -62,7 +62,7 @@ class TundraSpecTests(unittest.TestCase):
         for band in spec.habitat:
             self.assertTrue(math.isfinite(band.softness))
         temperature = spec.habitat[1]
-        self.assertEqual((temperature.minimum, temperature.maximum), (0.15, 0.35))
+        self.assertEqual((temperature.minimum, temperature.maximum), (0.15, 0.40))
         self.assertGreater(temperature.minimum, 0.0)
 
     def test_registered_in_terrain_v2_and_public_package(self) -> None:
@@ -117,18 +117,23 @@ class TundraHabitatTests(unittest.TestCase):
 
     def test_temperature_band_has_soft_shoulders(self) -> None:
         inside = self.spec.membership(_sample(temperature=0.25))
-        shoulder = self.spec.membership(_sample(temperature=0.375))
+        upper_shoulder = self.spec.membership(_sample(temperature=0.425))
+        lower_shoulder = self.spec.membership(_sample(temperature=0.125))
         self.assertEqual(inside, 1.0)
-        self.assertGreater(shoulder, 0.0)
-        self.assertLess(shoulder, 1.0)
-        self.assertEqual(self.spec.membership(_sample(temperature=0.41)), 0.0)
+        self.assertAlmostEqual(upper_shoulder, 0.5, places=6)
+        self.assertAlmostEqual(lower_shoulder, 0.5, places=6)
+        self.assertEqual(self.spec.membership(_sample(temperature=0.46)), 0.0)
+        self.assertEqual(self.spec.membership(_sample(temperature=0.09)), 0.0)
 
-    def test_ocean_and_steep_cliffs_are_excluded(self) -> None:
+    def test_ocean_is_excluded_and_steep_slopes_keep_a_long_shoulder(self) -> None:
         self.assertEqual(self.spec.membership(_sample(elevation=-0.20)), 0.0)
         self.assertEqual(self.spec.membership(_sample(elevation=0.0)), 1.0)
-        self.assertEqual(self.spec.membership(_sample(slope=0.95)), 0.0)
-        self.assertGreater(self.spec.membership(_sample(slope=0.60)), 0.0)
-        self.assertLess(self.spec.membership(_sample(slope=0.60)), 1.0)
+        self.assertEqual(self.spec.membership(_sample(slope=0.55)), 1.0)
+        shoulder = self.spec.membership(_sample(slope=0.80))
+        steepest = self.spec.membership(_sample(slope=1.0))
+        self.assertAlmostEqual(shoulder, 0.5, places=6)
+        self.assertGreater(steepest, 0.0)
+        self.assertLess(steepest, shoulder)
 
     def test_wetness_and_flow_do_not_exclude_tundra(self) -> None:
         dry = self.spec.membership(_sample(humidity=0.05, flow=0.0))
@@ -163,9 +168,13 @@ class TundraRealMapTests(unittest.TestCase):
         chunk_generator = ChunkGenerator(
             generator, seed_value("terrain-v2-preview")
         )
-        # A cold-band chunk of the preview seed: cold enough for tundra, but
-        # still next to river, stream, grassland and a pocket of wetland.
-        chunk = chunk_generator.generate_chunk(1, 2097)
+        # A cold/mild transition chunk of the preview seed at about 53 degN:
+        # the cooler elevation is tundra, while the milder lowland still has
+        # grassland, wetland, stream and river.  The former (1, 2097) chunk is
+        # now solidly polar under the insolation climate (about 59 degN and
+        # below the grass temperature floor), so it can no longer show this
+        # coexistence; the new window was selected for the current field.
+        chunk = chunk_generator.generate_chunk(20, 2341)
         counts: Counter[str] = Counter()
         for row in chunk.tiles:
             for code in row:

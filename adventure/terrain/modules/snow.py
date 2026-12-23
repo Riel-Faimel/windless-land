@@ -15,24 +15,27 @@ Habitat bands are field driven and multiplicative:
 * elevation ``[0, +inf)``, softness 0.06 -- land only, fading in at the coast;
 * temperature ``[0, 0.12]``, softness 0.03 -- full snow at or below 0.12,
   zero at or above 0.15 (the coldest band of the field model);
-* slope ``[0, 0.55]``, softness 0.10 -- snow accumulates on gentle to steep
-  ground, but not on near-vertical faces.
+* slope ``[0, 0.55]``, softness 0.50 -- snow accumulates most readily on
+  gentle ground; the long shoulder keeps steep cold land covered (membership
+  stays positive through slope 1.0) instead of leaving a no-candidate cliff
+  hole now that grass is climate-gated.
 
 Calibration on sampled ``terrain-v2`` fields for several real seeds put the
-cold band's land temperatures around 0.13-0.40 and the polar band around
-0.00-0.15, so this band is the polar/remote snow belt plus high-elevation
-snowline caps in colder bands; the temperate lowlands never qualify.  It ends
-at 0.12, below the tundra core ([0.15, 0.35], soft at 0.10-0.15): in the
-shared 0.10-0.15 shoulder tundra's higher base weight takes over around
-0.13, leaving the colder frozen core to snow.
+cold band's land temperatures roughly at 0.21-0.50 and the polar band at
+0.00-0.17 after the insolation climate revision, so this band remains the
+polar/remote snow belt plus high-elevation snowline caps in colder bands; the
+warm lowlands never qualify.  It ends at 0.12, below the tundra core
+([0.15, 0.40], soft at 0.10-0.15): in the shared 0.10-0.15 shoulder tundra's
+higher base weight takes over, leaving the colder frozen core to snow.
 
-Snow shares eligible cold cells with grassland through a two-sided HIGH
-compatibility (``grass`` also lists ``snow``) rather than replacing every cold
-cell deterministically.  Its base weight of 0.85 is above grassland's 0.60, so
-snow is the favoured cover in its core band, but below the water systems' 1.00
-so streams, rivers and wetlands are never erased by snow.  The module only
-declares its spec and the deterministic visual variant; selection stays in the
-shared arbitration code.
+Snow still declares two-sided HIGH compatibility with grassland (``grass``
+also lists ``snow``); the declaration is kept so the compatibility matrix is
+stable.  The climate gates no longer overlap, however: grass is zero below
+temperature 0.40, so the cold cells snow competes for are settled against
+tundra (and the water systems), not grass.  Snow's base weight of 0.85 is
+below the water systems' 1.00, so streams, rivers and wetlands are never
+erased by snow.  The module only declares its spec and the deterministic
+visual variant; selection stays in the shared arbitration code.
 """
 
 from __future__ import annotations
@@ -61,7 +64,7 @@ class SnowTerrain:
         habitat=(
             FieldBand("elevation", 0.0, math.inf, softness=0.06),
             FieldBand("temperature", 0.0, 0.12, softness=0.03),
-            FieldBand("slope", 0.0, 0.55, softness=0.10),
+            FieldBand("slope", 0.0, 0.55, softness=0.50),
         ),
         compatibility={
             "grass": COMPATIBILITY_HIGH,

@@ -19,13 +19,16 @@ already drive the climate-source D8 hydrology:
   just below the stream core (0.28..0.40) and below the river (0.40..0.55) and
   great-river (0.55..1.0) cores, overlapping the moderate-flow part of wetland;
 * ``humidity`` 0.62..1.0, softness 0.08 -- a wet, humid lowland.
+* ``temperature`` 0.45..1.0, softness 0.05 -- an ice-free, mild-climate
+  alluvial margin.  Riverbanks are no longer accepted on cold/polar land,
+  which is left to tundra and snow.
 
-There is deliberately no temperature band: riverbanks are normal landforms in
-every seeded latitude band.  The bands are a proxy, not a shoreline mask.  A
-candidate may appear on an isolated wet lowland that has no adjacent water
-tile, and a real narrow bank whose point flow falls outside the band can be
-missed.  This limitation is intentional under the current pure-field
-architecture.
+The temperature band matches grass (full at 0.45, zero at 0.40) so the two
+mild-climate land covers share the same acceptance floor and cannot leave a
+gap between them.  The bands are a proxy, not a shoreline mask.  A candidate
+may appear on an isolated wet lowland that has no adjacent water tile, and a
+real narrow bank whose point flow falls outside the band can be missed.  This
+limitation is intentional under the current pure-field architecture.
 
 Compatibility
 -------------
@@ -70,6 +73,7 @@ class RiverbankTerrain:
             FieldBand("slope", 0.0, 0.20, softness=0.04),
             FieldBand("flow", 0.14, 0.27, softness=0.02),
             FieldBand("humidity", 0.62, 1.0, softness=0.08),
+            FieldBand("temperature", 0.45, 1.0, softness=0.05),
         ),
         compatibility={
             "river": COMPATIBILITY_HIGH,
