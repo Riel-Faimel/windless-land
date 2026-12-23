@@ -1031,15 +1031,27 @@ class WorldStructureFlowerTests(unittest.TestCase):
         )
 
     def test_interact_skips_flower_under_structure_and_harvests_other_flowers(self) -> None:
-        target = (5, 1)
-        actor_cell = (4, 1)
-        other = (3, 1)
-        self.assertIn(target, self._flower_cells())
-        self.assertTrue(
-            self.baseline.chunk_manager.is_walkable(
-                self.baseline.chunks[(0, 0)].tile(*actor_cell)
-            )
-        )
+        chunk = self.baseline.chunks[(0, 0)]
+        choice = None
+        for target in sorted(self._flower_cells()):
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                actor_cell = (target[0] - dx, target[1] - dy)
+                other = (target[0] - 2 * dx, target[1] - 2 * dy)
+                if not all(
+                    0 <= x < CHUNK_SIZE and 0 <= y < CHUNK_SIZE
+                    for x, y in (actor_cell, other)
+                ):
+                    continue
+                if (
+                    self.baseline.chunk_manager.is_walkable(chunk.tile(*actor_cell))
+                    and self.baseline.chunk_manager.is_walkable(chunk.tile(*other))
+                ):
+                    choice = target, actor_cell, other
+                    break
+            if choice is not None:
+                break
+        self.assertIsNotNone(choice, "seed performance needs an adjacent walkable flower site")
+        target, actor_cell, other = choice
 
         def place_floor(ctx: StructureContext):
             if (ctx.chunk_x, ctx.chunk_y) != (0, 0):
