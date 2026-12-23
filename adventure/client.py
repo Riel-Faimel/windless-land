@@ -342,6 +342,24 @@ def _parse_campfires(raw: object) -> tuple[SimpleNamespace, ...]:
     return tuple(campfires)
 
 
+def _parse_sleep_quality(raw: object) -> float | None:
+    """Parse the optional public ``sleepQuality`` (0..1) without raising.
+
+    The server only reports a quality while the actor is sleeping and uses
+    ``None`` otherwise.  Missing, non-numeric, non-finite or out-of-range
+    values are treated as unavailable rather than failing the whole view.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        return None
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectionInfo:
     """Immutable credentials used by the background client transport."""
@@ -560,6 +578,10 @@ class RemoteWorld:
         self.campfire_count = 0
         #: Whether the server currently reports this actor as resting.
         self.resting: bool = False
+        #: Whether the server currently reports this actor as sleeping.
+        self.sleeping: bool = False
+        #: Visible sleep quality (0..1) while sleeping; None when awake/unknown.
+        self.sleep_quality: float | None = None
         #: Derived local solar sample from the latest view (None without solar).
         self.solar: SolarSnapshot | None = None
         self.x = 0
@@ -941,6 +963,9 @@ class RemoteWorld:
         self.campfire_count = len(self.campfires)
         raw_resting = source.get("resting")
         self.resting = raw_resting if isinstance(raw_resting, bool) else False
+        raw_sleeping = source.get("sleeping")
+        self.sleeping = raw_sleeping if isinstance(raw_sleeping, bool) else False
+        self.sleep_quality = _parse_sleep_quality(source.get("sleepQuality"))
 
     def _view_size(self, cols: int, rows: int) -> tuple[int, int]:
         if isinstance(cols, bool) or isinstance(rows, bool) or cols < 1 or rows < 1:

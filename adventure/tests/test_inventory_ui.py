@@ -578,6 +578,79 @@ class SyncInventoryUiTests(_ServerCase):
         self.assertFalse(self.remote.resting)
         self.assertTrue(self.window.body_panel.rest_label.isHidden())
 
+        # Ctrl+R sleeps anywhere without a campfire.  R next to the
+        # campfire wakes the sleeper first, then starts resting, because the
+        # two server states are mutually exclusive.
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        view = self.world.view_snapshot(self.actor_id, 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertFalse(view["resting"])
+        self.assertTrue(self.remote.sleeping)
+        self.assertIsInstance(self.remote.sleep_quality, float)
+        self.assertIn("开始睡眠", self.window.hint_label.text())
+        self.assertIn("睡眠中 · 质量", self.window.body_panel.symptom_label.text())
+        self.assertTrue(self.window.body_panel.rest_label.isHidden())
+
+        QTest.keyClick(self.canvas, Qt.Key.Key_R)
+        self.app.processEvents()
+        view = self.world.view_snapshot(self.actor_id, 5, 5)
+        self.assertTrue(view["resting"])
+        self.assertFalse(view["sleeping"])
+        self.assertIsNone(view["sleepQuality"])
+        self.assertFalse(self.remote.sleeping)
+        self.assertTrue(self.remote.resting)
+        self.assertIn("开始", self.window.hint_label.text())
+        self.assertFalse(self.window.body_panel.rest_label.isHidden())
+        self.assertEqual(self.window.body_panel.rest_label.text(), "休息中")
+        self.assertNotIn("睡眠中", self.window.body_panel.symptom_label.text())
+
+    def test_ctrl_r_sleeps_wakes_and_shows_quality_feedback(self) -> None:
+        self.assertFalse(self.remote.sleeping)
+        self.assertIsNone(self.remote.sleep_quality)
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        view = self.world.view_snapshot(self.actor_id, 5, 5)
+        self.assertTrue(view["sleeping"])
+        self.assertIsInstance(view["sleepQuality"], float)
+        self.assertGreaterEqual(view["sleepQuality"], 0.0)
+        self.assertLessEqual(view["sleepQuality"], 1.0)
+        self.assertTrue(self.remote.sleeping)
+        self.assertAlmostEqual(self.remote.sleep_quality, view["sleepQuality"])
+        self.assertIn("开始睡眠", self.window.hint_label.text())
+        self.assertIn("质量 ", self.window.hint_label.text())
+        self.assertIn("睡眠中 · 质量 ", self.window.body_panel.symptom_label.text())
+
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        view = self.world.view_snapshot(self.actor_id, 5, 5)
+        self.assertFalse(view["sleeping"])
+        self.assertIsNone(view["sleepQuality"])
+        self.assertFalse(self.remote.sleeping)
+        self.assertIsNone(self.remote.sleep_quality)
+        self.assertIn("已醒来", self.window.hint_label.text())
+        self.assertNotIn("睡眠中", self.window.body_panel.symptom_label.text())
+
+    def test_ctrl_r_server_refusal_while_downed_is_graceful(self) -> None:
+        self.world._bodies.require(self.actor_id).strain = 100.0
+        self.assertTrue(self.world.body_status(self.actor_id)["downed"])
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.app.processEvents()
+        self.assertIn("无法睡眠", self.window.hint_label.text())
+        self.assertFalse(self.remote.sleeping)
+        self.assertFalse(
+            self.world.view_snapshot(self.actor_id, 5, 5)["sleeping"]
+        )
+        self.assertNotIn("睡眠中", self.window.body_panel.symptom_label.text())
+
 
 class _GatedInventoryConnection:
     def __init__(self, inner) -> None:
@@ -794,6 +867,72 @@ class AsyncInventoryUiTests(_ServerCase):
         self.assertIn("篝火", self.window.hint_label.text())
         self.assertFalse(
             self.world.view_snapshot(self.actor_id, 5, 5)["resting"]
+        )
+        self.assertEqual(self.session.pending_commands, 0)
+
+    def test_async_ctrl_r_sleep_and_wake_are_non_blocking(self) -> None:
+        self.connection.gate_commands = True
+        started = time.monotonic()
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("正在请求开始睡眠", self.window.hint_label.text())
+        self.assertTrue(
+            self._wait_until(self.connection.command_started.is_set),
+            "the worker never started the sleep command",
+        )
+        QTest.qWait(100)
+        self.assertEqual(self.session.pending_commands, 1)
+        self.assertFalse(
+            self.world.view_snapshot(self.actor_id, 5, 5)["sleeping"]
+        )
+        self.connection.release_commands.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: self.world.view_snapshot(self.actor_id, 5, 5)[
+                    "sleeping"
+                ]
+            ),
+            "the sleep command never reached the server",
+        )
+        self.assertTrue(
+            self._wait_until(lambda: self.window.world.sleeping)
+        )
+        self.assertTrue(
+            self._wait_until(
+                lambda: "开始睡眠" in self.window.hint_label.text()
+            )
+        )
+        self.assertIn(
+            "睡眠中 · 质量", self.window.body_panel.symptom_label.text()
+        )
+        self.assertEqual(self.session.pending_commands, 0)
+
+        self.connection.command_started.clear()
+        self.connection.release_commands.clear()
+        QTest.keyClick(
+            self.canvas, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier
+        )
+        self.assertIn("正在请求醒来", self.window.hint_label.text())
+        self.assertTrue(
+            self._wait_until(self.connection.command_started.is_set),
+            "the worker never started the wake command",
+        )
+        QTest.qWait(100)
+        self.assertEqual(self.session.pending_commands, 1)
+        self.connection.release_commands.set()
+        self.assertTrue(
+            self._wait_until(
+                lambda: "已醒来" in self.window.hint_label.text()
+            ),
+            "the wake feedback was not shown",
+        )
+        self.assertTrue(
+            self._wait_until(lambda: not self.window.world.sleeping)
+        )
+        self.assertNotIn(
+            "睡眠中", self.window.body_panel.symptom_label.text()
         )
         self.assertEqual(self.session.pending_commands, 0)
 
