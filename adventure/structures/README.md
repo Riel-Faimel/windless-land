@@ -103,4 +103,4 @@ class MyStructure:
 - 结构只在区块首次 pop 时生成一次并随存档保存；没有运行时生成、拆除或重建。区块已经 pop 后才站到其上的 actor 只可能站在可走结构格上（墙/柱在 `_probe_surface` 中已被阻挡）。
 - 一种模块只实例化一次（默认注册表只有 `ruined_foundation`）；每次 pop 每模块最多一处结构。不支持同一区块放多个同类模块（可注册多个 key 并共享布局参数）。
 - `field_sample` 是给后续模块留的只读入口；荒原残垣目前只使用地形 key 与 occupancy。
-- 尚无客户端/UI 绘制集成（由后续独立提交接入）；`world_snapshot` 不包含结构。 
+- 尚无客户端/UI 绘制集成（由后续独立提交接入）；`world_snapshot` 不包含结构。
