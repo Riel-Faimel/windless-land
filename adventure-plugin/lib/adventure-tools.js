@@ -20,9 +20,7 @@ import {
   MAP_LEGEND,
 } from './adventure-format.js'
 
-const DEFAULT_AI_NAME = 'DeepSeek'
 const MAX_NAME_LENGTH = 24
-const MAX_ACTOR_ID_LENGTH = 128
 const MAX_SPEECH_LENGTH = 160
 const MAX_MOVE_STEPS = 30
 
@@ -44,7 +42,8 @@ const TEXT_OUTPUT = {
 }
 
 export const ADVENTURE_TOOL_NAMES = Object.freeze([
-  'adventure_join',
+  'adventure_login',
+  'adventure_logout',
   'adventure_get_state',
   'adventure_move',
   'adventure_say',
@@ -259,18 +258,6 @@ function optionalNameArg(args, key = 'name') {
   return trimmed
 }
 
-function optionalActorIdArg(args, key) {
-  const value = argObject(args)[key]
-  if (value === undefined || value === null) return undefined
-  if (typeof value !== 'string') throw new Error(`${key} must be a string.`)
-  const trimmed = value.trim()
-  if (trimmed === '') return undefined
-  if ([...trimmed].length > MAX_ACTOR_ID_LENGTH) {
-    throw new Error(`${key} must be at most ${MAX_ACTOR_ID_LENGTH} characters.`)
-  }
-  return trimmed
-}
-
 function integerArg(args, key, min, max) {
   const value = argObject(args)[key]
   if (typeof value !== 'number' || !Number.isInteger(value)) {
@@ -302,6 +289,40 @@ function speechArg(args) {
     throw new Error(`message must be at most ${MAX_SPEECH_LENGTH} characters.`)
   }
   return trimmed
+}
+
+function loginArgs(args) {
+  const input = argObject(args)
+  for (const key of Object.keys(input)) {
+    if (!['name', 'password', 'joinCode'].includes(key)) {
+      throw new Error(`unknown parameter "${key}".`)
+    }
+  }
+  const nameValue = input.name
+  if (typeof nameValue !== 'string' || nameValue.trim() === '') {
+    throw new Error('name must be a non-empty string.')
+  }
+  const name = optionalNameArg(input, 'name')
+  if (name === undefined) throw new Error('name must be a non-empty string.')
+
+  const password = input.password
+  if (typeof password !== 'string') throw new Error('password must be a string.')
+  const passwordLength = [...password].length
+  if (passwordLength < 4) throw new Error('password must be at least 4 characters.')
+  if (passwordLength > 256) throw new Error('password must be at most 256 characters.')
+
+  const joinCodeValue = input.joinCode
+  let joinCode
+  if (joinCodeValue !== undefined && joinCodeValue !== null) {
+    if (typeof joinCodeValue !== 'string') throw new Error('joinCode must be a string.')
+    joinCode = joinCodeValue.trim()
+    if (joinCode === '') throw new Error('joinCode must not be empty when provided.')
+    if ([...joinCode].length > 256) throw new Error('joinCode must be at most 256 characters.')
+    if (/[\u0000-\u001f\u007f]/.test(joinCode)) {
+      throw new Error('joinCode must not contain control characters.')
+    }
+  }
+  return { name, password, ...(joinCode === undefined ? {} : { joinCode }) }
 }
 
 function inventoryContainerArg(value, key) {
@@ -351,9 +372,17 @@ function requireBinding(agentId, getBinding) {
   }
   const binding = getBinding(agentId)
   if (!binding || typeof binding.worldId !== 'string' || typeof binding.actorId !== 'string') {
-    throw new Error('You are not bound to an actor in the running world. Call adventure_join first.')
+    throw new Error('No active Adventure account controller is available in this conversation. '
+      + 'Call adventure_login with the account nickname and password (add joinCode only for first-time registration).')
   }
   return binding
+}
+
+async function prepareBinding(agentId, exec, getBinding, prepareAgent) {
+  if (typeof prepareAgent === 'function') {
+    await prepareAgent(agentId, { signal: exec?.signal })
+  }
+  return requireBinding(agentId, getBinding)
 }
 
 function observeIfPossible(agentId, state, observeState) {
@@ -367,7 +396,9 @@ function observeIfPossible(agentId, state, observeState) {
  * @param {object} deps.service shared world/controller service
  * @param {(agentId: string) => object} deps.getServiceFor actor-bound service
  * @param {(agentId: string) => ({worldId: string, actorId: string} | null)} deps.getBinding
- * @param {(agentId: string, input: {name?: string, nearActorId?: string, signal?: AbortSignal}) => Promise<{created: boolean, state: object}>} deps.joinAgent
+ * @param {(agentId: string, input: {name: string, password: string, joinCode?: string, signal?: AbortSignal}) => Promise<object>} [deps.loginAgent]
+ * @param {(agentId: string, input?: {signal?: AbortSignal}) => Promise<object>} [deps.logoutAgent]
+ * @param {(agentId: string, input?: {signal?: AbortSignal}) => Promise<void>} [deps.prepareAgent] auto-resume / account-readiness hook
  * @param {(agentId: string, state: object) => void} [deps.observeState]
  * @param {{ getPolicy: (agentId: string) => object | Promise<object>, updatePolicy: (agentId: string, patch: object) => object | Promise<object>, isController?: (agentId: string) => boolean | Promise<boolean> }} [deps.eventPolicy]
  * @param {{ query: Function, get?: Function, overrideLevel: Function }} [deps.eventLog] per-binding persistent event log
@@ -377,7 +408,9 @@ export function defineAdventureTools({
   service,
   getServiceFor,
   getBinding,
-  joinAgent,
+  loginAgent,
+  logoutAgent,
+  prepareAgent,
   observeState,
   eventPolicy,
   eventLog,
@@ -386,8 +419,8 @@ export function defineAdventureTools({
   const tools = []
 
   tools.push({
-    name: 'adventure_join',
-    description: `Create or reclaim YOUR OWN AI actor in the currently running Adventure world. If this agent already has an actor in that world, it is reused; joining a different world creates a different AI actor. Optional name is used when creating a new actor. Optional nearActorId chooses which existing actor to spawn beside. Multiple human and AI actors can share the world. Returns your position, a local map that lists all other actors, recent public chat context, and a visible entities/creatures summary (counts, nearest per kind, nearest-first details with coordinates, dx/dy and Chebyshev distance). Map glyphs: ${MAP_LEGEND}; one glyph per cell by priority ${MAP_CELL_PRIORITY}. After joining, watcher changes within 2 tiles and nearby human actor_said dialogue (chat audience, not limited to the 5x5 movement radius) can wake you with an automatic event; this is not a human message.`,
+    name: 'adventure_login',
+    description: `Sign in to an Adventure account with its nickname (name) and password. Pass joinCode only for the FIRST-TIME registration of a new account: registration creates exactly one AI character for that account in the currently running world. Omit joinCode for an existing account. There is no adventure_join and no other tool creates or claims an actor; registration is the only way a new role appears. On success the plugin saves only the returned resumeToken (never the password) in plugin-local data, binds this conversation to the character, and starts account heartbeats. A new DSH conversation auto-resumes the saved account and takes over the same character's controller. Returns your position, a local map that lists all other actors, recent public chat context, and a visible entities/creatures summary (counts, nearest per kind, nearest-first details with coordinates, dx/dy and Chebyshev distance). Map glyphs: ${MAP_LEGEND}; one glyph per cell by priority ${MAP_CELL_PRIORITY}; visible entities/creatures are listed in the summary. After login, watcher changes within 2 tiles and nearby human actor_said dialogue (chat audience, not limited to the 5x5 movement radius) can wake you with an automatic event; this is not a human message.`,
     parameters: {
       type: 'object',
       properties: {
@@ -395,44 +428,78 @@ export function defineAdventureTools({
           type: 'string',
           minLength: 1,
           maxLength: MAX_NAME_LENGTH,
-          description: 'Display name for your actor when creating it; at most 24 characters. An existing actor keeps its name unless joined with a new name.',
+          description: 'Adventure account nickname, at most 24 characters. The account owns one AI character per world.',
         },
-        nearActorId: {
+        password: {
+          type: 'string',
+          minLength: 4,
+          maxLength: 256,
+          description: 'Account password (4-256 characters). It is sent only to the local game for this login and is never saved by the plugin.',
+        },
+        joinCode: {
           type: 'string',
           minLength: 1,
-          maxLength: MAX_ACTOR_ID_LENGTH,
-          description: 'Optional actorId to spawn near when creating a new actor. Defaults to the first actor in the world.',
+          maxLength: 256,
+          description: 'Only for first-time registration of a NEW account: the current join code shown by the game\'s world manager. Omit when signing in to an existing account.',
         },
       },
+      required: ['name', 'password'],
       additionalProperties: false,
     },
     output: TEXT_OUTPUT,
     async execute(args, exec) {
-      if (typeof joinAgent !== 'function') {
-        throw new Error('Adventure join is not available in this plugin.')
+      if (typeof loginAgent !== 'function') {
+        throw new Error('Adventure account login is not available in this plugin.')
       }
+      const { name, password, joinCode } = loginArgs(args)
       const agentId = requireAgent(exec)
-      const name = optionalNameArg(args)
-      const nearActorId = optionalActorIdArg(args, 'nearActorId')
-      const result = await joinAgent(agentId, {
-        ...(name === undefined ? {} : { name }),
-        ...(nearActorId === undefined ? {} : { nearActorId }),
+      const result = await loginAgent(agentId, {
+        name,
+        password,
+        ...(joinCode === undefined ? {} : { joinCode }),
         signal: exec?.signal,
       })
-      if (!result.state || typeof result.state.worldId !== 'string' || result.state.worldId === '') {
-        throw new Error('The game did not provide a worldId.')
+      if (!result?.state || typeof result.state.worldId !== 'string' || result.state.worldId === '') {
+        throw new Error('The game did not provide a worldId after login.')
       }
-      const actorName = result.state.self?.name || result.actor?.name || name || DEFAULT_AI_NAME
+      const accountName = result.accountName || result.actor?.name || name
+      const actorName = result.actor?.name || result.state.self?.name || name
+      const worldName = result.worldName || result.state.worldName || 'unknown'
       const firstLine = result.created
-        ? `Joined the game as ${actorName}.`
-        : `Already in the game as ${actorName}.`
-      return { text: `${firstLine}\n\n${formatState(result.state)}` }
+        ? `Registered account "${accountName}" and created its AI character "${actorName}" in Adventure world "${worldName}" [worldId ${result.state.worldId}].`
+        : `Logged in as account "${accountName}"; you control "${actorName}" in Adventure world "${worldName}" [worldId ${result.state.worldId}].`
+      const warning = typeof result.warning === 'string' && result.warning !== ''
+        ? `\n\nWarning: ${result.warning}`
+        : ''
+      return { text: `${firstLine}${warning}\n\n${formatState(result.state)}` }
+    },
+  })
+
+  tools.push({
+    name: 'adventure_logout',
+    description: 'Log out of the Adventure account in this conversation. The server hides the character immediately, releases its controller and revokes its resume token; the plugin then clears its saved local credential. The character remains in the world save, but automatic resume can no longer enter it until you call adventure_login (with nickname and password) again. Use this when you want to leave the game or stop auto-resume on this machine.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    async execute(_args, exec) {
+      if (typeof logoutAgent !== 'function') {
+        throw new Error('Adventure account logout is not available in this plugin.')
+      }
+      const agentId = requireAgent(exec)
+      const result = await logoutAgent(agentId, { signal: exec?.signal })
+      return {
+        text: result?.text
+          || 'Logged out of Adventure. The character was hidden, its controller and resume token were revoked, and the local credential was removed. Call adventure_login to return.',
+      }
     },
   })
 
   tools.push({
     name: 'adventure_get_state',
-    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). Call adventure_join first if you are not bound. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
+    description: `Read your actor and all other actors in the current Adventure world: positions, distances, a local map, and the recent public chat context (the latest few of state.chat, oldest first). Requires an active Adventure account login; for a new tenant a saved account is auto-resumed, otherwise call adventure_login. Map legend: ${MAP_LEGEND}. One glyph is shown per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the visible entities/creatures section. That section gives counts by kind, the nearest object of each kind, and nearest-first details with kind, mature/immature state for raspberry bushes (rock and stump are plain structure entities with no mature/regrowAt fields), id when available, x/y, dx/dy and Chebyshev distance; long lists are capped and state how many objects are omitted. Unknown/future kinds degrade to E (entity) or ? (creature). Reading can generate and save missing nearby chunks.`,
     parameters: {
       type: 'object',
       properties: {},
@@ -441,7 +508,7 @@ export function defineAdventureTools({
     output: TEXT_OUTPUT,
     async execute(_args, exec) {
       const agentId = requireAgent(exec)
-      requireBinding(agentId, getBinding)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
       const bound = getServiceFor(agentId)
       const state = await bound.getState({ signal: exec?.signal })
       observeIfPossible(agentId, state, observeState)
@@ -451,7 +518,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_move',
-    description: `Move your controlled AI actor on the world grid. dx is -1 west, 0, or +1 east; dy is -1 north, 0, or +1 south. steps repeats the same direction and stops early if terrain or any other actor occupies the next cell. You cannot land on another actor. You must be bound with adventure_join; movement is rejected if the running world is not your bound world. The result includes the same local map with legend, recent public chat context and visible entities/creatures summary as adventure_get_state. Use adventure_get_state if you need to see where other actors are. Map glyphs: ${MAP_LEGEND}; one glyph per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the details.`,
+    description: `Move your controlled AI actor on the world grid. dx is -1 west, 0, or +1 east; dy is -1 north, 0, or +1 south. steps repeats the same direction and stops early if terrain or any other actor occupies the next cell. You cannot land on another actor. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed); movement is rejected if the running world is not your bound world. The result includes the same local map with legend, recent public chat context and visible entities/creatures summary as adventure_get_state. Use adventure_get_state if you need to see where other actors are. Map glyphs: ${MAP_LEGEND}; one glyph per cell by priority ${MAP_CELL_PRIORITY}; overlapping objects are all listed in the details.`,
     parameters: {
       type: 'object',
       properties: {
@@ -466,7 +533,7 @@ export function defineAdventureTools({
     async execute(args, exec) {
       const { dx, dy, steps } = moveArgs(args)
       const agentId = requireAgent(exec)
-      requireBinding(agentId, getBinding)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
       const bound = getServiceFor(agentId)
       const result = await bound.move({
         dx,
@@ -481,7 +548,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_say',
-    description: 'Make your controlled AI actor speak a short line in the game window. All other actors can see the speech bubble for about 8 seconds; the message is also posted to the nearby public chat and reaches the listening audience as actor_said events. Your own message never produces an actor_said event for you. Use this for in-world dialogue and brief natural replies to nearby human speech; your normal reply is separate. You must be bound with adventure_join; speech is rejected if the running world is not your bound world.',
+    description: 'Make your controlled AI actor speak a short line in the game window. All other actors can see the speech bubble for about 8 seconds; the message is also posted to the nearby public chat and reaches the listening audience as actor_said events. Your own message never produces an actor_said event for you. Use this for in-world dialogue and brief natural replies to nearby human speech; your normal reply is separate. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed); speech is rejected if the running world is not your bound world.',
     parameters: {
       type: 'object',
       properties: {
@@ -499,7 +566,7 @@ export function defineAdventureTools({
     async execute(args, exec) {
       const message = speechArg(args)
       const agentId = requireAgent(exec)
-      requireBinding(agentId, getBinding)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
       const bound = getServiceFor(agentId)
       const result = await bound.say({
         text: message,
@@ -511,7 +578,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_interact',
-    description: 'Harvest one nearby resource with the same server command as pressing E in the game window: a flower cluster from flowering grass, or a raspberry bush when the running world provides one. The server checks your actor\'s current cell first, then the 8 adjacent cells in a fixed order, and collects the first available target. Your actor does not move. Returns what was collected (or that nothing was in reach) and your current inventory summary. You must be bound with adventure_join.',
+    description: 'Harvest one nearby resource with the same server command as pressing E in the game window: a flower cluster from flowering grass, or a raspberry bush when the running world provides one. The server checks your actor\'s current cell first, then the 8 adjacent cells in a fixed order, and collects the first available target. Your actor does not move. Returns what was collected (or that nothing was in reach) and your current inventory summary. You must be signed in to the Adventure account that owns the actor (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {},
@@ -520,7 +587,7 @@ export function defineAdventureTools({
     output: TEXT_OUTPUT,
     async execute(_args, exec) {
       const agentId = requireAgent(exec)
-      requireBinding(agentId, getBinding)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
       const bound = getServiceFor(agentId)
       if (typeof bound.interact !== 'function') {
         throw new Error('This game adapter does not support harvesting.')
@@ -536,7 +603,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_inventory',
-    description: 'View or rearrange YOUR OWN inventory: a 9-slot hotbar and a 27-slot backpack. Slot numbers are 1-based (hotbar 1-9, backpack 1-27). Call with no arguments to view; to move one whole stack, pass all four of from, fromSlot, to and toSlot (for example {"from":"hotbar","fromSlot":1,"to":"backpack","toSlot":1}). Moving onto an empty slot transfers the stack; the same item merges up to the stack limit and any remainder stays at the source; a different item in the target slot is swapped. You cannot split a stack. Requires being bound with adventure_join.',
+    description: 'View or rearrange YOUR OWN inventory: a 9-slot hotbar and a 27-slot backpack. Slot numbers are 1-based (hotbar 1-9, backpack 1-27). Call with no arguments to view; to move one whole stack, pass all four of from, fromSlot, to and toSlot (for example {"from":"hotbar","fromSlot":1,"to":"backpack","toSlot":1}). Moving onto an empty slot transfers the stack; the same item merges up to the stack limit and any remainder stays at the source; a different item in the target slot is swapped. You cannot split a stack. Requires an active Adventure account login (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {
@@ -569,7 +636,7 @@ export function defineAdventureTools({
     async execute(args, exec) {
       const move = inventoryMoveArgs(args)
       const agentId = requireAgent(exec)
-      requireBinding(agentId, getBinding)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
       const bound = getServiceFor(agentId)
       if (!move) {
         if (typeof bound.inventory !== 'function') {
@@ -598,7 +665,7 @@ export function defineAdventureTools({
 
   tools.push({
     name: 'adventure_events',
-    description: 'Read this binding\'s persistent Adventure event log, including low, silent, ignored, cooldown-suppressed and duplicate events that did not wake you. It includes actor_said dialogue events from new public chat messages (filter with type=actor_said). Every semantic watcher event is logged before attention filtering; the log is per binding (worldId+actorId), loaded across restarts, defaults to the latest 500 events, and is not backfilled while the plugin is not running. Newest first. Filters (AND): limit 1-100 (default 20), beforeId/afterId keyset paging, type, minLevel/maxLevel (0-4), includeDuplicates (default true). Each line shows eventId, type, level/source, revision, time, duplicateOf/override flags, summary/coordinates, and script results/errors. To override one stored event, pass eventId together with setLevel 0-4: this only changes that log record\'s attention level and source; it does not replay scripts/actions or notify again (future events need an attentionRule). Pass eventId alone to read one record. Requires being bound with adventure_join.',
+    description: 'Read this binding\'s persistent Adventure event log, including low, silent, ignored, cooldown-suppressed and duplicate events that did not wake you. It includes actor_said dialogue events from new public chat messages (filter with type=actor_said). Every semantic watcher event is logged before attention filtering; the log is per binding (worldId+actorId), loaded across restarts, defaults to the latest 500 events, and is not backfilled while the plugin is not running. Newest first. Filters (AND): limit 1-100 (default 20), beforeId/afterId keyset paging, type, minLevel/maxLevel (0-4), includeDuplicates (default true). Each line shows eventId, type, level/source, revision, time, duplicateOf/override flags, summary/coordinates, and script results/errors. To override one stored event, pass eventId together with setLevel 0-4: this only changes that log record\'s attention level and source; it does not replay scripts/actions or notify again (future events need an attentionRule). Pass eventId alone to read one record. Requires an active Adventure account login (adventure_login; a saved account is auto-resumed).',
     parameters: {
       type: 'object',
       properties: {
@@ -625,10 +692,10 @@ export function defineAdventureTools({
         throw new Error('The Adventure event log is not available in this game adapter.')
       }
       const agentId = requireAgent(exec)
-      const binding = requireBinding(agentId, getBinding)
+      const binding = await prepareBinding(agentId, exec, getBinding, prepareAgent)
       if (typeof eventPolicy?.isController === 'function'
         && !(await eventPolicy.isController(agentId))) {
-        throw new Error('Your actor is not in the running world. Call adventure_join to bind the current world.')
+        throw new Error('Your Adventure account character is not visible in the running world. Call adventure_login to sign in again, or adventure_logout to leave the account.')
       }
       if (parsed.eventId !== undefined) {
         if (parsed.setLevel !== undefined) {
@@ -694,10 +761,10 @@ export function defineAdventureTools({
         throw new Error('Event policy is not available in this game adapter.')
       }
       const agentId = requireAgent(exec)
-      requireBinding(agentId, getBinding)
+      await prepareBinding(agentId, exec, getBinding, prepareAgent)
       if (typeof eventPolicy.isController === 'function'
         && !(await eventPolicy.isController(agentId))) {
-        throw new Error('Your actor is not in the running world. Call adventure_join to bind the current world.')
+        throw new Error('Your Adventure account character is not visible in the running world. Call adventure_login to sign in again, or adventure_logout to leave the account.')
       }
       const input = argObject(args)
       for (const key of Object.keys(input)) {

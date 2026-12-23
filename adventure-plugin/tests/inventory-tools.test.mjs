@@ -138,7 +138,7 @@ test('adventure_interact reports the collected item and refreshed inventory', as
   assert.match(berry.text, /^Collected 1 树莓 \(raspberry\) from a raspberry bush at \(2, -1\)\./)
 
   harness.binding = null
-  await assert.rejects(() => callTool(harness, 'adventure_interact'), /not bound to an actor/)
+  await assert.rejects(() => callTool(harness, 'adventure_interact'), /adventure_login/)
 })
 
 test('adventure_inventory views and moves stacks using 1-based slots', async () => {
@@ -189,7 +189,7 @@ test('adventure_inventory views and moves stacks using 1-based slots', async () 
   harness.binding = null
   await assert.rejects(
     () => callTool(harness, 'adventure_inventory'),
-    /not bound to an actor/,
+    /adventure_login/,
   )
 })
 

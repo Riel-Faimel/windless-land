@@ -34,7 +34,9 @@ function baseState(overrides = {}) {
 function makeHarness() {
   const harness = {
     calls: [],
-    joins: [],
+    prepares: [],
+    logins: [],
+    logouts: [],
     observations: [],
     agentId: 'test-agent',
     binding: { worldId: 'world-7', actorId: 'ai-1' },
@@ -74,10 +76,25 @@ function makeHarness() {
       service: {},
       getServiceFor: () => harness.boundService,
       getBinding: (agentId) => (agentId === harness.agentId ? harness.binding : null),
-      joinAgent: async (agentId, input) => {
-        harness.joins.push({ agentId, input })
+      prepareAgent: async (agentId) => {
+        harness.prepares.push(agentId)
+      },
+      loginAgent: async (agentId, input) => {
+        harness.logins.push({ agentId, input })
         harness.binding = { worldId: 'world-7', actorId: 'ai-1' }
-        return { created: harness.created ?? true, actor: harness.state.self, state: harness.state }
+        harness.state = baseState()
+        return {
+          created: harness.created ?? true,
+          actor: harness.state.self,
+          state: harness.state,
+          worldId: 'world-7',
+          worldName: 'test world',
+          accountName: input.name,
+        }
+      },
+      logoutAgent: async (agentId) => {
+        harness.logouts.push(agentId)
+        return { text: 'Logged out for test.' }
       },
       observeState: (agentId, state) => harness.observations.push({ agentId, state }),
       eventPolicy,
@@ -99,8 +116,11 @@ test('AdventureService validation catches incomplete adapters', () => {
     worldInfo: async () => {},
     getState: async () => {},
     observe: async () => {},
-    joinNew: async () => {},
-    claimActor: async () => {},
+    registerAccount: async () => {},
+    loginAccount: async () => {},
+    resumeAccount: async () => {},
+    logoutAccount: async () => {},
+    heartbeatAccount: async () => {},
     move: async () => {},
     say: async () => {},
   }
@@ -126,24 +146,54 @@ test('Adventure tools register with descriptions and a text output renderer', ()
   }
 })
 
-test('adventure_join calls joinAgent and reports the actor and other actors', async () => {
+test('adventure_login calls loginAgent and reports the actor and other actors', async () => {
   const harness = makeHarness()
-  const result = await callTool(harness, 'adventure_join', { name: '同行者', nearActorId: 'human-1' })
-  assert.match(result.text, /^Joined the game as DeepSeek\./)
+  const result = await callTool(harness, 'adventure_login', {
+    name: '同行者',
+    password: 'secret-password',
+    joinCode: 'join-code',
+  })
+  assert.match(result.text, /^Registered account "同行者" and created its AI character "DeepSeek"/)
   assert.match(result.text, /Adventure world "test world" \[worldId world-7\]/)
-  assert.equal(harness.joins.length, 1)
-  assert.equal(harness.joins[0].input.name, '同行者')
-  assert.equal(harness.joins[0].input.nearActorId, 'human-1')
+  assert.ok(result.text.includes('Local view'))
+  assert.equal(harness.logins.length, 1)
+  assert.equal(harness.logins[0].input.name, '同行者')
+  assert.equal(harness.logins[0].input.password, 'secret-password')
+  assert.equal(harness.logins[0].input.joinCode, 'join-code')
 
   harness.created = false
-  const again = await callTool(harness, 'adventure_join')
-  assert.match(again.text, /^Already in the game as DeepSeek\./)
-  assert.equal(harness.joins.length, 2)
+  const again = await callTool(harness, 'adventure_login', { name: '同行者', password: 'secret-password' })
+  assert.match(again.text, /^Logged in as account "同行者"; you control "DeepSeek"/)
+  assert.equal(harness.logins.length, 2)
+  assert.equal(harness.logins[1].input.joinCode, undefined)
+
+  await assert.rejects(
+    () => callTool(harness, 'adventure_login', { name: 'x', password: 'abc' }),
+    /password must be at least 4 characters/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_login', { name: '', password: 'secret' }),
+    /name must be a non-empty string/,
+  )
+  await assert.rejects(
+    () => callTool(harness, 'adventure_login', { name: 'x', password: 'secret', extra: true }),
+    /unknown parameter "extra"/,
+  )
+})
+
+test('adventure_logout calls logoutAgent and there is no legacy adventure_join tool', async () => {
+  const harness = makeHarness()
+  assert.equal(harness.tools.has('adventure_join'), false)
+  assert.ok(ADVENTURE_TOOL_NAMES.includes('adventure_logout'))
+  const result = await callTool(harness, 'adventure_logout')
+  assert.equal(result.text, 'Logged out for test.')
+  assert.deepEqual(harness.logouts, ['test-agent'])
 })
 
 test('adventure_get_state requires binding and lists all actors', async () => {
   const harness = makeHarness()
   const result = await callTool(harness, 'adventure_get_state')
+  assert.deepEqual(harness.prepares, ['test-agent'])
   assert.match(result.text, /You \(DeepSeek, ai, id ai-1\) are at \(1, 0\), steps 0\./)
   assert.match(result.text, /Other actors:/)
   assert.match(result.text, /Human \(human, id human-1\) at \(0, 0\), 1 tile west/)
@@ -156,7 +206,7 @@ test('adventure_get_state requires binding and lists all actors', async () => {
   harness.binding = null
   await assert.rejects(
     () => callTool(harness, 'adventure_get_state'),
-    /not bound to an actor/,
+    /adventure_login/,
   )
 })
 
@@ -216,12 +266,12 @@ test('adventure_event_policy reads and updates an actor-specific policy', async 
 
   await assert.rejects(
     () => callTool(harness, 'adventure_event_policy', { wakeAt: 0 }, 'other-agent'),
-    /not bound to an actor/,
+    /adventure_login/,
   )
   harness.controllerWorldOk = false
   await assert.rejects(
     () => callTool(harness, 'adventure_event_policy'),
-    /not in the running world/,
+    /not visible in the running world/,
   )
   harness.controllerWorldOk = true
   await assert.rejects(
@@ -233,10 +283,10 @@ test('adventure_event_policy reads and updates an actor-specific policy', async 
   assert.equal(harness.policy.events.actor_moved.level, 1)
 })
 
-test('join requires a live agent context', async () => {
+test('login requires a live agent context', async () => {
   const harness = makeHarness()
   await assert.rejects(
-    () => callTool(harness, 'adventure_join', {}, null),
+    () => callTool(harness, 'adventure_login', { name: 'x', password: 'secret' }, null),
     /requires a live agent context/,
   )
 })

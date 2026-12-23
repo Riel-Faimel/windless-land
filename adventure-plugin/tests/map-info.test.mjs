@@ -69,7 +69,7 @@ function makeToolHarness(state) {
     state,
     calls: [],
     observations: [],
-    joins: [],
+    logins: [],
     binding: { worldId: state.worldId, actorId: state.selfActorId },
     moveResult: { moved: 1, blockedBy: null, generated: 0 },
   }
@@ -96,9 +96,16 @@ function makeToolHarness(state) {
       service: {},
       getServiceFor: () => harness.boundService,
       getBinding: (agentId) => (agentId === 'test-agent' ? harness.binding : null),
-      joinAgent: async (agentId, input) => {
-        harness.joins.push({ agentId, input })
-        return { created: true, actor: harness.state.self, state: harness.state }
+      loginAgent: async (agentId, input) => {
+        harness.logins.push({ agentId, input })
+        return {
+          created: true,
+          actor: harness.state.self,
+          state: harness.state,
+          worldId: harness.state.worldId,
+          worldName: harness.state.worldName,
+          accountName: input.name,
+        }
       },
       observeState: (agentId, observed) => harness.observations.push({ agentId, state: observed }),
     }).map((tool) => [tool.name, tool]),
@@ -416,14 +423,14 @@ test('kind summaries are capped and report omitted kinds and objects', () => {
   assert.ok(text.includes('(id newt-9) at (10, 0)'))
 })
 
-test('get_state, join and move outputs all include the map legend and visible-object summary', async () => {
+test('get_state, login and move outputs all include the map legend and visible-object summary', async () => {
   const state = baseState({
     entities: [tree('tree-1', 2, 1), bush('bush-i', 4, 0, false, 99)],
     creatures: [creature('rabbit-1', 'rabbit', -1, 0), creature('fox-1', 'fox', 0, -1)],
   })
   const harness = makeToolHarness(state)
 
-  for (const name of ['adventure_join', 'adventure_get_state', 'adventure_move']) {
+  for (const name of ['adventure_login', 'adventure_get_state', 'adventure_move']) {
     const description = harness.tools.get(name).description
     assert.ok(description.includes(MAP_LEGEND), `${name} description must document the map legend`)
     assert.ok(description.includes(MAP_CELL_PRIORITY), `${name} description must document the cell priority`)
@@ -437,11 +444,11 @@ test('get_state, join and move outputs all include the map legend and visible-ob
   assert.ok(got.text.includes('.........f...........'))
   assert.equal(harness.observations.length, 1)
 
-  const joined = await callTool(harness, 'adventure_join', {})
-  assert.match(joined.text, /^Joined the game as DeepSeek\./)
-  assert.ok(joined.text.includes(`Legend: ${MAP_LEGEND}`))
-  assert.ok(joined.text.includes('Nearest by kind:'))
-  assert.ok(joined.text.includes('Visible object details (nearest first):'))
+  const loggedIn = await callTool(harness, 'adventure_login', { name: 'DeepSeek', password: 'secret-password' })
+  assert.match(loggedIn.text, /^Registered account "DeepSeek" and created its AI character "DeepSeek"/)
+  assert.ok(loggedIn.text.includes(`Legend: ${MAP_LEGEND}`))
+  assert.ok(loggedIn.text.includes('Nearest by kind:'))
+  assert.ok(loggedIn.text.includes('Visible object details (nearest first):'))
 
   harness.moveResult = { moved: 2, blockedBy: null, generated: 0 }
   const moved = await callTool(harness, 'adventure_move', { dx: 1, dy: 0, steps: 2 })

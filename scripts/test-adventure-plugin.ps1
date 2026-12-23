@@ -4,12 +4,14 @@ Push-Location $root
 try {
     $files = @(
         'adventure-plugin\index.js',
+        'adventure-plugin\lib\adventure-account-store.js',
         'adventure-plugin\lib\adventure-actions.js',
         'adventure-plugin\lib\adventure-binding-store.js',
         'adventure-plugin\lib\adventure-event-dispatcher.js',
         'adventure-plugin\lib\adventure-event-log.js',
         'adventure-plugin\lib\adventure-events.js',
         'adventure-plugin\lib\adventure-format.js',
+        'adventure-plugin\lib\adventure-heartbeat.js',
         'adventure-plugin\lib\adventure-http-service.js',
         'adventure-plugin\lib\adventure-policy.js',
         'adventure-plugin\lib\adventure-policy-store.js',
@@ -18,6 +20,8 @@ try {
         'adventure-plugin\lib\adventure-watcher.js',
         'adventure-plugin\lib\game-service.js',
         'adventure-plugin\lib\wire.js',
+        'adventure-plugin\tests\account-store.test.mjs',
+        'adventure-plugin\tests\accounts.test.mjs',
         'adventure-plugin\tests\actions.test.mjs',
         'adventure-plugin\tests\attention-dispatcher.test.mjs',
         'adventure-plugin\tests\attention-tools.test.mjs',
@@ -28,6 +32,7 @@ try {
         'adventure-plugin\tests\events.test.mjs',
         'adventure-plugin\tests\http-fixtures.mjs',
         'adventure-plugin\tests\http-service.test.mjs',
+        'adventure-plugin\tests\heartbeat.test.mjs',
         'adventure-plugin\tests\index-helpers.test.mjs',
         'adventure-plugin\tests\inventory-tools.test.mjs',
         'adventure-plugin\tests\map-info.test.mjs',
@@ -44,6 +49,8 @@ try {
     }
 
     $tests = @(
+        'adventure-plugin\tests\account-store.test.mjs',
+        'adventure-plugin\tests\accounts.test.mjs',
         'adventure-plugin\tests\actions.test.mjs',
         'adventure-plugin\tests\attention-dispatcher.test.mjs',
         'adventure-plugin\tests\attention-tools.test.mjs',
@@ -53,6 +60,7 @@ try {
         'adventure-plugin\tests\event-log.test.mjs',
         'adventure-plugin\tests\events.test.mjs',
         'adventure-plugin\tests\http-service.test.mjs',
+        'adventure-plugin\tests\heartbeat.test.mjs',
         'adventure-plugin\tests\index-helpers.test.mjs',
         'adventure-plugin\tests\inventory-tools.test.mjs',
         'adventure-plugin\tests\map-info.test.mjs',

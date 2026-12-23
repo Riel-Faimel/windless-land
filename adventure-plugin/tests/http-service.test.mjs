@@ -8,8 +8,9 @@ import {
 } from '../lib/adventure-http-service.js'
 import { packWire, WIRE_CONTENT_TYPE } from '../lib/wire.js'
 import {
-  CONTROLLER_TOKEN,
   HOST_TOKEN,
+  JOIN_CODE,
+  STARTED_AT,
   WORLD_ID,
   makeCase,
   makeStatefulHandler,
@@ -17,23 +18,47 @@ import {
   writeSession,
 } from './http-fixtures.mjs'
 
-test('adapter joins, views, moves, says and observes with scoped tokens', async () => {
+async function withServer(options, run) {
   const work = await makeCase()
   let server
   try {
-    const { handler } = makeStatefulHandler()
-    server = await startServer(handler)
+    const fixture = makeStatefulHandler(options)
+    server = await startServer(fixture.handler)
     const sessionFile = join(work.dir, 'session.json')
     await writeSession(sessionFile, { port: server.port })
     const service = new AdventureHttpService({ sessionFile })
+    await run({ service, server, state: fixture.state, sessionFile, work })
+  } finally {
+    if (server) await server.close()
+    await work.cleanup()
+  }
+}
 
+test('adapter registers an API v5 account and uses its controller for actor commands', async () => {
+  await withServer({}, async ({ service, server, state }) => {
     const info = await service.worldInfo()
     assert.equal(info.worldId, WORLD_ID)
-    const joined = await service.joinNew({ name: 'TestAI' })
-    assert.equal(joined.actor.actorId, 'ai-1')
-    const bound = bindAdventureService(service, { worldId: WORLD_ID, actorId: 'ai-1' })
-    const state = await bound.getState()
-    assert.equal(state.self.name, 'DeepSeek')
+    assert.equal(typeof service.joinNew, 'undefined')
+    assert.equal(typeof service.claimActor, 'undefined')
+
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE,
+      name: 'TestAI',
+      password: 'secret-password',
+      owner: 'agent-1',
+    })
+    assert.equal(registered.apiVersion, 5)
+    assert.equal(registered.created, true)
+    assert.equal(registered.actor.actorId, 'ai-1')
+    assert.equal(registered.resumeToken, 'resume-1')
+    assert.equal(registered.resumeRevision, 1)
+
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+    const initial = await bound.getState()
+    assert.equal(initial.self.name, 'TestAI')
     const moved = await bound.move({ dx: 0, dy: 1, steps: 2 })
     assert.equal(moved.result.moved, 2)
     assert.equal(moved.state.self.y, 2)
@@ -41,17 +66,27 @@ test('adapter joins, views, moves, says and observes with scoped tokens', async 
     assert.equal(said.text, 'hello')
     const observed = await bound.observe({ radius: 2, waitMs: 0 })
     assert.equal(observed.observation.self.actorId, 'ai-1')
+    const beat = await bound.heartbeat()
+    assert.equal(beat.heartbeat, true)
+    assert.equal(state.heartbeatRequests, 1)
 
     const viewRequests = server.requests.filter((r) => r.url.startsWith('/api/world/view?'))
     assert.ok(viewRequests.length >= 2)
-    assert.ok(viewRequests.every((r) => r.authorization === `Bearer ${CONTROLLER_TOKEN}`))
+    assert.ok(viewRequests.every((r) => r.authorization === `Bearer ${registered.token}`))
     assert.equal(viewRequests[0].worldHeader, WORLD_ID)
-    const claim = server.requests.find((r) => r.url === '/api/controllers')
-    assert.equal(claim.authorization, `Bearer ${HOST_TOKEN}`)
-    assert.deepEqual(claim.body, { kind: 'ai', name: 'TestAI' })
     const command = server.requests.find((r) => r.url === '/api/actors/ai-1/commands')
-    assert.equal(command.authorization, `Bearer ${CONTROLLER_TOKEN}`)
+    assert.equal(command.authorization, `Bearer ${registered.token}`)
     assert.deepEqual(command.body, { action: 'move', dx: 0, dy: 1, steps: 2 })
+    const registerRequest = server.requests.find((r) => r.url === '/api/accounts/register')
+    assert.equal(registerRequest.authorization, undefined, 'register does not send a host token')
+    assert.deepEqual(registerRequest.body, {
+      joinCode: JOIN_CODE,
+      name: 'TestAI',
+      password: 'secret-password',
+      kind: 'ai',
+    })
+    assert.equal(registerRequest.worldHeader, undefined)
+    assert.equal(state.controllerClaimRequests, 0, 'no host-token /api/controllers claim is made')
 
     // Every request/response is binary MessagePack, never JSON text.
     assert.ok(server.requests.every((r) => r.accept === WIRE_CONTENT_TYPE))
@@ -61,70 +96,164 @@ test('adapter joins, views, moves, says and observes with scoped tokens', async 
     assert.ok(withBody.every((r) => r.contentType === WIRE_CONTENT_TYPE))
     assert.ok(withBody.every((r) => r.rawBody instanceof Uint8Array))
     assert.ok(server.requests.filter((r) => r.rawBody.length === 0).every((r) => r.contentType === undefined))
-    assert.notEqual(claim.rawBody[0], 0x7b, 'a msgpack map must not start with the JSON "{" byte')
+    assert.notEqual(registerRequest.rawBody[0], 0x7b, 'a msgpack map must not start with the JSON "{" byte')
     assert.ok(server.replies.length > 0)
     assert.ok(server.replies.every((r) => r.contentType === WIRE_CONTENT_TYPE))
     assert.ok(server.replies.every((r) => r.bytes instanceof Uint8Array))
-  } finally {
-    if (server) await server.close()
-    await work.cleanup()
-  }
+  })
 })
 
-test('adapter refreshes a revoked controller token after a 401', async () => {
-  const work = await makeCase()
-  let server
-  try {
-    const { handler, state } = makeStatefulHandler()
-    server = await startServer(handler)
-    const sessionFile = join(work.dir, 'session.json')
-    await writeSession(sessionFile, { port: server.port })
-    const service = new AdventureHttpService({ sessionFile })
-    await service.joinNew({ name: 'TestAI' })
-    const bound = bindAdventureService(service, { worldId: WORLD_ID, actorId: 'ai-1' })
-    await bound.getState()
-    state.controllerValid = false
-    const stateAfter = await bound.getState()
-    assert.equal(stateAfter.self.actorId, 'ai-1')
-    const claims = server.requests.filter((r) => r.url === '/api/controllers')
-    assert.ok(claims.length >= 2)
-  } finally {
-    if (server) await server.close()
-    await work.cleanup()
-  }
-})
+test('password login rotates the resume token; resume keeps it and takes over the controller', async () => {
+  await withServer({}, async ({ service, server, state }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE,
+      name: 'TestAI',
+      password: 'secret-password',
+      owner: 'agent-1',
+    })
+    const originalResume = registered.resumeToken
+    const firstController = registered.token
+    const firstBound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+    await firstBound.getState()
 
-test('adapter checks world identity and preserves API errors', async () => {
-  const work = await makeCase()
-  let server
-  try {
-    const { handler } = makeStatefulHandler()
-    server = await startServer(handler)
-    const sessionFile = join(work.dir, 'session.json')
-    await writeSession(sessionFile, { port: server.port })
-    const service = new AdventureHttpService({ sessionFile })
-    await service.joinNew({ name: 'TestAI' })
+    const loggedIn = await service.loginAccount({
+      name: 'TestAI',
+      password: 'secret-password',
+      owner: 'agent-2',
+    })
+    assert.notEqual(loggedIn.resumeToken, originalResume, 'password login rotates the resume token')
+    assert.equal(loggedIn.resumeRevision, 2)
+    assert.notEqual(loggedIn.token, firstController, 'controller takeover issues a new controller')
+    assert.equal(loggedIn.reclaimed, true)
+    assert.equal(loggedIn.actor.actorId, registered.actor.actorId)
+
     await assert.rejects(
-      () => service.getState({ actorId: 'ai-1', expectedWorldId: 'another-world' }),
+      () => firstBound.getState(),
+      (error) => {
+        assert.equal(error.code, 'ACCOUNT_REQUIRED')
+        assert.match(error.message, /adventure_login/)
+        return true
+      },
+      'the old conversation controller is revoked',
+    )
+
+    const secondBound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: loggedIn.actor.actorId,
+    }, { controllerOwner: 'agent-2' })
+    await assert.rejects(
+      () => service.resumeAccount({ resumeToken: originalResume, owner: 'agent-2' }),
+      (error) => {
+        assert.equal(error.code, 'INVALID_RESUME_TOKEN')
+        assert.match(error.message, /adventure_login/)
+        return true
+      },
+    )
+    const resumed = await service.resumeAccount({
+      resumeToken: loggedIn.resumeToken,
+      owner: 'agent-3',
+    })
+    assert.equal(resumed.resumeToken, loggedIn.resumeToken, 'resume does not rotate the resume token')
+    assert.equal(resumed.resumeRevision, 2)
+    assert.notEqual(resumed.token, loggedIn.token)
+    assert.equal(resumed.reclaimed, true)
+    assert.equal(resumed.actor.actorId, registered.actor.actorId)
+    await assert.rejects(() => secondBound.getState(), /adventure_login/)
+    const thirdBound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: resumed.actor.actorId,
+    }, { controllerOwner: 'agent-3' })
+    assert.equal((await thirdBound.getState()).self.actorId, 'ai-1')
+    assert.equal(state.actorSeq, 1, 'login and resume do not create new characters')
+    assert.equal(state.controllerClaimRequests, 0)
+    assert.equal(server.requests.filter((r) => r.url === '/api/controllers').length, 0)
+  })
+})
+
+test('account failures keep stable codes and login guidance', async () => {
+  await withServer({}, async ({ service }) => {
+    await assert.rejects(
+      () => service.registerAccount({
+        joinCode: 'wrong-code', name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+      }),
+      (error) => {
+        assert.equal(error.code, 'INVALID_JOIN_CODE')
+        assert.equal(error.status, 403)
+        assert.match(error.message, /adventure_login/)
+        return true
+      },
+    )
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    await assert.rejects(
+      () => service.registerAccount({
+        joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+      }),
+      (error) => {
+        assert.equal(error.code, 'ACCOUNT_EXISTS')
+        assert.match(error.message, /without joinCode/)
+        return true
+      },
+    )
+    await assert.rejects(
+      () => service.loginAccount({ name: 'TestAI', password: 'wrong', owner: 'agent-1' }),
+      (error) => {
+        assert.equal(error.code, 'INVALID_CREDENTIALS')
+        assert.equal(error.status, 401)
+        assert.match(error.message, /adventure_login/)
+        return true
+      },
+    )
+    await assert.rejects(
+      () => service.resumeAccount({ resumeToken: 'not-a-token', owner: 'agent-1' }),
+      (error) => {
+        assert.equal(error.code, 'INVALID_RESUME_TOKEN')
+        assert.match(error.message, /adventure_login/)
+        return true
+      },
+    )
+    // A failed credential attempt left the working controller in place.
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+    assert.equal((await bound.getState()).self.actorId, 'ai-1')
+  })
+})
+
+test('adapter checks world identity and preserves API error details', async () => {
+  await withServer({}, async ({ service }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    await assert.rejects(
+      () => service.getState({
+        actorId: 'ai-1',
+        controllerOwner: 'agent-1',
+        expectedWorldId: 'another-world',
+      }),
       (error) => {
         assert.equal(error.code, 'WORLD_MISMATCH')
         assert.equal(error.currentWorldId, WORLD_ID)
-        assert.match(error.message, /adventure_join/)
+        assert.match(error.message, /adventure_login/)
+        assert.doesNotMatch(error.message, /adventure_join/)
         return true
       },
     )
     await assert.rejects(
-      () => service.claimActor({ actorId: 'missing-actor', expectedWorldId: WORLD_ID }),
+      () => service.heartbeatAccount({
+        owner: 'agent-1', actorId: registered.actor.actorId, expectedWorldId: 'another-world',
+      }),
       (error) => {
-        assert.equal(error.code, 'ACTOR_NOT_FOUND')
-        assert.equal(error.status, 404)
+        assert.equal(error.code, 'WORLD_MISMATCH')
         return true
       },
     )
-  } finally {
-    if (server) await server.close()
-    await work.cleanup()
-  }
+  })
 })
 
 test('adapter can discover a frozen build session from its fallback path', async () => {
@@ -149,7 +278,7 @@ test('adapter can discover a frozen build session from its fallback path', async
   }
 })
 
-test('missing or invalid session files produce clear errors', async () => {
+test('missing or invalid session files produce clear errors and API v4 is rejected', async () => {
   const work = await makeCase()
   try {
     const missing = new AdventureHttpService({ sessionFile: join(work.dir, 'missing.json') })
@@ -164,7 +293,7 @@ test('missing or invalid session files produce clear errors', async () => {
 
     const wrongApp = join(work.dir, 'wrong-app.json')
     await writeFile(wrongApp, JSON.stringify({
-      app: 'other', apiVersion: 4, port: 1, token: 'x', worldId: 'w',
+      app: 'other', apiVersion: 5, port: 1, token: 'x', worldId: 'w', worldName: 'w',
     }), 'utf8')
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: wrongApp }).worldInfo(),
@@ -173,24 +302,24 @@ test('missing or invalid session files produce clear errors', async () => {
 
     const wrongVersion = join(work.dir, 'wrong-version.json')
     await writeFile(wrongVersion, JSON.stringify({
-      app: 'yam-adventure', apiVersion: 99, port: 1, token: 'x', worldId: 'w',
+      app: 'yam-adventure', apiVersion: 99, port: 1, token: 'x', worldId: 'w', worldName: 'w',
     }), 'utf8')
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: wrongVersion }).worldInfo(),
       /unsupported API version/,
     )
 
-    // API v3 (the old JSON wire) is deliberately no longer accepted.
+    // The previous API v4 session file is deliberately no longer accepted.
     const oldVersion = join(work.dir, 'old-version.json')
-    await writeSession(oldVersion, { port: 1, apiVersion: 3 })
+    await writeSession(oldVersion, { port: 1, apiVersion: 4 })
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: oldVersion }).worldInfo(),
-      /unsupported API version \(3\)/,
+      /unsupported API version \(4\)/,
     )
 
     const missingWorld = join(work.dir, 'missing-world.json')
     await writeFile(missingWorld, JSON.stringify({
-      app: 'yam-adventure', apiVersion: 4, port: 1, token: 'x',
+      app: 'yam-adventure', apiVersion: 5, port: 1, token: 'x',
     }), 'utf8')
     await assert.rejects(
       () => new AdventureHttpService({ sessionFile: missingWorld }).worldInfo(),
@@ -255,16 +384,14 @@ test('a closed game produces a connection error', async () => {
 })
 
 test('adapter sends inventory commands and returns authoritative inventory', async () => {
-  const work = await makeCase()
-  let server
-  try {
-    const { handler, state } = makeStatefulHandler()
-    server = await startServer(handler)
-    const sessionFile = join(work.dir, 'session.json')
-    await writeSession(sessionFile, { port: server.port })
-    const service = new AdventureHttpService({ sessionFile })
-    await service.joinNew({ name: 'TestAI' })
-    const bound = bindAdventureService(service, { worldId: WORLD_ID, actorId: 'ai-1' })
+  await withServer({}, async ({ service, server, state }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
 
     const before = await bound.inventory()
     assert.equal(before.inventory.hotbar.length, 9)
@@ -300,7 +427,7 @@ test('adapter sends inventory commands and returns authoritative inventory', asy
       to: 'backpack',
       toIndex: 0,
     })
-    assert.ok(commandRequests.every((r) => r.authorization === `Bearer ${CONTROLLER_TOKEN}`))
+    assert.ok(commandRequests.every((r) => r.authorization === `Bearer ${registered.token}`))
     assert.ok(commandRequests.every((r) => r.worldHeader === WORLD_ID))
     const interactRequest = commandRequests[1]
     assert.deepEqual(interactRequest.body, { action: 'interact' })
@@ -310,58 +437,127 @@ test('adapter sends inventory commands and returns authoritative inventory', asy
     assert.match(viewRequests.at(-1).url, /center=ai-1/)
 
     await assert.rejects(
-      () => service.inventory({ actorId: 'ai-1', expectedWorldId: 'another-world' }),
+      () => service.inventory({
+        actorId: 'ai-1', controllerOwner: 'agent-1', expectedWorldId: 'another-world',
+      }),
       (error) => {
         assert.equal(error.code, 'WORLD_MISMATCH')
         return true
       },
     )
-  } finally {
-    if (server) await server.close()
-    await work.cleanup()
-  }
+  })
 })
 
-test('controller claim and release use binary MessagePack request bodies', async () => {
-  const work = await makeCase()
-  let server
-  try {
-    const { handler } = makeStatefulHandler()
-    server = await startServer(handler)
-    const sessionFile = join(work.dir, 'session.json')
-    await writeSession(sessionFile, { port: server.port })
-    const service = new AdventureHttpService({ sessionFile })
-    const joined = await service.joinNew({ name: 'TestAI' })
-    assert.equal(joined.actor.actorId, 'ai-1')
-    const claimed = await service.claimActor({ actorId: 'ai-1', name: 'Renamed', rename: true })
-    assert.equal(claimed.actor.actorId, 'ai-1')
-    assert.equal(claimed.reclaimed, true)
-    await service.releaseController({ actorId: 'ai-1' })
-
-    const claims = server.requests.filter((r) => r.url === '/api/controllers' && r.method === 'POST')
-    assert.equal(claims.length, 2)
-    assert.deepEqual(claims[0].body, { kind: 'ai', name: 'TestAI' })
-    assert.deepEqual(claims[1].body, {
-      kind: 'ai',
-      actorId: 'ai-1',
-      force: true,
-      rename: true,
-      name: 'Renamed',
+test('logout and heartbeat use the account controller token and binary request bodies', async () => {
+  await withServer({}, async ({ service, server, state }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
     })
-    assert.ok(claims.every((r) => r.contentType === WIRE_CONTENT_TYPE))
-    assert.ok(claims.every((r) => r.accept === WIRE_CONTENT_TYPE))
-    const release = server.requests.find((r) => r.url === '/api/controllers/release')
-    assert.ok(release)
-    assert.equal(release.method, 'POST')
-    assert.equal(release.authorization, `Bearer ${CONTROLLER_TOKEN}`)
-    assert.equal(release.contentType, WIRE_CONTENT_TYPE)
-    assert.equal(release.accept, WIRE_CONTENT_TYPE)
-    assert.deepEqual(release.body, {})
-    assert.deepEqual(release.rawBody, Buffer.from(packWire({})))
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+    const beat = await bound.heartbeat()
+    assert.equal(beat.heartbeat, true)
+    const heartbeat = server.requests.find((r) => r.url === '/api/accounts/heartbeat')
+    assert.equal(heartbeat.authorization, `Bearer ${registered.token}`)
+    assert.equal(heartbeat.contentType, WIRE_CONTENT_TYPE)
+    assert.equal(heartbeat.accept, WIRE_CONTENT_TYPE)
+    assert.deepEqual(heartbeat.body, {})
+    assert.deepEqual(heartbeat.rawBody, Buffer.from(packWire({})))
+
+    const loggedOut = await service.logoutAccount({
+      owner: 'agent-1', actorId: 'ai-1', expectedWorldId: WORLD_ID,
+    })
+    assert.deepEqual(loggedOut, {
+      loggedOut: true,
+      actorId: 'ai-1',
+      resumeRevision: 2,
+      worldId: WORLD_ID,
+    })
+    const logout = server.requests.find((r) => r.url === '/api/accounts/logout')
+    assert.equal(logout.method, 'POST')
+    assert.equal(logout.authorization, `Bearer ${registered.token}`)
+    assert.equal(logout.contentType, WIRE_CONTENT_TYPE)
+    assert.equal(logout.accept, WIRE_CONTENT_TYPE)
+    assert.deepEqual(logout.body, {})
+    assert.deepEqual(logout.rawBody, Buffer.from(packWire({})))
     assert.equal(server.replies.at(-1).contentType, WIRE_CONTENT_TYPE)
-    assert.deepEqual(server.replies.at(-1).body, { ok: true, released: true })
-  } finally {
-    if (server) await server.close()
-    await work.cleanup()
-  }
+    assert.equal(server.replies.at(-1).body.loggedOut, true)
+    assert.equal(state.accounts.get('testai').online, false)
+    assert.equal(state.accounts.get('testai').resumeToken, null)
+    await assert.rejects(
+      () => service.resumeAccount({ resumeToken: registered.resumeToken, owner: 'agent-1' }),
+      /adventure_login/,
+    )
+    await assert.rejects(() => bound.getState(), /adventure_login|account controller/)
+    assert.equal(state.controllerClaimRequests, 0)
+  })
+})
+
+test('a hidden account character gets one heartbeat restoration attempt before retry', async () => {
+  await withServer({}, async ({ service, server, state }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+    const account = state.accounts.get('testai')
+    account.online = false
+    account.lastSeen = null
+    state.heartbeatRequests = 0
+    const restored = await bound.getState()
+    assert.equal(restored.self.actorId, 'ai-1')
+    assert.equal(account.online, true)
+    assert.equal(state.heartbeatRequests, 1)
+    const viewRequests = server.requests.filter((r) => r.url.startsWith('/api/world/view?'))
+    assert.ok(viewRequests.length >= 2, 'the original request is retried after the heartbeat')
+  })
+})
+
+test('a server restart invalidates the controller but resume keeps the same character', async () => {
+  await withServer({}, async ({ service, state, sessionFile, server }) => {
+    const registered = await service.registerAccount({
+      joinCode: JOIN_CODE, name: 'TestAI', password: 'secret-password', owner: 'agent-1',
+    })
+    const bound = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: registered.actor.actorId,
+    }, { controllerOwner: 'agent-1' })
+    await bound.getState()
+
+    // Simulate the server restarting in the same world: controllers disappear,
+    // account characters start hidden, the resume token and actor survive, and
+    // the session file reports a new server start time.
+    for (const account of state.accounts.values()) {
+      account.controllerToken = null
+      account.controllerId = null
+      account.online = false
+      account.lastSeen = null
+    }
+    await writeSession(sessionFile, { port: server.port, startedAt: STARTED_AT + 1 })
+    await assert.rejects(
+      () => bound.getState(),
+      (error) => {
+        assert.equal(error.code, 'CONTROLLER_STALE')
+        assert.match(error.message, /adventure_login/)
+        return true
+      },
+    )
+    const resumed = await service.resumeAccount({
+      resumeToken: registered.resumeToken,
+      owner: 'agent-1',
+      expectedWorldId: WORLD_ID,
+    })
+    assert.equal(resumed.actor.actorId, 'ai-1')
+    assert.equal(resumed.resumeToken, registered.resumeToken)
+    const after = bindAdventureService(service, {
+      worldId: WORLD_ID,
+      actorId: 'ai-1',
+    }, { controllerOwner: 'agent-1' })
+    assert.equal((await after.getState()).self.actorId, 'ai-1')
+    assert.equal(state.actorSeq, 1)
+  })
 })

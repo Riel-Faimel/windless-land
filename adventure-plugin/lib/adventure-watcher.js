@@ -201,7 +201,7 @@ export class AdventureNeighborhoodWatcher {
         if (this._worldId && stateWorldId !== this._worldId) {
           // Never compare a different world with the bound world's baseline.
           // Clear both identity-bound cursors and let the plugin discard stale
-          // queued notifications. The agent must adventure_join to bind it.
+          // queued notifications. The agent must sign in to its account again.
           this._baseline = null
           this._lastRevision = null
           failures = 0
@@ -219,7 +219,7 @@ export class AdventureNeighborhoodWatcher {
         this._foreignWorldId = undefined
         if (this._actorId && (!state.self || state.self.actorId !== this._actorId)) {
           // Same world, but our bound actor is not present. Do not emit events;
-          // a tool call or adventure_join will surface the missing binding.
+          // a tool call or adventure_login will surface the missing binding.
           this._baseline = null
           this._lastRevision = Number.isInteger(state.revision) ? state.revision : null
           failures = 0

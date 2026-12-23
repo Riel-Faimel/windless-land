@@ -240,10 +240,10 @@ test('adventure_events validates arguments and binding/controller constraints', 
   )
 
   harness.binding = null
-  await assert.rejects(() => callTool(harness, 'adventure_events'), /not bound to an actor/)
+  await assert.rejects(() => callTool(harness, 'adventure_events'), /adventure_login/)
   harness.binding = { ...BINDING }
   harness.controllerOk = false
-  await assert.rejects(() => callTool(harness, 'adventure_events'), /not in the running world/)
+  await assert.rejects(() => callTool(harness, 'adventure_events'), /not visible in the running world/)
   harness.controllerOk = true
 
   const withoutLog = makeHarness({ withEventLog: false })
@@ -357,7 +357,7 @@ test('adventure_event_policy sets attentionRules/retention and still supports le
   harness.binding = null
   await assert.rejects(
     () => callTool(harness, 'adventure_event_policy'),
-    /not bound to an actor/,
+    /adventure_login/,
   )
 })
 
