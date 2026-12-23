@@ -190,7 +190,7 @@ function moveMockStack(inventory, { from, fromIndex, to, toIndex }) {
  * account, rotating resume tokens, controllers and presence expiry. Account
  * characters are never available through host-token `/api/controllers`.
  */
-export function makeStatefulHandler({ presenceGraceMs = 30_000 } = {}) {
+export function makeStatefulHandler({ presenceGraceMs = 30_000, resumeHook = null } = {}) {
   const state = {
     worldId: WORLD_ID,
     joinCode: JOIN_CODE,
@@ -360,6 +360,7 @@ export function makeStatefulHandler({ presenceGraceMs = 30_000 } = {}) {
         return error(401, 'INVALID_RESUME_TOKEN', 'Resume token is invalid or has been revoked.')
       }
       issueController(account)
+      if (typeof resumeHook === 'function') await resumeHook(state, account)
       account.online = true
       account.lastSeen = Date.now()
       setSelf(account)

@@ -464,6 +464,10 @@ export function apply(ctx, options = {}) {
       const binding = runtimes.get(otherId)?.binding || bindings[otherId]
       if (!binding || binding.worldId !== worldId || binding.actorId !== actorId) continue
       stopRuntime(otherId)
+      // A heartbeat for the previous holder may have observed the new
+      // controller as unauthorized just before this deliberate local handoff.
+      // That stale beat must not keep the old conversation blocked forever.
+      autoResumeBlocked.delete(otherId)
       if (ctx.agents.get(otherId)) {
         clearPendingFor(otherId)
         setNotice(
@@ -644,11 +648,18 @@ export function apply(ctx, options = {}) {
       await runtime.boundService.heartbeat({ signal })
       return
     } catch (error) {
+      // A newer conversation may retire this runtime and take over the
+      // controller while this beat is in flight. That is a deliberate local
+      // handoff, not a same-server auth failure of the current holder, and it
+      // must not permanently block this conversation from resuming later.
+      if (runtimes.get(agentId) !== runtime) return
       if (!isHeartbeatFatalError(error)) throw error
       if (await serverRestartedForAgent(agentId)) {
+        if (runtimes.get(agentId) !== runtime) return
         const resumed = await autoResumeAccount(agentId, { signal })
         if (resumed) return
       }
+      if (runtimes.get(agentId) !== runtime) return
       stopRuntime(agentId)
       // A same-server controller failure (takeover, TTL expiry, external
       // revocation) must not turn into an automatic resume tug-of-war. Until

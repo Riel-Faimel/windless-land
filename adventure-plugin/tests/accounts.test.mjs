@@ -150,9 +150,13 @@ function bindingFileOf(instance) {
   return join(instance.work.dir, 'binding.json')
 }
 
-async function setupPlugin({ heartbeatIntervalMs = 30, presenceGraceMs = 5000 } = {}) {
+async function setupPlugin({
+  heartbeatIntervalMs = 30,
+  presenceGraceMs = 5000,
+  resumeHook = null,
+} = {}) {
   const work = await makeCase()
-  const fixture = makeStatefulHandler({ presenceGraceMs })
+  const fixture = makeStatefulHandler({ presenceGraceMs, resumeHook })
   const server = await startServer(fixture.handler)
   const paths = {
     sessionFile: join(work.dir, 'session.json'),
@@ -294,6 +298,55 @@ test('password login rotates the stored token; a new conversation auto-resumes o
     assert.equal(state.actorSeq, 1)
     assert.equal(server.requests.filter((r) => r.url === '/api/controllers').length, 0)
   } finally {
+    await instance.close()
+  }
+})
+
+test('a heartbeat overtaken by a deliberate takeover is not left blocked after the new conversation closes', async () => {
+  let releaseResume
+  let resumeEnteredResolve
+  let holdResume = true
+  const resumeEntered = new Promise((resolve) => {
+    resumeEnteredResolve = resolve
+  })
+  const resumeGate = new Promise((resolve) => {
+    releaseResume = resolve
+  })
+  const instance = await setupPlugin({
+    heartbeatIntervalMs: 20,
+    resumeHook: async () => {
+      if (!holdResume) return
+      holdResume = false
+      resumeEnteredResolve()
+      await resumeGate
+    },
+  })
+  const { host, state } = instance
+  try {
+    await host.createAgent('agent-1')
+    await host.callTool('adventure_login', {
+      name: 'TestAI', password: 'secret-password', joinCode: JOIN_CODE,
+    }, 'agent-1')
+    const resumesBefore = state.resumeRequests
+    await host.createAgent('agent-2')
+    await resumeEntered
+
+    // The server has already rotated the controller, but the new
+    // conversation's resume response is still being held. The old
+    // conversation's next heartbeat must observe the 401 during this window,
+    // before retireOtherControllers() runs.
+    const beatsAfterRotate = state.heartbeatRequests
+    await waitFor(() => state.heartbeatRequests >= beatsAfterRotate + 1)
+    await sleep(80)
+    releaseResume()
+    await waitFor(() => readBindings(bindingFileOf(instance))['agent-2'])
+
+    await host.disposeAgent('agent-2')
+    const recovered = await host.callTool('adventure_get_state', {}, 'agent-1')
+    assert.match(recovered.text, /You \(TestAI, ai, id ai-1\)/)
+    assert.equal(state.resumeRequests, resumesBefore + 2)
+  } finally {
+    releaseResume?.()
     await instance.close()
   }
 })
